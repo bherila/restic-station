@@ -72,6 +72,25 @@ struct StatusSchedulerTests {
         #expect(runner.timeout == 5)
     }
 
+    @Test("A registered interval job can be idle or unable to launch")
+    func registeredAgent() async throws {
+        for (state, expected) in [("spawn failed", false), ("exited", true)] {
+            let output = """
+                state = not running
+                last exit reason = OS_REASON_CODESIGNING
+                job state = \(state)
+                """
+            let runner = Runner(result: .success(ProcessResult(
+                exitCode: 0, stdout: Data(output.utf8), stderr: Data()
+            )))
+            let report = try #require(await Status.scheduler(
+                paths: AppPaths(root: FileManager.default.temporaryDirectory), runner: runner, uid: 502
+            ))
+            #expect(report.healthy == expected)
+            if !expected { #expect(report.problems == ["agentLaunchFailed"]) }
+        }
+    }
+
     @Test("nonzero means scheduled backups will not happen")
     func missingAgentIsUnhealthy() async throws {
         let runner = Runner(result: .success(result(exitCode: 113)))
