@@ -405,6 +405,12 @@ struct Status: AsyncParsableCommand, JSONRenderable {
                 timeout: 5
             )
             if result.exitCode == 0 {
+                if LaunchctlCommand.launchFailed(in: result.stdout) {
+                    return StatusReport.SchedulerStatus(
+                        kind: "launchd-agent", healthy: false, problems: ["agentLaunchFailed"],
+                        summaries: [LaunchctlCommand.launchFailureMessage]
+                    )
+                }
                 return StatusReport.SchedulerStatus(
                     kind: "launchd-agent",
                     healthy: true,

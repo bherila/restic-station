@@ -97,7 +97,7 @@ struct RetentionSection: View {
     /// already publishes this; the containment copy is the one place that
     /// promises a schedule, so it is the one place that has to check.
     private var backgroundAgentRunsTicks: Bool {
-        model.launchd.isEnabled
+        model.launchd.isEnabled && model.launchd.loadState == .loaded
     }
 
     private var canApplyRetention: Bool {

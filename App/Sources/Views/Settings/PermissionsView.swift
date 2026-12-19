@@ -207,6 +207,7 @@ struct BackgroundAgentSection: View {
         switch launchd.loadState {
         case .unchecked: return "Checking whether macOS loaded the helper…"
         case .loaded: return "macOS has loaded the helper. Check the last backup and next due time for each set."
+        case .launchFailed: return LaunchctlCommand.launchFailureMessage
         case .missing: return "macOS hasn’t loaded the helper. Open the installed copy in Applications. If Check Now still reports this problem, choose Remove, then Enable."
         case .unknown: return "Couldn’t verify the helper with macOS. Check again in Backup Sets → Schedules."
         }
@@ -226,6 +227,7 @@ struct BackgroundAgentSection: View {
         case .enabled:
             switch launchd.loadState {
             case .loaded: return "Loaded"
+            case .launchFailed: return "Launch failed"
             case .missing: return "Not loaded"
             case .unknown: return "Unverified"
             case .unchecked: return "Checking"
