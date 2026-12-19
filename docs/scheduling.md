@@ -544,7 +544,9 @@ When registration is enabled, the app also asks launchd whether it has the job
 loaded (`launchctl print` for the helper in this user’s GUI domain). It checks
 on activation and approximately every two minutes while the app is open.
 An unsuccessful query is unverified unless macOS specifically reports the
-service missing. Registration and a loaded job do not prove backups succeeded.
+service missing. When launchd reports `job state = spawn failed`, the app warns even though
+registration succeeded. The CLI reports `agentLaunchFailed` and exits 1.
+Idle time between ticks is normal. A loaded job does not prove backups succeeded.
 
 The view uses Core’s per-machine due dates. Two tick intervals (four minutes)
 after a due time, a set with no active work is marked overdue. A first backup

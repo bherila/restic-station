@@ -159,6 +159,7 @@ final class AppModel: ObservableObject {
     var scheduleWarning: String? {
         guard !resolvedConfig.sets.isEmpty, scheduleStateFailure == nil, configLoadError == nil else { return nil }
         if !launchd.isEnabled { return launchd.diagnostic ?? "Check background agent registration." }
+        if launchd.loadState == .launchFailed { return LaunchctlCommand.launchFailureMessage }
         if launchd.loadState.needsAttention {
             return launchd.loadState == .missing
                 ? "The background agent is enabled but macOS hasn’t loaded it."
@@ -782,7 +783,7 @@ final class AppModel: ObservableObject {
             // "unknown" (T18) rather than as a problem. The rule lives in
             // Core so the Linux build is held to it too (T25).
             fullDiskAccessDenied: HealthDerivation.fullDiskAccessDenied(from: stateWatcher.fdaCheck),
-            backgroundAgentEnabled: launchd.isEnabled,
+            backgroundAgentEnabled: launchd.isEnabled && !launchd.loadState.needsAttention,
             // Probed by `StateWatcher`, not just by `status --json`, and
             // refreshed by a dedicated `locks/` watch. A lock failure can
             // prevent the state/run writes that drive every other refresh,

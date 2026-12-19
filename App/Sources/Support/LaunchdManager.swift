@@ -52,17 +52,17 @@ public final class LaunchdManager: ObservableObject {
     public let embeddedAgentExists: Bool
 
     enum LoadState: Equatable, Sendable {
-        case unchecked, loaded, missing, unknown
+        case unchecked, loaded, missing, launchFailed, unknown
 
-        init(exitCode: Int32?) {
+        init(exitCode: Int32?, output: Data = Data()) {
             switch exitCode {
-            case 0: self = .loaded
+            case 0: self = LaunchctlCommand.launchFailed(in: output) ? .launchFailed : .loaded
             case 113: self = .missing // launchctl reports "could not find service"
             default: self = .unknown
             }
         }
 
-        var needsAttention: Bool { self == .missing || self == .unknown }
+        var needsAttention: Bool { self == .missing || self == .unknown || self == .launchFailed }
     }
 
     @Published private(set) var loadState: LoadState = .unchecked
@@ -109,7 +109,7 @@ public final class LaunchdManager: ObservableObject {
             )
             // Returning from System Settings or changing registration supersedes an old probe.
             guard let self, self.probeGeneration == generation else { return }
-            self.loadState = LoadState(exitCode: result?.exitCode)
+            self.loadState = LoadState(exitCode: result?.exitCode, output: result?.stdout ?? Data())
             self.lastChecked = Date()
             self.checking = false
         }

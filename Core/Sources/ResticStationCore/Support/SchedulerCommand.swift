@@ -67,6 +67,21 @@ public enum LaunchctlCommand {
         return argv
     }
 
+    /// A registered interval job normally sleeps between ticks. Only the
+    /// current job state indicates a spawn failure, not an old exit reason.
+    public static func launchFailed(in output: Data) -> Bool {
+        String(decoding: output, as: UTF8.self).split(whereSeparator: \.isNewline).contains { line in
+            let fields = line.split(separator: "=", maxSplits: 1)
+            return fields.count == 2
+                && fields[0].trimmingCharacters(in: .whitespaces) == "job state"
+                && fields[1].trimmingCharacters(in: .whitespaces) == "spawn failed"
+        }
+    }
+
+    public static let launchFailureMessage =
+        "macOS couldn’t start the registered backup helper. Scheduled backups aren’t running. "
+        + "Check the installed app’s code signature and the launchd log. Use Back Up Now in the meantime."
+
     /// `print gui/<uid>/<label>` — exits zero only while launchd has the
     /// agent loaded. This is the helper CLI's scheduler-health probe; unlike
     /// `SMAppService.status`, it does not require running inside the app.

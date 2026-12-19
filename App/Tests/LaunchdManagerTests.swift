@@ -38,6 +38,10 @@ struct ScheduleCheckTests {
     func loadState() {
         typealias State = LaunchdManager.LoadState
         #expect(State(exitCode: 0) == .loaded)
+        let failed = State(exitCode: 0, output: Data("  job state = spawn failed\n".utf8))
+        #expect(failed == .launchFailed)
+        #expect(failed.needsAttention)
+        #expect(State(exitCode: 0, output: Data("state = not running\njob state = exited".utf8)) == .loaded)
         #expect(State(exitCode: 113) == .missing)
         #expect(State(exitCode: 1) == .unknown)
         #expect(State(exitCode: nil) == .unknown)

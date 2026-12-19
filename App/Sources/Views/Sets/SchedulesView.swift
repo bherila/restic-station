@@ -9,6 +9,17 @@ struct SchedulesView: View {
     @StateObject private var pane = PermissionsPaneModel()
     let onEdit: (UUID) -> Void
 
+    private func editButton(_ id: UUID) -> some View {
+        Button("Edit Backup Set…") { onEdit(id) }
+            .disabled(model.configLoadError != nil || model.configChangedOnDisk)
+    }
+
+    @ViewBuilder
+    private func actions(_ id: UUID) -> some View {
+        Button("Back Up Now") { model.backUpNow(setId: id) }
+        editButton(id)
+    }
+
     var body: some View {
         Form {
             Section {
@@ -31,6 +42,7 @@ struct SchedulesView: View {
                 Section {
                     if model.configLoadError != nil || model.configChangedOnDisk {
                         Text("Reload settings to see the current schedule.")
+                        editButton(set.id)
                     } else if let effective = model.resolvedConfig.sets.first(where: { $0.id == set.id }),
                               let health = model.setHealth(for: set.id) {
                         LabeledContent("Schedule", value: SetsCopy.scheduleSummary(effective.schedule))
@@ -58,15 +70,18 @@ struct SchedulesView: View {
                         }
                         if let reason = model.backUpNowUnavailableReason(setId: set.id) {
                             Text(reason).font(.callout).foregroundStyle(.secondary)
+                            editButton(set.id)
                         } else {
-                            Button("Back Up Now") { model.backUpNow(setId: set.id) }
+                            ViewThatFits(in: .horizontal) {
+                                HStack { actions(set.id) }.fixedSize(horizontal: true, vertical: false)
+                                VStack(alignment: .leading) { actions(set.id) }
+                            }
                         }
                     } else {
                         Text("Disabled on this Mac. Review Machine overrides to change this.")
                             .foregroundStyle(.secondary)
+                        editButton(set.id)
                     }
-                    Button("Edit Backup Set…") { onEdit(set.id) }
-                        .disabled(model.configLoadError != nil || model.configChangedOnDisk)
                 } header: {
                     Text(set.name)
                 }
