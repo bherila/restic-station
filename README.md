@@ -86,10 +86,12 @@ Run `restic-station --help` for the full subcommand list (`config`, `excludes`, 
 
 ```sh
 brew install xcodegen restic
-./scripts/bootstrap.sh        # runs xcodegen generate
-open ResticStation.xcodeproj  # or: xcodebuild -scheme "Restic Station" build
+./scripts/build-macos.sh -configuration Debug build  # generates the project and builds it
+open ResticStation.xcodeproj  # optional, for editing
 swift test --package-path Core
 ```
+
+The build script places Debug and Release products under `build.noindex/Build/Products/` to keep development copies out of Spotlight. Copy the app bundle itself to Applications for normal discovery.
 
 > **Note:** background-agent (SMAppService) and Full Disk Access behavior can only be tested with the app copied to `/Applications` — see [`docs/keychain-and-fda.md`](docs/keychain-and-fda.md).
 

@@ -51,6 +51,25 @@ public final class LaunchdManager: ObservableObject {
     /// false "broken installation" diagnosis.
     public let embeddedAgentExists: Bool
 
+    enum LoadState: Equatable, Sendable {
+        case unchecked, loaded, missing, unknown
+
+        init(exitCode: Int32?) {
+            switch exitCode {
+            case 0: self = .loaded
+            case 113: self = .missing // launchctl reports "could not find service"
+            default: self = .unknown
+            }
+        }
+
+        var needsAttention: Bool { self == .missing || self == .unknown }
+    }
+
+    @Published private(set) var loadState: LoadState = .unchecked
+    @Published private(set) var lastChecked: Date?
+    @Published private(set) var checking = false
+    private var probeGeneration = 0
+
     private let service: SMAppService
     private let bundlePath: String
 
@@ -74,10 +93,29 @@ public final class LaunchdManager: ObservableObject {
     public func refreshStatus() {
         status = service.status
         diagnostic = Self.diagnostic(for: status, bundlePath: bundlePath)
+        probeGeneration &+= 1
+        let generation = probeGeneration
+        guard status == .enabled else {
+            checking = false
+            lastChecked = Date()
+            loadState = .unchecked
+            return
+        }
+        checking = true
+        Task { [weak self] in
+            let result = try? await DefaultProcessRunner().run(
+                [LaunchctlCommand.executablePath] + LaunchctlCommand.printArgv(uid: getuid()),
+                env: nil, currentDirectory: nil, onStdoutLine: nil, onStderrLine: nil, timeout: 5
+            )
+            // Returning from System Settings or changing registration supersedes an old probe.
+            guard let self, self.probeGeneration == generation else { return }
+            self.loadState = LoadState(exitCode: result?.exitCode)
+            self.lastChecked = Date()
+            self.checking = false
+        }
     }
 
-    /// `true` when the agent is registered and enabled — i.e. scheduled
-    /// backups will actually run with the app closed.
+    /// Registration alone does not establish that launchd loaded the job.
     public var isEnabled: Bool {
         status == .enabled
     }

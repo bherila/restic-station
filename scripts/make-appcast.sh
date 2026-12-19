@@ -47,7 +47,7 @@ command -v jq >/dev/null || die "jq is required"
 OPENSSL=""
 for candidate in "${OPENSSL_BIN:-}" /opt/homebrew/bin/openssl /usr/local/bin/openssl openssl; do
     [ -n "$candidate" ] || continue
-    if "$candidate" version 2>/dev/null | grep -q '^OpenSSL 3'; then OPENSSL=$candidate; break; fi
+    if "$candidate" version 2>/dev/null | grep '^OpenSSL 3' >/dev/null; then OPENSSL=$candidate; break; fi
 done
 [ -n "$OPENSSL" ] || die "OpenSSL 3 is required to verify the signature (brew install openssl@3)"
 

@@ -365,10 +365,10 @@ build_helper() {
     fi
 
     command -v xcodebuild >/dev/null 2>&1 || { echo "FATAL: xcodebuild not found." >&2; exit 1; }
-    log "Building via xcodebuild -derivedDataPath \"$WORK/dd\""
-    (cd "$REPO_ROOT" && xcodebuild -scheme "Restic Station" build CODE_SIGNING_ALLOWED=NO -derivedDataPath "$WORK/dd")
+    log "Building via xcodebuild -derivedDataPath \"$WORK/dd.noindex\""
+    (cd "$REPO_ROOT" && xcodebuild -scheme "Restic Station" build CODE_SIGNING_ALLOWED=NO -derivedDataPath "$WORK/dd.noindex")
 
-    local app="$WORK/dd/Build/Products/Debug/Restic Station.app"
+    local app="$WORK/dd.noindex/Build/Products/Debug/Restic Station.app"
     HELPER="$app/Contents/MacOS/restic-station-helper"
     [[ -x "$HELPER" ]] || { echo "FATAL: helper not found at $HELPER after build." >&2; exit 1; }
 }
@@ -1550,16 +1550,16 @@ assert_fixture_flow() {
     rc=$?
     set -e
     [[ $rc -eq 0 ]] || fail "$step" "config validate exited $rc: $out"
-    echo "$out" | grep -q "RUNS HERE" \
+    echo "$out" | grep "RUNS HERE" >/dev/null \
         || fail "$step" "did not report the \"Projects\" set as RUNS HERE: $out"
-    echo "$out" | grep -q "does not run here" \
+    echo "$out" | grep "does not run here" >/dev/null \
         || fail "$step" "did not report the Mac-only \"Mac Photos Library\" set as excluded: $out"
-    echo "$out" | grep -q "disabled on this machine" \
+    echo "$out" | grep "disabled on this machine" >/dev/null \
         || fail "$step" "did not explain WHY the Mac-only set is excluded: $out"
     # Only one of the two sets is disabled here — "nothing will run" is the
     # ALL-disabled message (headless-cli-test.sh covers that case) and must
     # NOT appear for this config.
-    if echo "$out" | grep -q "nothing will run on this machine"; then
+    if echo "$out" | grep "nothing will run on this machine" >/dev/null; then
         fail "$step" "wrongly reported nothing running, when the \"Projects\" set is enabled here: $out"
     fi
     log "$step OK"
