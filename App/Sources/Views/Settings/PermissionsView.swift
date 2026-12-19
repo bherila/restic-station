@@ -15,13 +15,12 @@ import SwiftUI
 /// wrong, and offers exactly one next step.
 struct PermissionsView: View {
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var launchd: LaunchdManager
     @StateObject private var pane = PermissionsPaneModel()
 
     var body: some View {
         Form {
             fullDiskAccessSection
-            backgroundAgentSection
+            BackgroundAgentSection(pane: pane)
         }
         .formStyle(.grouped)
         .onAppear { pane.refreshAppVerdict() }
@@ -109,16 +108,27 @@ struct PermissionsView: View {
         }
     }
 
-    // MARK: - Background agent
+    private func tone(for verdict: FdaVerdict) -> StatusTone {
+        switch verdict {
+        case .granted: return .ok
+        case .denied: return .problem
+        case .unknown: return .unknown
+        }
+    }
+}
 
-    @ViewBuilder
-    private var backgroundAgentSection: some View {
+struct BackgroundAgentSection: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var launchd: LaunchdManager
+    @ObservedObject var pane: PermissionsPaneModel
+
+    var body: some View {
         Section {
             StatusRow(
                 title: "Background agent",
                 tone: agentTone,
                 badgeLabel: agentLabel,
-                detail: launchd.diagnostic ?? "Registered and running on schedule."
+                detail: launchd.diagnostic ?? loadDetail
             )
 
             switch launchd.status {
@@ -186,15 +196,25 @@ struct PermissionsView: View {
         } header: {
             Text("Background agent")
         } footer: {
-            Text("Runs backups on schedule even when Restic Station is closed.")
+            Text("When enabled, macOS starts a separate helper every two minutes while you’re signed in. "
+                + "It checks for work even when Restic Station is closed. Enabling it can start overdue backups immediately.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
     }
 
+    private var loadDetail: String {
+        switch launchd.loadState {
+        case .unchecked: return "Checking whether macOS loaded the helper…"
+        case .loaded: return "macOS has loaded the helper. Check the last backup and next due time for each set."
+        case .missing: return "macOS hasn’t loaded the helper. Open the installed copy in Applications. If Check Now still reports this problem, choose Remove, then Enable."
+        case .unknown: return "Couldn’t verify the helper with macOS. Check again in Backup Sets → Schedules."
+        }
+    }
+
     private var agentTone: StatusTone {
         switch launchd.status {
-        case .enabled: return .ok
+        case .enabled: return launchd.loadState == .loaded ? .ok : .warning
         case .requiresApproval: return .warning
         case .notRegistered, .notFound: return .problem
         @unknown default: return .unknown
@@ -203,7 +223,13 @@ struct PermissionsView: View {
 
     private var agentLabel: String {
         switch launchd.status {
-        case .enabled: return "Enabled"
+        case .enabled:
+            switch launchd.loadState {
+            case .loaded: return "Loaded"
+            case .missing: return "Not loaded"
+            case .unknown: return "Unverified"
+            case .unchecked: return "Checking"
+            }
         case .requiresApproval: return "Requires approval"
         case .notRegistered: return "Not registered"
         case .notFound: return launchd.embeddedAgentExists ? "Not registered" : "Not found"
@@ -211,13 +237,6 @@ struct PermissionsView: View {
         }
     }
 
-    private func tone(for verdict: FdaVerdict) -> StatusTone {
-        switch verdict {
-        case .granted: return .ok
-        case .denied: return .problem
-        case .unknown: return .unknown
-        }
-    }
 }
 
 // MARK: - PermissionsPaneModel

@@ -86,7 +86,7 @@ FRONTMATTER="$(awk 'NR==1 && $0=="---" {inside=1; next} inside && $0=="---" {exi
 SKILL_NAME="$(printf '%s\n' "$FRONTMATTER" | sed -n 's/^name:[[:space:]]*//p')"
 [[ "$SKILL_NAME" == "$(basename "$SKILL_DIR")" ]] \
     || fail "SKILL.md name '$SKILL_NAME' does not match its directory '$(basename "$SKILL_DIR")'"
-printf '%s\n' "$FRONTMATTER" | grep -q '^description:[[:space:]]*[^[:space:]]' || fail "SKILL.md has no description"
+printf '%s\n' "$FRONTMATTER" | grep '^description:[[:space:]]*[^[:space:]]' >/dev/null || fail "SKILL.md has no description"
 for heading in "## Always" "## Never" "## Sequences"; do
     grep -qxF "$heading" "$SKILL" || fail "SKILL.md is missing the '$heading' section"
 done
@@ -121,7 +121,7 @@ while IFS= read -r id; do
     [[ "$(head -n1 "$WORK/steps")" == "restic-station capabilities --json" ]] \
         || fail "$id: does not start with restic-station capabilities --json"
     if grep -qx 'ask-user' "$WORK/steps"; then
-        sed '/^ask-user$/,$d' "$WORK/steps" | grep -q '^restic-station config validate' \
+        sed '/^ask-user$/,$d' "$WORK/steps" | grep '^restic-station config validate' >/dev/null \
             || fail "$id: asks for authorization before running config validate"
     fi
     authorized=false

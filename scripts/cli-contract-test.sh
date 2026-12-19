@@ -289,7 +289,7 @@ awk '/^## Command matrix/{flag=1; next} /^## /{flag=0} flag && /^\| `/' "$DOC" \
 | while IFS= read -r row; do
     cell1=$(printf '%s' "$row" | awk -F'|' '{print $2}')
     cell2=$(printf '%s' "$row" | awk -F'|' '{print $3}')
-    if printf '%s' "$cell2" | grep -q "✅"; then mode=json; else mode=nojson; fi
+    if printf '%s' "$cell2" | grep "✅" >/dev/null; then mode=json; else mode=nojson; fi
     prefix=""
     # shellcheck disable=SC2016 # literal backticks, not command substitution
     printf '%s\n' "$cell1" | grep -o '`[^`]*`' | tr -d '`' | while IFS= read -r tok; do

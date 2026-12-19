@@ -536,3 +536,21 @@ The app never computes schedules. It renders `schedule-state.json` + `repo-statu
 The Linux equivalent of that last line is `systemctl --user start
 restic-station.service`, but nothing in the project runs it: there is no UI to
 edit config from, so there is no moment at which a tick needs forcing.
+
+### Schedule diagnostics on macOS
+
+In Backup Sets → Schedules, Check Now reads settings, history and registration.
+When registration is enabled, the app also asks launchd whether it has the job
+loaded (`launchctl print` for the helper in this user’s GUI domain). It checks
+on activation and approximately every two minutes while the app is open.
+An unsuccessful query is unverified unless macOS specifically reports the
+service missing. Registration and a loaded job do not prove backups succeeded.
+
+The view uses Core’s per-machine due dates. Two tick intervals (four minutes)
+after a due time, a set with no active work is marked overdue. A first backup
+still uses the first-backup rule above. A late start can mean sleep, another
+long backup, or a failed job. The warning never changes the schedule or
+launches work. Enabling the background agent is a separate action and can
+immediately start due work. It runs while the user is signed in, independently
+of the app. Back Up Now follows the existing manual path, including the source
+sync preview where configured.

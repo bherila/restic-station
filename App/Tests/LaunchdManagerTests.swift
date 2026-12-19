@@ -31,3 +31,34 @@ struct LaunchdManagerTests {
         #expect(message?.contains("reinstalling") == true)
     }
 }
+
+@Suite("Schedule checks")
+struct ScheduleCheckTests {
+    @Test("Only a successful query establishes launchd presence")
+    func loadState() {
+        typealias State = LaunchdManager.LoadState
+        #expect(State(exitCode: 0) == .loaded)
+        #expect(State(exitCode: 113) == .missing)
+        #expect(State(exitCode: 1) == .unknown)
+        #expect(State(exitCode: nil) == .unknown)
+        #expect(State.missing.needsAttention)
+        #expect(State.unknown.needsAttention)
+        #expect(!State.loaded.needsAttention)
+        #expect(!State.unchecked.needsAttention)
+    }
+
+    @Test("A past slot warns after two ticks, without overriding busy or the first-backup policy")
+    func overdue() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        func late(_ due: Date, first: Bool = false, busy: Bool = false) -> Bool {
+            AppModel.scheduleOverdue(nextDue: due, firstBackupOverdue: first, busy: busy, now: now)
+        }
+        #expect(!late(now.addingTimeInterval(1)))
+        #expect(!late(now.addingTimeInterval(-239)))
+        #expect(late(now.addingTimeInterval(-240)))
+        #expect(!late(now.addingTimeInterval(-86400), busy: true))
+        #expect(!late(.distantPast))
+        #expect(late(.distantPast, first: true))
+        #expect(!late(.distantPast, first: true, busy: true))
+    }
+}

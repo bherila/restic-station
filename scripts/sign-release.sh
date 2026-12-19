@@ -68,7 +68,7 @@ verify_release_signature() {
     codesign --verify --deep --strict "$APP" || die "the bundle's code signature does not verify"
     expect_requirement "$APP" "$APP_IDENTIFIER"
     expect_requirement "$HELPER" "$HELPER_IDENTIFIER"
-    if codesign -d --entitlements - "$APP" 2>/dev/null | grep -q get-task-allow; then
+    if codesign -d --entitlements - "$APP" 2>/dev/null | grep get-task-allow >/dev/null; then
         die "the app carries the debug-only get-task-allow entitlement"
     fi
 }
@@ -93,7 +93,7 @@ fi
 # Select the identity by its certificate hash, never by name: a second
 # certificate with the same common name must not be able to sign a release.
 IDENTITY=$(echo "$EXPECTED_LEAF" | tr '[:lower:]' '[:upper:]')
-security find-identity -p codesigning ${KEYCHAIN:+"$KEYCHAIN"} | grep -q "$IDENTITY" \
+security find-identity -p codesigning ${KEYCHAIN:+"$KEYCHAIN"} | grep "$IDENTITY" >/dev/null \
     || die "the release signing identity ($IDENTITY) is not in ${KEYCHAIN:-the keychain search list}"
 
 sign() {

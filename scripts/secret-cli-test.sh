@@ -243,7 +243,7 @@ else
     #     FileSecretStore and restic authenticates with it.
     "$HELPER" run-set --set "$SET_ID" --kind backup
     SNAPSHOTS="$(RESTIC_PASSWORD_COMMAND="$PWCMD" "$RESTIC_BIN" -r "$REPO" snapshots --json)"
-    printf '%s' "$SNAPSHOTS" | grep -q '"short_id"' \
+    printf '%s' "$SNAPSHOTS" | grep '"short_id"' >/dev/null \
         || fail "no snapshot after run-set: $SNAPSHOTS"
     ok "helper run-set produced a snapshot through FileSecretStore"
 
@@ -279,7 +279,7 @@ set -e
 [[ $GONE_RC -eq 1 ]] || fail "expected exit 1 reading a removed password, got $GONE_RC"
 ok "the password really is gone"
 
-"$HELPER" secret list | grep -q "no destination has a stored password" \
+"$HELPER" secret list | grep "no destination has a stored password" >/dev/null \
     || fail "secret list should report an empty store"
 ok "secret list reports an empty store"
 

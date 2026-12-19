@@ -110,7 +110,7 @@ step "Core package tests"  swift test --package-path Core
 if command -v xcodebuild >/dev/null 2>&1 && xcodebuild -version >/dev/null 2>&1; then
     step "xcodegen" xcodegen generate
     step "app builds" xcodebuild -scheme "Restic Station" build \
-        CODE_SIGNING_ALLOWED=NO -derivedDataPath "$REPO_ROOT/.build/local-ci-dd"
+        CODE_SIGNING_ALLOWED=NO -derivedDataPath "$REPO_ROOT/.build/local-ci-dd.noindex"
 else
     skip "app builds" "no usable Xcode on this machine"
 fi
@@ -142,11 +142,11 @@ cross_compile_linux() {
     "$LINUX_SWIFT" build --swift-sdk aarch64-swift-linux-musl \
         --scratch-path "$REPO_ROOT/.build/linux-x" || return 1
     local binary="$REPO_ROOT/.build/linux-x/aarch64-swift-linux-musl/debug/restic-station-helper"
-    file "$binary" | grep -q "ELF 64-bit LSB executable, ARM aarch64" || {
+    file "$binary" | grep "ELF 64-bit LSB executable, ARM aarch64" >/dev/null || {
         echo "cross-compiled artifact is not an aarch64 ELF"
         return 1
     }
-    file "$binary" | grep -q "statically linked" || {
+    file "$binary" | grep "statically linked" >/dev/null || {
         echo "cross-compiled artifact is not statically linked"
         return 1
     }

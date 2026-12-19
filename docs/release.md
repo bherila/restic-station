@@ -22,6 +22,11 @@ After editing: `./scripts/bootstrap.sh` (re-runs `xcodegen generate`), commit as
 
 ## 2. Build — `scripts/release.sh build`
 
+The release script uses `scripts/build-macos.sh` for the universal build.
+Derived data lives in `build.noindex` and the temporary signing and archive
+copy in `dist/stage-<tag>.noindex`. The installed app name and the archive
+layout are unchanged.
+
 Requires a machine with full Xcode (not CLT-only). Build the release
 artifacts **before** step 5, so the manual verification runs against the
 exact files that will be published:

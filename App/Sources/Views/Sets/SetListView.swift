@@ -22,6 +22,7 @@ struct SetListView: View {
 
     /// The set the delete confirmation is about (`nil` = not shown).
     @State private var pendingDeletion: BackupSet?
+    @State private var showingSchedules = false
     @State private var showingEffectivePlan = false
 
     var body: some View {
@@ -32,14 +33,35 @@ struct SetListView: View {
                 } else {
                     emptyState
                 }
+            } else if showingSchedules {
+                SchedulesView(onEdit: onEdit)
             } else {
-                table
+                VStack(spacing: 0) {
+                    if let warning = model.scheduleWarning {
+                        HStack {
+                            Label(warning, systemImage: "exclamationmark.triangle")
+                            Spacer()
+                            Button("Manage Schedules") { showingSchedules = true }
+                        }
+                        .padding(12)
+                        .background(Color.orange.opacity(0.1))
+                    }
+                    table
+                }
             }
         }
         .navigationTitle("Restic Station")
-        .navigationSubtitle("Backup Sets")
+        .navigationSubtitle(showingSchedules ? "Schedules" : "Backup Sets")
         .toolbar {
             ToolbarItemGroup {
+                Button {
+                    showingSchedules.toggle()
+                } label: {
+                    Label(showingSchedules ? "Backup Sets" : "Schedules",
+                          systemImage: showingSchedules ? "list.bullet" : "calendar.badge.clock")
+                }
+                .disabled(model.config.sets.isEmpty)
+                .help(showingSchedules ? "Return to backup sets" : "Check and manage scheduled backups")
                 Button {
                     onCreate()
                 } label: {
@@ -57,7 +79,7 @@ struct SetListView: View {
                 } label: {
                     Label("Delete Backup Set", systemImage: "trash")
                 }
-                .disabled(selectedSet == nil)
+                .disabled(showingSchedules || selectedSet == nil)
                 .help("Delete the selected backup set")
 
                 Button {

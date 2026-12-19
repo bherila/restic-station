@@ -129,13 +129,12 @@ build() {
     mkdir -p "$DIST" "dist/linux-$TAG"
 
     step "Release build (universal)"
-    ./scripts/bootstrap.sh >/dev/null
-    rm -rf build/Build/Products/Release
-    xcodebuild -scheme "Restic Station" -configuration Release -derivedDataPath build \
+    rm -rf build.noindex/Build/Products/Release
+    ./scripts/build-macos.sh -configuration Release \
         -destination 'generic/platform=macOS' -packageAuthorizationProvider netrc \
         ONLY_ACTIVE_ARCH=NO build >"$DIST/../xcodebuild-$TAG.log" 2>&1 \
         || die "xcodebuild failed — see dist/xcodebuild-$TAG.log"
-    local app="build/Build/Products/Release/$APP_NAME"
+    local app="build.noindex/Build/Products/Release/$APP_NAME"
     local binary
     for binary in "$app/Contents/MacOS/Restic Station" "$app/Contents/MacOS/restic-station-helper" \
         "$app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"; do
@@ -152,7 +151,7 @@ build() {
     # One private copy, verified, from which both archives are made: the
     # shared build directory can be rewritten by another xcodebuild while
     # this runs, and each archive must contain bytes that were verified.
-    local stage="dist/stage-$TAG"
+    local stage="dist/stage-$TAG.noindex"
     rm -rf "$stage"
     mkdir -p "$stage"
     ditto "$app" "$stage/$APP_NAME"
