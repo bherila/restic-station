@@ -53,6 +53,12 @@ struct MenuBarView: View {
                 Divider()
             }
 
+            if let warning = model.scheduleWarning {
+                Text(warning)
+                Text("Open Backup Sets → Schedules to review.")
+                Divider()
+            }
+
             if model.setHealths.isEmpty {
                 // An unreadable config already said why the list is empty.
                 if model.configFileProblem == nil {

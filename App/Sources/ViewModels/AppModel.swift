@@ -154,6 +154,20 @@ final class AppModel: ObservableObject {
 
     /// One entry per configured set, in config order.
     @Published private(set) var setHealths: [SetHealth] = []
+    @Published private(set) var overdueSetIDs: Set<UUID> = []
+
+    var scheduleWarning: String? {
+        guard !resolvedConfig.sets.isEmpty, scheduleStateFailure == nil, configLoadError == nil else { return nil }
+        if !launchd.isEnabled { return launchd.diagnostic ?? "Check background agent registration." }
+        if launchd.loadState.needsAttention {
+            return launchd.loadState == .missing
+                ? "The background agent is enabled but macOS hasn’t loaded it."
+                : "Couldn’t verify the background agent. Check the schedule again."
+        }
+        if !overdueSetIDs.isEmpty { return "One or more backups are overdue on this Mac." }
+        return nil
+    }
+
     /// Drives the menu bar icon (`docs/ui-spec.md` §Menu bar).
     @Published private(set) var appHealth: AppHealth = .idle
 
@@ -341,10 +355,13 @@ final class AppModel: ObservableObject {
         launchd.refreshStatus()
         recomputeDerivedState()
         healthRefreshTask = Task { @MainActor [weak self] in
+            var intervals = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.healthRefreshIntervalNanoseconds)
                 guard !Task.isCancelled else { return }
                 guard let self else { return }
+                intervals += 1
+                if intervals.isMultiple(of: 4) { self.launchd.refreshStatus() }
                 await self.stateWatcher.refreshAuditHealthOffMain()
                 self.recomputeDerivedState()
             }
@@ -752,6 +769,10 @@ final class AppModel: ObservableObject {
             secretAttention: stateWatcher.secretAttention,
             runLiveness: runLiveness
         )
+        overdueSetIDs = Set(setHealths.filter {
+            Self.scheduleOverdue(nextDue: $0.nextDue, firstBackupOverdue: $0.firstBackupOverdue,
+                                 busy: $0.isRunning || pendingActionSetIds.contains($0.setId), now: currentDate)
+        }.map(\.setId))
         let derivedHealth = HealthDerivation.appHealth(
             setHealths: setHealths,
             runsInFlight: Array(stateWatcher.currentRuns.values),
@@ -781,10 +802,18 @@ final class AppModel: ObservableObject {
         // only for destructive-audit failures, otherwise make this warning
         // visible even when no app window survives.
         appHealth = Self.health(
-            derivedHealth,
+            derivedHealth == .idle && scheduleWarning != nil ? .warning : derivedHealth,
             pendingSecretRollbackError: pendingSecretRollbackError,
             configFileProblem: configFileProblem
         )
+    }
+
+    /// Display only. Give launchd two ticks for catch-up. A new set has a
+    /// sentinel due date and uses Core’s separate first-backup grace period.
+    nonisolated static func scheduleOverdue(nextDue: Date, firstBackupOverdue: Bool, busy: Bool, now: Date) -> Bool {
+        guard !busy else { return false }
+        if nextDue == .distantPast { return firstBackupOverdue }
+        return now.timeIntervalSince(nextDue) >= 240
     }
 
     /// A config this app cannot read means scheduled backups on this
