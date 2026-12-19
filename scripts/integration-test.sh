@@ -365,10 +365,10 @@ build_helper() {
     fi
 
     command -v xcodebuild >/dev/null 2>&1 || { echo "FATAL: xcodebuild not found." >&2; exit 1; }
-    log "Building via xcodebuild -derivedDataPath \"$WORK/dd\""
-    (cd "$REPO_ROOT" && xcodebuild -scheme "Restic Station" build CODE_SIGNING_ALLOWED=NO -derivedDataPath "$WORK/dd")
+    log "Building via xcodebuild -derivedDataPath \"$WORK/dd.noindex\""
+    (cd "$REPO_ROOT" && xcodebuild -scheme "Restic Station" build CODE_SIGNING_ALLOWED=NO -derivedDataPath "$WORK/dd.noindex")
 
-    local app="$WORK/dd/Build/Products/Debug/Restic Station.app"
+    local app="$WORK/dd.noindex/Build/Products/Debug/Restic Station.app"
     HELPER="$app/Contents/MacOS/restic-station-helper"
     [[ -x "$HELPER" ]] || { echo "FATAL: helper not found at $HELPER after build." >&2; exit 1; }
 }

@@ -110,7 +110,7 @@ step "Core package tests"  swift test --package-path Core
 if command -v xcodebuild >/dev/null 2>&1 && xcodebuild -version >/dev/null 2>&1; then
     step "xcodegen" xcodegen generate
     step "app builds" xcodebuild -scheme "Restic Station" build \
-        CODE_SIGNING_ALLOWED=NO -derivedDataPath "$REPO_ROOT/.build/local-ci-dd"
+        CODE_SIGNING_ALLOWED=NO -derivedDataPath "$REPO_ROOT/.build/local-ci-dd.noindex"
 else
     skip "app builds" "no usable Xcode on this machine"
 fi
