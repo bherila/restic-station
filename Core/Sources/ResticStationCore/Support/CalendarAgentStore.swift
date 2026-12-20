@@ -71,6 +71,23 @@ public struct CalendarAgentStore: Sendable {
         return bytes
     }
 
+    /// Stage privately even with a group-writable umask. Install and
+    /// rollback both require the exact revision we observed on disk.
+    private func install(_ data: Data, replacing previous: Data?) throws {
+        let temp = file.deletingLastPathComponent().appendingPathComponent(".calendar-" + UUID().uuidString)
+        try DurableFile.writeSynced(data, to: temp, exclusive: true, mode: 0o600)
+        let installed = try AtomicFile.replaceIfMatches(
+            from: temp, to: file,
+            expectedFingerprint: previous.map { SHA256Digest.hex($0) } ?? "absent",
+            candidateFingerprint: SHA256Digest.hex(data)
+        )
+        guard installed else {
+            try? FileManager.default.removeItem(at: temp)
+            throw CalendarAgentError.unmanaged
+        }
+        DurableFile.syncDirectoryAfterInstall(of: file)
+    }
+
     @discardableResult
     func replace(_ action: Action, with plan: CalendarAgent?) async throws -> Bool {
         let fm = FileManager.default
@@ -103,7 +120,7 @@ public struct CalendarAgentStore: Sendable {
         if loaded { _ = try await command(["bootout", domain, file.path]) }
         do {
             if let next {
-                try next.write(to: file, options: previous == nil ? .withoutOverwriting : .atomic)
+                try install(next, replacing: previous)
                 tick.release() // RunAtLoad must be able to take the lock
                 _ = try await command(["bootstrap", domain, file.path])
             } else if previous != nil {
@@ -117,7 +134,7 @@ public struct CalendarAgentStore: Sendable {
                 let disk = try read()
                 if disk == next || disk == previous {
                     if let previous {
-                        try previous.write(to: file, options: .atomic)
+                        try install(previous, replacing: disk)
                         if loaded { _ = try await command(["bootstrap", domain, file.path]) }
                     } else if disk != nil {
                         try fm.removeItem(at: file)

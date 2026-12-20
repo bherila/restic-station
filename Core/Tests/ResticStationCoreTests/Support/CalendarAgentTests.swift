@@ -70,6 +70,10 @@ import Testing
         let store = CalendarAgentStore(file: file, paths: paths, runner: runner)
         let plan = CalendarAgent(schedules: [.daily(hour: 1, minute: 0)], checks: false)
         let edit = CalendarAgent(schedules: [.daily(hour: 2, minute: 0)], checks: false)
+        func expectPrivatePlist() throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            #expect(attributes[.posixPermissions] as? Int == 0o600)
+        }
         let domain = "gui/\(getuid())"
         typealias Step = FakeProcessRunner.Expectation
         let query = ["/bin/launchctl", "print", domain + "/" + LaunchctlCommand.helperLabel]
@@ -81,6 +85,7 @@ import Testing
         #expect(runner.invocations.isEmpty)
         runner.script = [missing, load]
         try await store.replace(.enable, with: plan)
+        try expectPrivatePlist()
         #expect(try Data(contentsOf: file) == plan.propertyList())
         #expect(runner.script.isEmpty)
         let tick = FileLock(path: paths.tickLockFile, trustedRoot: paths.root)
@@ -88,13 +93,16 @@ import Testing
         runner.script = [loaded]
         await #expect(throws: CalendarAgentError.self) { try await store.replace(.update, with: edit) }
         tick.release()
+        try expectPrivatePlist()
         #expect(try Data(contentsOf: file) == plan.propertyList())
         runner.script = [loaded, unload, Step(argvPrefix: load.argvPrefix, exitCode: 5), missing, load]
         await #expect(throws: CalendarAgentError.self) { try await store.replace(.update, with: edit) }
         #expect(runner.script.isEmpty)
+        try expectPrivatePlist()
         #expect(try Data(contentsOf: file) == plan.propertyList())
         runner.script = [loaded, unload, load]
         try await store.replace(.update, with: edit)
+        try expectPrivatePlist()
         #expect(try Data(contentsOf: file) == edit.propertyList())
         runner.script = [loaded, unload]
         try await store.replace(.remove, with: nil)
