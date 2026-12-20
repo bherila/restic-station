@@ -14,6 +14,49 @@ struct Tick: AsyncParsableCommand {
     )
 
     func run() async throws {
+        #if os(macOS)
+        let calendarJob = ProcessInfo.processInfo.environment["RESTIC_STATION_CALENDAR"] != nil
+        #else
+        let calendarJob = false
+        #endif
+        try await Self.runPasses(calendarJob: calendarJob, pass: runPass) {
+            try await Task.sleep(for: .seconds(120))
+        }
+    }
+
+    struct DeferredWork {
+        private(set) var pending = false
+
+        mutating func record(backup: SetRunOutcome) {
+            switch backup {
+            case .retryable, .skipped: pending = true
+            default: break
+            }
+        }
+
+        mutating func record(check: CheckRunOutcome) {
+            switch check {
+            case .retryable, .skipped: pending = true
+            default: break
+            }
+        }
+    }
+
+    static func runPasses(
+        calendarJob: Bool, pass: (inout DeferredWork) async throws -> Void,
+        wait: () async throws -> Void
+    ) async throws {
+        while true {
+            var work = DeferredWork()
+            try await pass(&work)
+            guard calendarJob && work.pending else { return }
+            // No tick lock or config snapshot survives this wait. Removal
+            // and schedule edits can unload the sleeping job safely.
+            try await wait()
+        }
+    }
+
+    private func runPass(_ work: inout DeferredWork) async throws {
         let paths = AppPaths.default()
         // Not `try?`. A data directory that cannot be created means this
         // tick can do nothing at all, and discarding the error handed that
@@ -139,6 +182,7 @@ struct Tick: AsyncParsableCommand {
             )
             if backupDue {
                 let outcome = await context.engine.runSet(set, trigger: .scheduled)
+                work.record(backup: outcome)
                 print("set \"\(set.name)\": \(describe(outcome))")
                 // A set that cannot take its own lock is a broken machine,
                 // not a skipped cycle. Recorded here and reported at the end
@@ -157,6 +201,7 @@ struct Tick: AsyncParsableCommand {
                 let checkDue = ScheduleMath.checkIsDue(lastCheckStart: setScheduleState?.lastCheckStart, now: now)
                 if checkDue {
                     let outcome = await context.engine.runCheck(set, trigger: .scheduled)
+                    work.record(check: outcome)
                     print("set \"\(set.name)\": check \(describe(outcome))")
                     if case .infrastructureFailure = outcome {
                         infrastructureFailures.append(

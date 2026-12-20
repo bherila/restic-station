@@ -45,6 +45,7 @@ coalesces missed calendar events on wake. The user must be logged in.
 - The app regenerates an enabled calendar after relevant saves and reloads.
   It holds a management lock across changes, refuses foreign files and jobs,
   and takes `tick.lock` before unloading. Busy edits retry while the app is open.
+  When a backup or check is temporarily blocked (including a locked login keychain or busy set), the calendar helper releases the tick lock and waits two minutes before another pass. Each pass reads fresh state. Idle jobs exit immediately.
   The previous plist is restored after a failed bootstrap when the job is
   confirmed absent. After a crash or an external edit, inspect Schedules and
   choose Repair Schedule if the active calendar differs from the config.

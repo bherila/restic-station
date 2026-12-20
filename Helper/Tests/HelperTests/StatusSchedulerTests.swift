@@ -8,6 +8,25 @@ import ResticStationCore
 
 @Suite("status launchd scheduler probe")
 struct StatusSchedulerTests {
+    @Test func calendarRetriesOnlyDeferredWork() async throws {
+        for calendarJob in [false, true] {
+            var passes = 0
+            var waits = 0
+            try await Tick.runPasses(calendarJob: calendarJob) { work in
+                passes += 1
+                if passes == 1 { work.record(backup: .retryable(reason: "locked")) }
+                if passes == 2 { work.record(check: .retryable(reason: "locked")) }
+                if passes == 3 { work.record(backup: .skipped) }
+                work.record(check: .misconfigured(reason: "absent"))
+            } wait: {
+                waits += 1
+                try #require(waits <= 3)
+            }
+            #expect(passes == (calendarJob ? 4 : 1))
+            #expect(waits == (calendarJob ? 3 : 0))
+        }
+    }
+
     final class Runner: ProcessRunning, @unchecked Sendable {
         private let lock = NSLock()
         private let result: Result<ProcessResult, ProcessRunnerError>
