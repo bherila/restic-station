@@ -27,6 +27,36 @@ struct StatusSchedulerTests {
         }
     }
 
+    @Test func longBackupCatchesNextWeeklySlotAndCheckThenExits() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let first = try #require(calendar.date(from: DateComponents(year: 2026, month: 1, day: 4, hour: 2, minute: 30)))
+        let weekly = Schedule.weekly(weekday: 1, hour: 3, minute: 30)
+        var last = first.addingTimeInterval(-7 * 86400 + 3600)
+        var now = first
+        var passes = 0
+        var backups = 0
+        try await Tick.runPasses(calendarJob: true) { work in
+            passes += 1
+            try #require(passes <= 4)
+            let snapshot = now
+            if passes == 1 {
+                now = first.addingTimeInterval(90 * 60)
+                work.record(backup: .completed(status: .success, groupId: "first", children: []))
+            }
+            if ScheduleMath.isDue(schedule: weekly, lastRunStart: last, now: snapshot, calendar: calendar) {
+                #expect(passes == 2)
+                last = snapshot
+                backups += 1
+                work.record(backup: .completed(status: .warning, groupId: "second", children: []))
+            } else if passes == 3 {
+                work.record(check: .completed(.success))
+            }
+        } wait: { Issue.record("Completed work should be followed up immediately") }
+        #expect(backups == 1)
+        #expect(passes == 4)
+    }
+
     final class Runner: ProcessRunning, @unchecked Sendable {
         private let lock = NSLock()
         private let result: Result<ProcessResult, ProcessRunnerError>

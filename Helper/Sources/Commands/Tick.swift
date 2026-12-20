@@ -8,7 +8,7 @@ import ResticStationCore
 struct Tick: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "tick",
-        abstract: "Run one scheduling pass (invoked by the host scheduler). "
+        abstract: "Evaluate scheduled work (invoked by the host scheduler). "
             + "Exit 0 always, except unreadable schedule state, a hard config-load error, "
             + "or a data directory or tick lock that cannot be used at all (exit 1)."
     )
@@ -24,39 +24,47 @@ struct Tick: AsyncParsableCommand {
         }
     }
 
-    struct DeferredWork {
-        private(set) var pending = false
+    struct PassResult {
+        private(set) var completed = false
+        private(set) var deferred = false
 
         mutating func record(backup: SetRunOutcome) {
             switch backup {
-            case .retryable, .skipped: pending = true
-            default: break
+            case .completed: completed = true
+            case .retryable, .skipped: deferred = true
+            case .misconfigured, .infrastructureFailure: break
             }
         }
 
         mutating func record(check: CheckRunOutcome) {
             switch check {
-            case .retryable, .skipped: pending = true
-            default: break
+            case .completed: completed = true
+            case .retryable, .skipped: deferred = true
+            case .misconfigured, .infrastructureFailure: break
             }
         }
     }
 
     static func runPasses(
-        calendarJob: Bool, pass: (inout DeferredWork) async throws -> Void,
+        calendarJob: Bool, pass: (inout PassResult) async throws -> Void,
         wait: () async throws -> Void
     ) async throws {
         while true {
-            var work = DeferredWork()
+            var work = PassResult()
             try await pass(&work)
-            guard calendarJob && work.pending else { return }
+            guard calendarJob else { return }
+            // launchd can coalesce slots while the helper is running.
+            // Completion advances the attempt timestamp. Read it back
+            // with a new clock snapshot before declaring the job idle.
+            if work.completed { continue }
+            guard work.deferred else { return }
             // No tick lock or config snapshot survives this wait. Removal
             // and schedule edits can unload the sleeping job safely.
             try await wait()
         }
     }
 
-    private func runPass(_ work: inout DeferredWork) async throws {
+    private func runPass(_ work: inout PassResult) async throws {
         let paths = AppPaths.default()
         // Not `try?`. A data directory that cannot be created means this
         // tick can do nothing at all, and discarding the error handed that
