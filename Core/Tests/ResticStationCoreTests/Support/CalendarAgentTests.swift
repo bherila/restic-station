@@ -43,6 +43,24 @@ import Testing
         #expect(job?["StartInterval"] == nil)
     }
 
+    @Test func badTickLockIsNotContention() async throws {
+        let paths = AppPaths(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: paths.root) }
+        try paths.ensureDirectories()
+        try FileManager.default.createDirectory(at: paths.tickLockFile, withIntermediateDirectories: false)
+        let runner = FakeProcessRunner()
+        runner.script = [.init(argvPrefix: ["/bin/launchctl", "print"], exitCode: 113)]
+        let file = paths.root.appendingPathComponent("agents/test.plist")
+        let store = CalendarAgentStore(file: file, paths: paths, runner: runner)
+        do {
+            try await store.replace(.enable, with: CalendarAgent(schedules: [], checks: false))
+            Issue.record("installed despite invalid lock")
+        } catch CalendarAgentError.failed(let message) {
+            #expect(message.contains("tick.lock"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test func installEditRollbackAndRemove() async throws {
         let paths = AppPaths(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: paths.root) }

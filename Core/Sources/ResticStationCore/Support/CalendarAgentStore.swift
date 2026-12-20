@@ -20,6 +20,15 @@ public struct CalendarAgentStore: Sendable {
         self.runner = runner
     }
 
+    public static func acquire(_ lock: FileLock) throws {
+        switch lock.acquire() {
+        case .acquired: return
+        case .busy: throw CalendarAgentError.busy
+        case .failed(let failure):
+            throw CalendarAgentError.failed("Cannot use \(lock.path.lastPathComponent): \(failure)")
+        }
+    }
+
     public static func currentPlan(paths: AppPaths = .default()) throws -> CalendarAgent {
         let config = try ConfigStore(paths: paths).inspect().config
         let machine = try MachineStore.persistentIdentity(paths: paths).load()
@@ -32,7 +41,7 @@ public struct CalendarAgentStore: Sendable {
               getuid() != 0 else { throw CalendarAgentError.unmanaged }
         try paths.ensureDirectories()
         let lock = FileLock(path: paths.locksDir.appendingPathComponent("calendar.lock"), trustedRoot: paths.root)
-        guard case .acquired = lock.acquire() else { throw CalendarAgentError.busy }
+        try CalendarAgentStore.acquire(lock)
         defer { lock.release() }
         return try await replace(action, with: action == .remove ? nil : Self.currentPlan(paths: paths))
     }
@@ -88,7 +97,7 @@ public struct CalendarAgentStore: Sendable {
         }
 
         let tick = FileLock(path: paths.tickLockFile, trustedRoot: paths.root)
-        guard case .acquired = tick.acquire() else { throw CalendarAgentError.busy }
+        try CalendarAgentStore.acquire(tick)
         defer { tick.release() }
         guard try read() == previous else { throw CalendarAgentError.unmanaged }
         if loaded { _ = try await command(["bootout", domain, file.path]) }

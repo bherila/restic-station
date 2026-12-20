@@ -155,7 +155,7 @@ public final class LaunchdManager: ObservableObject {
     private func removeLegacy() async throws {
         let paths = AppPaths.default()
         let lock = FileLock(path: paths.tickLockFile, trustedRoot: paths.root)
-        guard case .acquired = lock.acquire() else { throw CalendarAgentError.busy }
+        try CalendarAgentStore.acquire(lock)
         defer { lock.release() }
         try await service.unregister()
     }
