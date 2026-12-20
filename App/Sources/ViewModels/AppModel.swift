@@ -159,6 +159,8 @@ final class AppModel: ObservableObject {
     var scheduleWarning: String? {
         guard !resolvedConfig.sets.isEmpty, scheduleStateFailure == nil, configLoadError == nil else { return nil }
         if !launchd.isEnabled { return launchd.diagnostic ?? "Check background agent registration." }
+        if let error = launchd.calendarError { return error }
+        if launchd.loadState == .outdated { return "The loaded calendar does not match your schedules. Repair it in Schedules." }
         if launchd.loadState == .launchFailed { return LaunchctlCommand.launchFailureMessage }
         if launchd.loadState.needsAttention {
             return launchd.loadState == .missing
@@ -487,7 +489,7 @@ final class AppModel: ObservableObject {
         recomputeDerivedState()
 
         if ConfigDiff.isScheduleRelevantChange(from: previous, to: newConfig) {
-            launchd.kickstartTick()
+            launchd.scheduleChanged()
         }
         if previousResticPath != resticPath {
             Task { await refreshResticInfo() }
@@ -561,6 +563,7 @@ final class AppModel: ObservableObject {
             }
 
             machine = refreshedMachine
+            let oldResolved = resolvedConfig
             config = snapshot.config
             configFingerprint = snapshot.fingerprint
             // snapshot() intentionally returns an unmigrated legacy config
@@ -584,8 +587,9 @@ final class AppModel: ObservableObject {
                 : nil
             recomputeDerivedState()
 
-            if ConfigDiff.isScheduleRelevantChange(from: previous, to: snapshot.config) {
-                launchd.kickstartTick()
+            if ConfigDiff.isScheduleRelevantChange(from: previous, to: snapshot.config)
+                || ConfigDiff.isScheduleRelevantChange(from: oldResolved, to: resolvedConfig) {
+                launchd.scheduleChanged()
             }
             if previousResticPath != resticPath {
                 Task { await refreshResticInfo() }
@@ -653,6 +657,7 @@ final class AppModel: ObservableObject {
         updated.machineId = machine.machineId
 
         let previousResticPath = resticPath
+        let oldResolved = resolvedConfig
         machine = updated
         resolvedConfig = config.resolved(for: updated).config
         addressableConfig = config.addressable(for: updated)
@@ -660,11 +665,10 @@ final class AppModel: ObservableObject {
         lastConfigError = nil
         recomputeDerivedState()
 
-        // Same rule as `saveConfig(_:)`: a machine that just gained a usable
-        // restic binary should start backing up now, not within
-        // `StartInterval`.
+        if previousResticPath != resticPath || ConfigDiff.isScheduleRelevantChange(from: oldResolved, to: resolvedConfig) {
+            launchd.scheduleChanged()
+        }
         if previousResticPath != resticPath {
-            launchd.kickstartTick()
             Task { await refreshResticInfo() }
         }
     }

@@ -2,7 +2,7 @@ import Foundation
 
 /// **Restic Station never schedules anything itself.** It registers with the
 /// host's own scheduler and lets that scheduler fire
-/// `restic-station-helper tick` on an interval; everything interesting —
+/// `restic-station-helper tick` on a schedule; everything interesting —
 /// due-ness, catch-up after downtime, "backup wins over check" — is decided
 /// *inside* the tick from `state/schedule-state.json` (`docs/scheduling.md`
 /// §Tick algorithm). The scheduler only has to fire often enough.
@@ -12,7 +12,7 @@ import Foundation
 ///
 /// | platform | scheduler | registered by | vocabulary below |
 /// |---|---|---|---|
-/// | macOS | launchd (`StartInterval`) | the app, via `SMAppService` (`App/Sources/Support/LaunchdManager.swift`) | `LaunchctlCommand` |
+/// | macOS | launchd (calendar and optional interval) | the app, via `CalendarAgentStore` (`App/Sources/Support/LaunchdManager.swift`) | `LaunchctlCommand` |
 /// | Linux | systemd `--user` timer | the helper, via `timer install` (`Helper/Sources/SystemdTimerManager.swift`) | `SystemdCommand` |
 ///
 /// This file holds the **pure** half of both: argv arrays and unit text, no

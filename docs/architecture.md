@@ -19,7 +19,7 @@ The diagram below is the **macOS** process model (there is no app to invoke the 
 │  - MenuBarExtra         │         │  Contents/MacOS/             │
 │  - Management window    │         └──────┬───────────────────────┘
 │  - StateWatcher (reads) │                │ spawns          ▲
-└───────────┬─────────────┘         ┌──────▼──────┐         │ StartInterval 120
+└───────────┬─────────────┘         ┌──────▼──────┐         │ Calendar triggers
             │ read-only queries     │   restic    │      ┌──┴──────┐
             └──────────────────────▶│  (system)   │      │ launchd │
                                     └─────────────┘      └─────────┘
@@ -27,9 +27,9 @@ Shared state on disk: ~/Library/Application Support/ResticStation/
 Secrets: macOS login Keychain (service "restic-station")
 ```
 
-1. **`ResticStationCore`** — local Swift package at `Core/`. Contains **all** logic: config model + store, keychain client, restic runner + command builders + parsers, restic discovery, schedule math, run store, file locking, backup engine, reachability, state store. No UI. Depends only on Foundation (+ swift-argument-parser is *not* here; it's a Helper dependency). `Package.swift` declares `platforms: [.macOS(.v14)]` so `swift test --package-path Core` works standalone.
-2. **`restic-station-helper`** — command-line executable target, embedded in the app bundle at `Contents/MacOS/restic-station-helper`. Uses swift-argument-parser. Subcommands: `tick`, `run-set`, `backup dry-run`, `snapshots list`, `retention preview`, `purge preview`/token-gated `purge apply`, `init-secondary`, `restore`, `probe-repo`, `unlock`, `fda-check`, `secret`, `config`, `status`, `sets`, `runs`, `timer` (Linux only), `capabilities`, `version`. Each invocation does its work and **exits** — it never daemonizes. launchd re-fires it via `StartInterval`; on Linux a systemd `--user` timer does (`timer install`, T26). Four of them (`config`, `status`, `sets`, `runs`, T27) are the headless CLI surface: on Linux, where there is no app, they are the entire user interface for moving a shared `config.json` between machines and observing what happened; they are available and identical on macOS too.
-3. **`Restic Station.app`** — SwiftUI app. Regular app (Dock icon + windows) plus a `MenuBarExtra`. Registers the helper's LaunchAgent via `SMAppService`.
+1. **`ResticStationCore`** — local Swift package at `Core/`. Contains **all** logic: config model + store, keychain client, restic runner + command builders + parsers, restic discovery, schedule math, run store, file locking, backup engine, reachability, state store. No UI. Uses Foundation and, for macOS job identifiers, CryptoKit (+ swift-argument-parser is *not* here; it's a Helper dependency). `Package.swift` declares `platforms: [.macOS(.v14)]` so `swift test --package-path Core` works standalone.
+2. **`restic-station-helper`** — command-line executable target, embedded in the app bundle at `Contents/MacOS/restic-station-helper`. Uses swift-argument-parser. Subcommands: `tick`, `run-set`, `backup dry-run`, `snapshots list`, `retention preview`, `purge preview`/token-gated `purge apply`, `init-secondary`, `restore`, `probe-repo`, `unlock`, `fda-check`, `secret`, `config`, `status`, `sets`, `runs`, `timer` (Linux only), `capabilities`, `version`. Each invocation does its work and **exits** — it never daemonizes. launchd runs it on calendar and optional interval triggers; on Linux a systemd `--user` timer does (`timer install`, T26). Four of them (`config`, `status`, `sets`, `runs`, T27) are the headless CLI surface: on Linux, where there is no app, they are the entire user interface for moving a shared `config.json` between machines and observing what happened; they are available and identical on macOS too.
+3. **`Restic Station.app`** — SwiftUI app. Regular app (Dock icon + windows) plus a `MenuBarExtra`. Manages one per-user calendar LaunchAgent.
 
 ## The single-code-path rule
 
@@ -39,7 +39,7 @@ Secrets: macOS login Keychain (service "restic-station")
 
 ## Process & threading model
 
-- The helper is short-lived per invocation, except while a backup/copy/check runs (the process lives until the work finishes — this may exceed the 120 s `StartInterval`; overlapping ticks are prevented by locks, see `scheduling.md`).
+- The helper is short-lived per invocation, except while a backup/copy/check runs (the process lives until the work finishes — this may exceed the gap between calendar events; overlapping ticks are prevented by locks, see `scheduling.md`).
 - Long restic operations stream NDJSON progress; the helper writes throttled progress snapshots to `state/` (≤ 1 write per 1–2 s) and appends every line to the run log.
 - The app is purely reactive: it reads `state/` and `runs/` and performs the shared live lock-health probe, watching `state/`, `runs/`, `locks/`, `config.json`, and both safety-authoritative schedule-state files for changes via `DispatchSource` watchers plus a best-effort `DistributedNotificationCenter` nudge posted by the helper after each state write. Direct file sources for `config.json`, `schedule-state.json`, and `schedule-state.version-1` catch in-place writes or permission changes that their parent directory sources cannot see; the directory sources discover creation and atomic replacement and then reconcile those direct sources. Notifications are lossy by design; the filesystem watchers are the source of truth. A changed `config.json` is surfaced for explicit reload rather than silently replacing an open editor's draft.
 

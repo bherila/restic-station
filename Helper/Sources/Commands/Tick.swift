@@ -3,12 +3,12 @@ import Foundation
 import ResticStationCore
 
 /// The 7-step tick algorithm from `docs/scheduling.md` §Tick algorithm,
-/// verbatim — the single code path launchd's `StartInterval`/`RunAtLoad`
+/// verbatim — the single code path launchd's calendar, interval and login
 /// fires invoke.
 struct Tick: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "tick",
-        abstract: "Run one scheduling pass (invoked by launchd every 2 minutes). "
+        abstract: "Run one scheduling pass (invoked by the host scheduler). "
             + "Exit 0 always, except unreadable schedule state, a hard config-load error, "
             + "or a data directory or tick lock that cannot be used at all (exit 1)."
     )

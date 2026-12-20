@@ -1,0 +1,123 @@
+#if os(macOS)
+import Foundation
+
+/// Only the owner of the login session manages this job. Never run as root.
+/// Serialize GUI changes across app instances and hold tick.lock through
+/// bootout, so a racing launch cannot be killed in the middle of a backup.
+public struct CalendarAgentStore: Sendable {
+    public enum Action: Sendable { case enable, update, remove }
+    let file: URL
+    let paths: AppPaths
+    let runner: any ProcessRunning
+
+    public init() {
+        self.init(file: CalendarAgent.file, paths: .default(), runner: DefaultProcessRunner())
+    }
+
+    init(file: URL, paths: AppPaths, runner: any ProcessRunning) {
+        self.file = file
+        self.paths = paths
+        self.runner = runner
+    }
+
+    public static func currentPlan(paths: AppPaths = .default()) throws -> CalendarAgent {
+        let config = try ConfigStore(paths: paths).inspect().config
+        let machine = try MachineStore.persistentIdentity(paths: paths).load()
+        return CalendarAgent(config: config.resolved(for: machine).config)
+    }
+
+    @discardableResult
+    public func apply(_ action: Action) async throws -> Bool {
+        guard ProcessInfo.processInfo.environment["RESTIC_STATION_DATA_DIR", default: ""].isEmpty,
+              getuid() != 0 else { throw CalendarAgentError.unmanaged }
+        try paths.ensureDirectories()
+        let lock = FileLock(path: paths.locksDir.appendingPathComponent("calendar.lock"), trustedRoot: paths.root)
+        guard case .acquired = lock.acquire() else { throw CalendarAgentError.busy }
+        defer { lock.release() }
+        return try await replace(action, with: action == .remove ? nil : Self.currentPlan(paths: paths))
+    }
+
+    private var domain: String { "gui/\(getuid())" }
+    private func command(_ args: [String], missingOK: Bool = false) async throws -> ProcessResult {
+        let result = try await runner.run(
+            [LaunchctlCommand.executablePath] + args, env: nil, currentDirectory: nil,
+            onStdoutLine: nil, onStderrLine: nil, timeout: 10
+        )
+        guard result.exitCode == 0 || (missingOK && result.exitCode == 113) else {
+            throw CalendarAgentError.failed("launchctl \(args[0]) failed (\(result.exitCode)). Check Login Items in System Settings.")
+        }
+        return result
+    }
+
+    private func read() throws -> Data? {
+        var info = stat()
+        guard lstat(file.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw CalendarAgentError.unmanaged
+        }
+        guard info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o022 == 0, info.st_size < 4_194_304 else { throw CalendarAgentError.unmanaged }
+        let bytes = try Data(contentsOf: file)
+        _ = try CalendarAgent.marker(in: bytes)
+        return bytes
+    }
+
+    @discardableResult
+    func replace(_ action: Action, with plan: CalendarAgent?) async throws -> Bool {
+        let fm = FileManager.default
+        let directory = file.deletingLastPathComponent()
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var info = stat()
+        guard lstat(directory.path, &info) == 0, info.st_uid == getuid(),
+              info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o022 == 0 else { throw CalendarAgentError.unmanaged }
+        let previous = try read()
+        if action == .update && previous == nil { return false } // removal always wins over a queued edit
+        let next = try plan?.propertyList()
+        let query = LaunchctlCommand.printArgv(uid: getuid())
+        let result = try await command(query, missingOK: true)
+        let loaded = result.exitCode == 0
+        if loaded {
+            let lines = String(decoding: result.stdout, as: UTF8.self).split(whereSeparator: \.isNewline)
+            guard previous != nil, lines.contains(where: {
+                $0.trimmingCharacters(in: .whitespaces) == "path = \(file.path)"
+            }) else { throw CalendarAgentError.unmanaged }
+            if action == .update, previous == next, plan?.matches(result.stdout) == true { return false }
+        } else if action == .update {
+            // Don't reactivate a job disabled by the operator.
+            throw CalendarAgentError.failed("The calendar agent is not loaded. Check Login Items, then repair the schedule.")
+        }
+
+        let tick = FileLock(path: paths.tickLockFile, trustedRoot: paths.root)
+        guard case .acquired = tick.acquire() else { throw CalendarAgentError.busy }
+        defer { tick.release() }
+        guard try read() == previous else { throw CalendarAgentError.unmanaged }
+        if loaded { _ = try await command(["bootout", domain, file.path]) }
+        do {
+            if let next {
+                try next.write(to: file, options: previous == nil ? .withoutOverwriting : .atomic)
+                tick.release() // RunAtLoad must be able to take the lock
+                _ = try await command(["bootstrap", domain, file.path])
+            } else if previous != nil {
+                try fm.removeItem(at: file)
+            }
+        } catch {
+            // Never replace a concurrently edited file or a job that may
+            // already have loaded after a timed out bootstrap.
+            tick.release()
+            if let probe = try? await command(query, missingOK: true), probe.exitCode == 113 {
+                let disk = try read()
+                if disk == next || disk == previous {
+                    if let previous {
+                        try previous.write(to: file, options: .atomic)
+                        if loaded { _ = try await command(["bootstrap", domain, file.path]) }
+                    } else if disk != nil {
+                        try fm.removeItem(at: file)
+                    }
+                }
+            }
+            throw error
+        }
+        return true
+    }
+}
+#endif

@@ -7,17 +7,8 @@ import ServiceManagement
 import Darwin
 #endif
 
-/// The app's half of the launchd integration (`docs/keychain-and-fda.md`
-/// §3, `docs/scheduling.md` §plist): registers/unregisters the single
-/// static LaunchAgent embedded at
-/// `Contents/Library/LaunchAgents/net.herila.ResticStation.helper.plist`,
-/// publishes its `SMAppService.Status` for the UI, and kicks early ticks
-/// with `launchctl kickstart`.
-///
-/// Deliberately thin: no scheduling logic lives here (the helper's `tick`
-/// owns all of it — "the app never computes schedules"), and every argv
-/// this class builds comes from `LaunchctlCommand` in Core, where it is
-/// unit-tested.
+/// The embedded service remains addressable so earlier installs can
+/// unregister it. New installs use one conventional per-user calendar job.
 @MainActor
 public final class LaunchdManager: ObservableObject {
     /// Filename of the embedded plist; `SMAppService.agent(plistName:)`
@@ -39,10 +30,7 @@ public final class LaunchdManager: ObservableObject {
     /// DerivedData, which is the overwhelmingly likely cause of `.notFound`
     /// during development. `nil` when everything is fine (`.enabled`).
     @Published public private(set) var diagnostic: String?
-    /// Last `launchctl kickstart` failure, if any. A failed kickstart is
-    /// never fatal — it only means the immediate tick did not happen, and
-    /// launchd's own `StartInterval` fires within 2 minutes anyway — so it
-    /// is surfaced as information rather than thrown.
+    /// Last failure requesting an immediate tick.
     @Published public private(set) var lastKickstartError: String?
 
     /// Whether this copy of the app actually contains the LaunchAgent plist.
@@ -52,7 +40,7 @@ public final class LaunchdManager: ObservableObject {
     public let embeddedAgentExists: Bool
 
     enum LoadState: Equatable, Sendable {
-        case unchecked, loaded, missing, launchFailed, unknown
+        case unchecked, loaded, missing, launchFailed, outdated, unknown
 
         init(exitCode: Int32?, output: Data = Data()) {
             switch exitCode {
@@ -62,13 +50,22 @@ public final class LaunchdManager: ObservableObject {
             }
         }
 
-        var needsAttention: Bool { self == .missing || self == .unknown || self == .launchFailed }
+        var needsAttention: Bool { self == .outdated || self == .missing || self == .unknown || self == .launchFailed }
     }
 
     @Published private(set) var loadState: LoadState = .unchecked
     @Published private(set) var lastChecked: Date?
     @Published private(set) var checking = false
     private var probeGeneration = 0
+    @Published private(set) var calendarInstalled = false
+    @Published private(set) var calendarError: String?
+    private var updating = false
+    private var pendingUpdate = false
+
+    private var installedApp: Bool {
+        bundlePath == "/Applications/Restic Station.app"
+            && ProcessInfo.processInfo.environment["RESTIC_STATION_DATA_DIR", default: ""].isEmpty
+    }
 
     private let service: SMAppService
     private let bundlePath: String
@@ -91,8 +88,11 @@ public final class LaunchdManager: ObservableObject {
     /// the user can toggle the login item in System Settings at any time,
     /// behind our back).
     public func refreshStatus() {
-        status = service.status
-        diagnostic = Self.diagnostic(for: status, bundlePath: bundlePath)
+        calendarInstalled = FileManager.default.fileExists(atPath: CalendarAgent.file.path)
+        status = calendarInstalled ? .enabled : service.status
+        diagnostic = !calendarInstalled && status == .enabled
+            ? "This installation uses the older interval agent. Switch to calendar scheduling to use your backup times."
+            : Self.diagnostic(for: status, bundlePath: bundlePath)
         probeGeneration &+= 1
         let generation = probeGeneration
         guard status == .enabled else {
@@ -109,7 +109,14 @@ public final class LaunchdManager: ObservableObject {
             )
             // Returning from System Settings or changing registration supersedes an old probe.
             guard let self, self.probeGeneration == generation else { return }
-            self.loadState = LoadState(exitCode: result?.exitCode, output: result?.stdout ?? Data())
+            let state = LoadState(exitCode: result?.exitCode, output: result?.stdout ?? Data())
+            if self.calendarInstalled, state == .loaded, let result {
+                let plan = await Task.detached { try? CalendarAgentStore.currentPlan() }.value
+                guard self.probeGeneration == generation else { return }
+                self.loadState = plan?.matches(result.stdout) == true ? .loaded : .outdated
+            } else {
+                self.loadState = state
+            }
             self.lastChecked = Date()
             self.checking = false
         }
@@ -129,40 +136,70 @@ public final class LaunchdManager: ObservableObject {
 
     // MARK: - Registration
 
-    /// Registers the LaunchAgent. Registration binds launchd to the app's
-    /// **current path**, so it is only meaningful from a stable location —
-    /// see `diagnostic` for the DerivedData caveat.
-    ///
-    /// Throws `LaunchdError.registrationFailed`, whose message already
-    /// includes the status-specific hint, so callers can show
-    /// `error.localizedDescription` verbatim. `status`/`diagnostic` are
-    /// refreshed either way (a throwing `register()` still commonly leaves
-    /// a meaningful status, e.g. `.requiresApproval`).
-    public func register() throws {
-        defer { refreshStatus() }
-        do {
-            try service.register()
-        } catch {
-            let statusAfter = service.status
-            let hint = Self.diagnostic(for: statusAfter, bundlePath: bundlePath)
-            throw LaunchdError.registrationFailed(message: error.localizedDescription, hint: hint)
+    /// A migration is an explicit user action. The old and new jobs share
+    /// the label, so a second scheduler cannot start alongside the first.
+    public func register() async throws {
+        guard installedApp, FileManager.default.isExecutableFile(atPath: CalendarAgent.helper) else {
+            throw CalendarAgentError.failed("Open the installed copy of Restic Station in Applications to enable schedules.")
         }
+        defer { refreshStatus() }
+        if !FileManager.default.fileExists(atPath: CalendarAgent.file.path),
+           service.status == .enabled || service.status == .requiresApproval {
+            _ = try CalendarAgentStore.currentPlan()
+            try await removeLegacy()
+        }
+        try await CalendarAgentStore().apply(.enable)
+        calendarError = nil
     }
 
-    /// Unregisters the LaunchAgent (the async variant: macOS performs the
-    /// removal out of process, and the completion tells us it really
-    /// happened).
-    ///
-    /// Note that `unregister` on an already-unregistered service throws on
-    /// some macOS versions; callers that just want "make sure it's gone"
-    /// should ignore the error and check `status` afterwards.
+    private func removeLegacy() async throws {
+        let paths = AppPaths.default()
+        let lock = FileLock(path: paths.tickLockFile, trustedRoot: paths.root)
+        guard case .acquired = lock.acquire() else { throw CalendarAgentError.busy }
+        defer { lock.release() }
+        try await service.unregister()
+    }
+
     public func unregister() async throws {
+        guard installedApp else { throw CalendarAgentError.unmanaged }
         defer { refreshStatus() }
-        do {
-            try await service.unregister()
-        } catch {
-            let hint = Self.diagnostic(for: service.status, bundlePath: bundlePath)
-            throw LaunchdError.unregistrationFailed(message: error.localizedDescription, hint: hint)
+        if FileManager.default.fileExists(atPath: CalendarAgent.file.path) {
+            try await CalendarAgentStore().apply(.remove)
+        } else {
+            try await removeLegacy()
+        }
+        calendarError = nil
+    }
+
+    /// Coalesce quick successive saves. The store reads the committed,
+    /// machine-resolved plan under the installer lock on every attempt.
+    func scheduleChanged() {
+        guard installedApp else { return }
+        guard FileManager.default.fileExists(atPath: CalendarAgent.file.path) else {
+            if service.status == .enabled { kickstartTick() }
+            return
+        }
+        pendingUpdate = true
+        guard !updating else { return }
+        updating = true
+        Task {
+            defer { updating = false; refreshStatus() }
+            while pendingUpdate {
+                pendingUpdate = false
+                do {
+                    let changed = try await CalendarAgentStore().apply(.update)
+                    calendarError = nil
+                    // Even if the trigger times were unchanged, an edit
+                    // may have made a new set due.
+                    if !changed && FileManager.default.fileExists(atPath: CalendarAgent.file.path) { kickstartTick() }
+                } catch CalendarAgentError.busy {
+                    calendarError = "Schedule update pending until the current job finishes."
+                    pendingUpdate = true
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                } catch {
+                    calendarError = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -183,7 +220,7 @@ public final class LaunchdManager: ObservableObject {
     // MARK: - kickstart
 
     /// Asks launchd to run the agent's `tick` immediately, instead of
-    /// waiting up to `StartInterval` (120 s). Called after any config save
+    /// waiting for the next calendar slot. Called after any config save
     /// that changes schedules.
     ///
     /// Going through `launchctl` rather than spawning the helper directly

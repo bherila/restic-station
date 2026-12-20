@@ -43,12 +43,12 @@ xattr -dr com.apple.quarantine "Restic Station.app"   # CI builds are ad-hoc sig
 mv "Restic Station.app" /Applications/
 ```
 
-Running from `/Applications` matters: the background agent (SMAppService) and Full Disk Access attribution bind to the app's path.
+Running from `/Applications` matters: the calendar agent and Full Disk Access attribution bind to the app's path.
 
 ### First-run setup
 
-1. Launch the app and follow onboarding: pick your restic binary (auto-discovered from `/opt/homebrew/bin/restic`), register the background agent (approve it under **System Settings → General → Login Items & Extensions** if asked).
-2. Grant **Full Disk Access**: System Settings → Privacy & Security → Full Disk Access → add **Restic Station**. There is no prompt for this — macOS requires you to do it manually, and backups of Mail/Safari/Messages data silently fail without it. Onboarding shows two badges (**App** and **Background agent**) and both must go green; if the agent badge stays denied, see the [troubleshooting section](docs/keychain-and-fda.md#troubleshooting-from-t11t18-implementation-evidence).
+1. Open the setup assistant, select restic, then choose **Enable Background Agent** (or **Use Calendar Schedule** for an older registration). Allow background activity in Login Items if prompted. You can reopen setup from **Settings → General**.
+2. In **System Settings → Privacy & Security → Full Disk Access**, add Restic Station. If the helper needs separate access, click +, press ⇧⌘G and paste the helper path from setup. Turn on the helper, return and choose **Re-check**. Confirm both badges before relying on backups of protected files.
 3. Create a Backup Set: sources, a primary repository (with password — stored in your Keychain), optional mirrors, a schedule, and a retention policy.
 
 ## Command line
@@ -62,7 +62,7 @@ restic-station status                      # once installed — or skip this ste
 
 (`restic-station-helper` is not on `PATH` yet at this point — creating that first `PATH` entry is what this step does, so it has to be run by its full in-bundle path once. Every command after this one uses the short name.)
 
-`cli install` always creates a **symlink**, never a copy — the embedded binary's location matters (it's what `SMAppService` registration and Full Disk Access attribution bind to; see [`docs/keychain-and-fda.md`](docs/keychain-and-fda.md)), and a symlink is transparent to both because the kernel resolves it before anything runs. `cli status` reports whether it's installed and where it points; `cli uninstall` removes it. All three are idempotent and refuse to touch a file at the target path that isn't one of their own symlinks. The same install/uninstall is one click away in **Settings → General → Command line**.
+`cli install` always creates a **symlink**, never a copy — the embedded binary's location matters (it's what calendar registration and Full Disk Access attribution bind to; see [`docs/keychain-and-fda.md`](docs/keychain-and-fda.md)), and a symlink is transparent to both because the kernel resolves it before anything runs. `cli status` reports whether it's installed and where it points; `cli uninstall` removes it. All three are idempotent and refuse to touch a file at the target path that isn't one of their own symlinks. The same install/uninstall is one click away in **Settings → General → Command line**.
 
 A few representative commands once installed:
 
@@ -93,7 +93,7 @@ swift test --package-path Core
 
 The build script places Debug and Release products under `build.noindex/Build/Products/` to keep development copies out of Spotlight. Copy the app bundle itself to Applications for normal discovery.
 
-> **Note:** background-agent (SMAppService) and Full Disk Access behavior can only be tested with the app copied to `/Applications` — see [`docs/keychain-and-fda.md`](docs/keychain-and-fda.md).
+> **Note:** calendar agent and Full Disk Access behavior can only be tested with the app copied to `/Applications` — see [`docs/keychain-and-fda.md`](docs/keychain-and-fda.md).
 
 For a repeatable clean-machine release check, manually run **macOS Release
 Verification** on the [Actions page](../../actions). It builds and installs the
@@ -126,7 +126,7 @@ Three components (full detail in [`docs/architecture.md`](docs/architecture.md))
 | Component | Platform | Role |
 |---|---|---|
 | `ResticStationCore` (Swift package) | macOS + Linux | All logic: config, restic process runner + JSON parsers, schedule math, run store, backup engine. Fully unit-testable. |
-| `restic-station-helper` (CLI) | macOS + Linux | The single code path for all mutating restic operations. Embedded in the app bundle on macOS (invoked by `launchd` every 2 minutes in `tick` mode, by the app for manual actions, and directly via the `restic-station` `PATH` symlink — see [Command line](#command-line)); a standalone static binary on Linux, invoked by a `systemd --user` timer (see [Linux (headless)](#linux-headless)). |
+| `restic-station-helper` (CLI) | macOS + Linux | The single code path for all mutating restic operations. Embedded in the app bundle on macOS (invoked by `launchd` at scheduled times in `tick` mode, by the app for manual actions, and directly via the `restic-station` `PATH` symlink — see [Command line](#command-line)); a standalone static binary on Linux, invoked by a `systemd --user` timer (see [Linux (headless)](#linux-headless)). |
 | `Restic Station.app` (SwiftUI) | **macOS only** | Menu bar status + management window (sets, runs, restore, maintenance, settings). On Linux the helper's CLI is the whole product — there is no GUI. |
 
 Repository passwords and secret environment variables (e.g. S3 keys) live in the macOS Keychain; on Linux (and on macOS if forced) they live in a mode-`0600` `secrets.json` instead. Never in `config.json`. See [`docs/keychain-and-fda.md`](docs/keychain-and-fda.md) for how both backends work.
@@ -140,7 +140,7 @@ Repository passwords and secret environment variables (e.g. S3 keys) live in the
 | [data-model.md](docs/data-model.md) | Config / state / run-record schemas with examples, incl. per-machine overrides |
 | [restic-cli.md](docs/restic-cli.md) | Exact restic invocations, exit codes, captured `--json` output fixtures |
 | [scheduling.md](docs/scheduling.md) | Tick model, due-computation rules, locking, staleness (both platforms) |
-| [keychain-and-fda.md](docs/keychain-and-fda.md) | Keychain ACL strategy (macOS), file secret store (Linux), Full Disk Access / TCC, SMAppService gotchas |
+| [keychain-and-fda.md](docs/keychain-and-fda.md) | Keychain ACL strategy (macOS), file secret store (Linux), Full Disk Access / TCC, calendar agent setup |
 | [ui-spec.md](docs/ui-spec.md) | Screen-by-screen UI specification — **macOS app only** |
 | [testing.md](docs/testing.md) | Test strategy, fakes, fixtures, integration script contract, CI job table |
 | [tasks/](docs/tasks/) | The implementation task breakdown (mirrored as GitHub issues) |
@@ -162,7 +162,7 @@ Nothing bad. Backups to the primary continue; the offline mirror is skipped (no 
 **Note for this build:** applying retention *manually* is currently unavailable while exact-plan authorization is completed (issues #111 and #82). Retention still runs after each successful backup and copy — whether the backup was scheduled or started by hand — so repositories do not grow without bound; cleanup is deferred to the next backup run rather than removed. (One exception: retention only follows a *successful* backup, so a repository whose backups are failing — a full volume, say — receives no retention either; free space there by hand with `restic forget --prune`, carrying the set's configured `--keep-*` flags — dry-run first.) Previewing cleanup is read-only and still available.
 
 **Do backups run when the app is closed / the Mac was asleep?**
-Yes, while you’re signed in and the background agent is working. macOS launches the helper every two minutes, including after wake. Check **Backup Sets → Schedules** for launch failures. A self-signed build can register successfully but fail macOS launch constraints. Confirm a background tick in [the troubleshooting guide](docs/keychain-and-fda.md#troubleshooting-from-t11t18-implementation-evidence) before relying on scheduled backups.
+Yes, while you’re signed in and the agent is enabled. macOS starts the helper at login and at configured [calendar times](docs/scheduling.md#plist), including catch-up after sleep. Only relative interval schedules need a periodic timer. Check **Backup Sets → Schedules** for problems.
 
 **Can I run backups on Linux without the Mac app?**
 Yes. Building/authoring a config in the Mac app first is the easiest path (nothing to hand-write), but it's not required — `config.json` is a plain, documented JSON file (`docs/data-model.md`) you can write by hand and `config import` on the Linux box. The Mac app is never required at runtime; a fleet of Linux-only hosts with no Mac anywhere is a supported setup.
