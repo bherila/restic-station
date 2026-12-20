@@ -190,9 +190,8 @@ struct OnboardingView: View {
 
     private var agentStep: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("The background agent runs your backups on schedule — including when Restic Station "
-                + "is closed. Quitting the app does not stop scheduled backups; removing this agent "
-                + "does.")
+            Text("Run backups even when Restic Station is closed").font(.headline)
+            Text("Open Restic Station from Applications. Enable the helper below, then allow background activity if macOS asks. It checks at login and at scheduled times while you’re signed in. Overdue backups may start immediately.")
                 .fixedSize(horizontal: false, vertical: true)
 
             GroupBox {
@@ -208,36 +207,15 @@ struct OnboardingView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if let error = permissions.agentError {
-                        Text(error)
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    switch launchd.status {
-                    case .enabled:
-                        EmptyView()
-                    case .requiresApproval:
-                        Button("Open Login Items settings") { launchd.openLoginItemsSettings() }
-                    case .notFound:
-                        if launchd.embeddedAgentExists {
-                            Button("Enable background agent") { permissions.enableAgent(launchd: launchd) }
-                        } else {
-                            VStack(alignment: .leading, spacing: 8) {
-                                CopyablePath(text: Bundle.main.bundlePath, helpText: "Copy this app's path")
-                                Button("Try to register anyway") { permissions.enableAgent(launchd: launchd) }
-                            }
-                        }
-                    default:
-                        Button("Enable background agent") { permissions.enableAgent(launchd: launchd) }
-                    }
+                    AgentSetupControls(pane: permissions)
+                    Button("Check Status") { model.refresh() }
+                        .disabled(launchd.checking || permissions.agentOperationInProgress)
                 }
                 .padding(4)
             }
 
-            if launchd.status != .enabled {
-                Label("Skipping this step means backups only run while Restic Station is open and you "
-                    + "start them by hand.", systemImage: "info.circle")
+            if setup != .ready {
+                Label("Until setup is verified, use Back Up Now for manual backups. You can finish setup in Settings → Permissions.", systemImage: "info.circle")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -286,12 +264,15 @@ struct OnboardingView: View {
                 .padding(4)
             }
 
-            Text("Add Restic Station in System Settings → Privacy & Security → Full Disk Access, then "
-                + "come back here. The badges update on their own; the agent's badge needs Re-check, "
-                + "which restarts it.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if setup != .ready {
+                Text("Go back to enable or repair the background agent before checking its access.")
+                    .foregroundStyle(.secondary)
+            }
+            if !model.agentFullDiskAccess.isGranted {
+                HelperAccessInstructions()
+            } else if !permissions.appVerdict.isGranted {
+                Text("Add Restic Station in Full Disk Access settings, then return here.")
+            }
         }
     }
 
@@ -346,15 +327,15 @@ struct OnboardingView: View {
     // MARK: - Navigation
 
     private var canContinue: Bool {
-        step != .welcome || resticIsUsable
+        (step != .welcome || resticIsUsable) && !permissions.agentOperationInProgress
     }
 
     /// Step 1 is the only one that blocks (`docs/ui-spec.md` §Onboarding).
     private var canSkipCurrentStep: Bool {
         switch step {
         case .welcome: return false
-        case .agent: return launchd.status != .enabled
-        case .fullDiskAccess: return !permissions.appVerdict.isGranted
+        case .agent: return setup != .ready
+        case .fullDiskAccess: return !permissions.appVerdict.isGranted || !model.agentFullDiskAccess.isGranted
         case .firstSet: return false
         }
     }
@@ -417,22 +398,25 @@ struct OnboardingView: View {
         }
     }
 
+    private var setup: AgentSetup {
+        AgentSetup(enabled: launchd.isEnabled, calendar: launchd.calendarInstalled, state: launchd.loadState)
+    }
+
     private var agentTone: StatusTone {
-        switch launchd.status {
-        case .enabled: return .ok
-        case .requiresApproval: return .warning
-        case .notRegistered, .notFound: return .problem
-        @unknown default: return .unknown
+        switch setup {
+        case .ready: return .ok
+        case .checking: return .inProgress
+        case .install, .repair, .migrate: return .warning
         }
     }
 
     private var agentLabel: String {
-        switch launchd.status {
-        case .enabled: return "Enabled"
-        case .requiresApproval: return "Requires approval"
-        case .notRegistered: return "Not registered"
-        case .notFound: return launchd.embeddedAgentExists ? "Not registered" : "Not found"
-        @unknown default: return "Unknown"
+        switch setup {
+        case .ready: return "Calendar loaded"
+        case .migrate: return "Legacy agent"
+        case .checking: return "Checking…"
+        case .install: return launchd.needsApproval ? "Requires approval" : "Not enabled"
+        case .repair: return launchd.loadState == .launchFailed ? "Launch failed" : "Check schedule"
         }
     }
 

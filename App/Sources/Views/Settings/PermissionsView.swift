@@ -77,25 +77,8 @@ struct PermissionsView: View {
                 }
             }
 
-            DisclosureGroup("If the background agent still reports Denied") {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Granting Full Disk Access to Restic Station normally covers the background "
-                        + "agent too, because the agent runs as part of the app. On some Macs macOS "
-                        + "attributes the agent separately — then add the helper itself:")
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("1. Open the Full Disk Access settings (button above).\n"
-                        + "2. Click “+”, then press ⌘⇧G to type a path.\n"
-                        + "3. Paste the path below, add it, and make sure its switch is on.\n"
-                        + "4. Come back here and choose Re-check.")
-                        .fixedSize(horizontal: false, vertical: true)
-                    CopyablePath(text: HelperInvoker.helperURL.path, helpText: "Copy the helper path")
-                    Text("Full Disk Access changes take effect for the agent the next time it starts, "
-                        + "which is what Re-check triggers.")
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .font(.callout)
-                .padding(.top, 4)
+            if !model.agentFullDiskAccess.isGranted {
+                HelperAccessInstructions()
             }
         } header: {
             Text("Full Disk Access")
@@ -117,6 +100,77 @@ struct PermissionsView: View {
     }
 }
 
+/// One set of instructions for setup and the permanent permission pane.
+struct HelperAccessInstructions: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Allow the backup helper").font(.headline)
+            Text("1. Open Full Disk Access and turn on Restic Station. The helper may need its own entry.")
+            Text("2. Click +, press ⇧⌘G, paste the path below and click Open. Turn on restic-station-helper.")
+            CopyablePath(text: CalendarAgent.helper, helpText: "Copy the installed helper path")
+            Button("Show Helper in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: CalendarAgent.helper)])
+            }
+            Text("3. Return here and choose Re-check. Only macOS can grant access. Re-check can start due backups.")
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Don't report setup complete merely because macOS accepted a registration.
+enum AgentSetup: Equatable {
+    case install, migrate, checking, repair, ready
+
+    init(enabled: Bool, calendar: Bool, state: LaunchdManager.LoadState) {
+        if !enabled { self = .install }
+        else if !calendar { self = .migrate }
+        else if state == .unchecked { self = .checking }
+        else if state == .loaded { self = .ready }
+        else { self = .repair }
+    }
+
+    var title: String? {
+        switch self {
+        case .install: return "Enable Background Agent"
+        case .migrate: return "Use Calendar Schedule"
+        case .repair: return "Repair Schedule"
+        case .ready, .checking: return nil
+        }
+    }
+}
+
+struct AgentSetupControls: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var launchd: LaunchdManager
+    @ObservedObject var pane: PermissionsPaneModel
+    var allowRemoval = false
+
+    var body: some View {
+        let setup = AgentSetup(enabled: launchd.isEnabled, calendar: launchd.calendarInstalled, state: launchd.loadState)
+        VStack(alignment: .leading, spacing: 8) {
+            if launchd.needsApproval || launchd.loadState == .missing {
+                Text("Allow background activity in System Settings → General → Login Items & Extensions. Then return here.")
+                Button("Open Login Items Settings") { launchd.openLoginItemsSettings() }
+            }
+            HStack {
+                if let title = setup.title {
+                    Button(title) { pane.enableAgent(launchd: launchd) }
+                        .disabled(model.configLoadError != nil || model.configChangedOnDisk)
+                }
+                if allowRemoval && launchd.isEnabled {
+                    Button("Remove") { pane.removeAgent(launchd: launchd, model: model) }
+                }
+                if pane.agentOperationInProgress { ProgressView().controlSize(.small) }
+            }
+            .disabled(pane.agentOperationInProgress)
+            if let error = pane.agentError ?? launchd.calendarError {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct BackgroundAgentSection: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var launchd: LaunchdManager
@@ -131,73 +185,12 @@ struct BackgroundAgentSection: View {
                 detail: launchd.diagnostic ?? loadDetail
             )
 
-            switch launchd.status {
-            case .enabled:
-                HStack {
-                    Button("Remove") {
-                        pane.removeAgent(launchd: launchd, model: model)
-                    }
-                    .disabled(pane.agentOperationInProgress)
-                    if let error = pane.agentError {
-                        Text(error)
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            case .requiresApproval:
-                Button("Open Login Items settings") {
-                    launchd.openLoginItemsSettings()
-                }
-            case .notRegistered:
-                HStack {
-                    Button("Enable") {
-                        pane.enableAgent(launchd: launchd)
-                    }
-                    if let error = pane.agentError {
-                        Text(error)
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            case .notFound:
-                if launchd.embeddedAgentExists {
-                    HStack {
-                        Button("Enable") {
-                            pane.enableAgent(launchd: launchd)
-                        }
-                        if let error = pane.agentError {
-                            Text(error)
-                                .font(.callout)
-                                .foregroundStyle(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        CopyablePath(text: Bundle.main.bundlePath, helpText: "Copy this app's path")
-                        Button("Try to register anyway") {
-                            pane.enableAgent(launchd: launchd)
-                        }
-                        if let error = pane.agentError {
-                            Text(error)
-                                .font(.callout)
-                                .foregroundStyle(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-            @unknown default:
-                Button("Enable") {
-                    pane.enableAgent(launchd: launchd)
-                }
-            }
+            AgentSetupControls(pane: pane, allowRemoval: true)
         } header: {
             Text("Background agent")
         } footer: {
-            Text("When enabled, macOS starts a separate helper every two minutes while you’re signed in. "
-                + "It checks for work even when Restic Station is closed. Enabling it can start overdue backups immediately.")
+            Text("macOS checks for due backups at login and at your scheduled times, even with the app closed. "
+                + "Interval schedules also use a two-minute timer. Enabling the agent can start overdue work immediately.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -207,15 +200,16 @@ struct BackgroundAgentSection: View {
         switch launchd.loadState {
         case .unchecked: return "Checking whether macOS loaded the helper…"
         case .loaded: return "macOS has loaded the helper. Check the last backup and next due time for each set."
+        case .outdated: return "Your schedules differ from the active calendar. Check settings and repair the schedule."
         case .launchFailed: return LaunchctlCommand.launchFailureMessage
-        case .missing: return "macOS hasn’t loaded the helper. Open the installed copy in Applications. If Check Now still reports this problem, choose Remove, then Enable."
+        case .missing: return "macOS hasn’t loaded the helper. Check Login Items, then choose Repair Schedule."
         case .unknown: return "Couldn’t verify the helper with macOS. Check again in Backup Sets → Schedules."
         }
     }
 
     private var agentTone: StatusTone {
         switch launchd.status {
-        case .enabled: return launchd.loadState == .loaded ? .ok : .warning
+        case .enabled: return launchd.calendarInstalled && launchd.loadState == .loaded ? .ok : .warning
         case .requiresApproval: return .warning
         case .notRegistered, .notFound: return .problem
         @unknown default: return .unknown
@@ -225,8 +219,10 @@ struct BackgroundAgentSection: View {
     private var agentLabel: String {
         switch launchd.status {
         case .enabled:
+            if !launchd.calendarInstalled { return "Legacy agent" }
             switch launchd.loadState {
             case .loaded: return "Loaded"
+            case .outdated: return "Out of date"
             case .launchFailed: return "Launch failed"
             case .missing: return "Not loaded"
             case .unknown: return "Unverified"
@@ -354,11 +350,13 @@ final class PermissionsPaneModel: ObservableObject {
     // MARK: Agent registration
 
     func enableAgent(launchd: LaunchdManager) {
-        do {
-            try launchd.register()
-            agentError = nil
-        } catch {
-            agentError = error.localizedDescription
+        guard !agentOperationInProgress else { return }
+        agentOperationInProgress = true
+        agentError = nil
+        Task { @MainActor in
+            defer { agentOperationInProgress = false }
+            do { try await launchd.register() }
+            catch { agentError = error.localizedDescription }
         }
     }
 
@@ -417,8 +415,7 @@ final class PermissionsPaneModel: ObservableObject {
                 return "Waiting for the current backup to finish — re-checking restarts the background "
                     + "agent, which would interrupt \(list). Try again when it is done."
             case .agentUnavailable:
-                return "The background agent is not enabled, so it cannot be asked to check. Enable it "
-                    + "below first."
+                return "Enable the background agent before checking its permissions."
             case .waiting:
                 return "Restarting the background agent and waiting for its report (up to "
                     + "\(Int(PermissionsPaneModel.recheckTimeout)) seconds)…"
