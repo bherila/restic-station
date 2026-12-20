@@ -169,7 +169,7 @@ struct Status: AsyncParsableCommand, JSONRenderable {
         // the SMAppService agent is loaded. It used to pass `true`
         // unconditionally, which reads as "the scheduler is fine" and hid a
         // host whose timer or LaunchAgent had stopped firing.
-        let scheduler = await Self.scheduler(paths: paths)
+        let scheduler = await Self.scheduler(paths: paths, expected: scheduled.config)
         let secretBackend: SecretBackend
         do {
             secretBackend = try SecretBackend.resolve()
@@ -349,11 +349,13 @@ struct Status: AsyncParsableCommand, JSONRenderable {
     static func scheduler(
         paths: AppPaths,
         runner: any ProcessRunning = DefaultProcessRunner(),
-        uid: UInt32? = nil
+        uid: UInt32? = nil,
+        expected: AppConfig? = nil
     ) async -> StatusReport.SchedulerStatus? {
         #if os(Linux)
         _ = runner
         _ = uid
+        _ = expected
         // No activity lines and no activity problems: this call is only for
         // the verdict, and `run()` has already loaded the config itself (and
         // exited non-zero if it could not).
@@ -409,6 +411,14 @@ struct Status: AsyncParsableCommand, JSONRenderable {
                     return StatusReport.SchedulerStatus(
                         kind: "launchd-agent", healthy: false, problems: ["agentLaunchFailed"],
                         summaries: [LaunchctlCommand.launchFailureMessage]
+                    )
+                }
+                if let expected, FileManager.default.fileExists(atPath: CalendarAgent.file.path),
+                   ProcessInfo.processInfo.environment["RESTIC_STATION_DATA_DIR", default: ""].isEmpty,
+                   !CalendarAgent(config: expected).matches(result.stdout) {
+                    return StatusReport.SchedulerStatus(
+                        kind: "launchd-agent", healthy: false, problems: ["agentScheduleMismatch"],
+                        summaries: ["The loaded calendar is out of date. Open Backup Sets → Schedules and choose Repair Schedule."]
                     )
                 }
                 return StatusReport.SchedulerStatus(

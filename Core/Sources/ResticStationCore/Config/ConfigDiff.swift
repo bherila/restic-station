@@ -4,14 +4,13 @@ import Foundation
 ///
 /// The app kicks an early tick (`launchctl kickstart`, see
 /// `docs/scheduling.md` §What the app does) after a save, so a schedule the
-/// user just changed takes effect now instead of up to `StartInterval`
-/// (120 s) later. Doing that on *every* save would spawn a helper process
+/// user just changed takes effect now instead of at the next calendar event. Doing that on *every* save would spawn a helper process
 /// for cosmetic edits like renaming a set or toggling the menu bar icon.
 ///
 /// Pure and testable so the rule is pinned rather than buried in the view
 /// model. False positives are cheap (an extra tick that finds nothing due
 /// exits immediately); false negatives just mean the user waits for the next
-/// `StartInterval` fire — so the projection below errs towards "relevant".
+/// scheduled event — so the projection below errs towards "relevant".
 public enum ConfigDiff {
 
     /// `true` when the change between `old` and `new` can affect what the
@@ -19,7 +18,7 @@ public enum ConfigDiff {
     /// excludes, online-only-files policy, destinations, retention, check policy or **per-machine
     /// overrides** changed — plus the restic path, since a config that just
     /// gained a usable restic binary should start backing up immediately
-    /// rather than in two minutes.
+    /// without waiting for the next calendar event.
     ///
     /// Per-machine overrides count even when they belong to *another*
     /// machine. This projection compares the shared config, not the resolved

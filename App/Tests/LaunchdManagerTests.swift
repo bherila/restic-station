@@ -66,3 +66,15 @@ struct ScheduleCheckTests {
         #expect(!late(.distantPast, first: true, busy: true))
     }
 }
+
+@Suite struct AgentSetupTests {
+    @Test func registrationAloneDoesNotCompleteSetup() {
+        #expect(AgentSetup(enabled: false, calendar: false, state: .unchecked) == .install)
+        #expect(AgentSetup(enabled: true, calendar: false, state: .loaded) == .migrate)
+        #expect(AgentSetup(enabled: true, calendar: true, state: .unchecked) == .checking)
+        for state in [LaunchdManager.LoadState.missing, .launchFailed, .outdated, .unknown] {
+            #expect(AgentSetup(enabled: true, calendar: true, state: state) == .repair)
+        }
+        #expect(AgentSetup(enabled: true, calendar: true, state: .loaded) == .ready)
+    }
+}

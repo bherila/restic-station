@@ -3,7 +3,7 @@
 ## Model: a host-scheduled tick + anacron-style due computation
 
 Restic Station schedules nothing itself. The host's own scheduler fires
-`restic-station-helper tick` every 2 minutes, and **the tick is the entire
+`restic-station-helper tick` at the configured times, and **the tick is the entire
 scheduling contract** — due-ness, catch-up after downtime, and "backup wins
 over check" are all decided inside it from `state/schedule-state.json`, never
 from the scheduler's own notion of time. The scheduler only has to fire often
@@ -14,7 +14,7 @@ despite using completely different mechanisms:
 
 | platform | scheduler | registered by | see |
 |---|---|---|---|
-| macOS | launchd LaunchAgent, `StartInterval` 120 | the app, via `SMAppService` | §launchd below |
+| macOS | per-user launchd calendar | the installed app | §launchd below |
 | Linux | systemd `--user` timer | the helper, via `timer install` | §Linux below |
 
 The pure vocabulary of both — argv and unit text — lives in
@@ -23,27 +23,37 @@ compiled per platform.
 
 ## launchd (macOS)
 
-One **static** LaunchAgent, registered by the app via `SMAppService.agent(plistName:)`, plist embedded in the bundle at `Contents/Library/LaunchAgents/net.herila.ResticStation.helper.plist`:
+### Plist
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>net.herila.ResticStation.helper</string>
-    <key>BundleProgram</key><string>Contents/MacOS/restic-station-helper</string>
-    <key>ProgramArguments</key>
-    <array><string>restic-station-helper</string><string>tick</string></array>
-    <key>RunAtLoad</key><true/>
-    <key>StartInterval</key><integer>120</integer>
-    <key>ProcessType</key><string>Background</string>
-</dict>
-</plist>
-```
+Enable Background Agent creates `~/Library/LaunchAgents/net.herila.ResticStation.helper.plist`.
+A single job runs the installed helper in `/Applications/Restic Station.app/Contents/MacOS`
+with the argument `tick`. No shell, credentials or backup locations are in the job.
+It runs at login and when loaded. For example, two daily sets at 02:30 and 03:30
+produce two `StartCalendarInterval` entries and no polling timer. launchd
+coalesces missed calendar events on wake. The user must be logged in.
 
-Notes: `Label` MUST equal the plist filename minus `.plist`. `BundleProgram` (bundle-relative path) — not `Program` — is what gives the helper the app's identity for Login Items display and TCC attribution. When both `BundleProgram` and `ProgramArguments` are present, `ProgramArguments[0]` is conventional argv0 and the remaining entries are the arguments.
-
-launchd behavior we rely on (no code needed): `StartInterval` fires are **skipped during sleep and coalesced into a single fire on wake** — combined with due-computation below this yields anacron semantics. `RunAtLoad` gives a tick at login/registration.
+- Only this machine’s resolved sets participate. Hourly entries specify the minute,
+  daily entries the hour and minute, and weekly entries add weekday (Sunday 0).
+  Identical entries collapse to one. Only relative `everyMinutes` schedules add
+  `StartInterval` 120, since manual backups can reset their relative start time.
+- If integrity checks are enabled without a relative timer, add one daily check
+  opportunity away from backup times, starting at noon. The helper still checks
+  weekly eligibility. Repository probes run on ticks when older than 30 minutes.
+- New and existing users can configure this from the setup assistant or Schedules.
+  Use Calendar Schedule removes the legacy embedded registration first. Both
+  use the same label. If conversion fails, check the status and enable again.
+- The app regenerates an enabled calendar after relevant saves and reloads.
+  It holds a management lock across changes, refuses foreign files and jobs,
+  and takes `tick.lock` before unloading. Busy edits retry while the app is open.
+  A calendar pass that completes a backup or check immediately re-evaluates
+  due work using fresh timestamps, so a long run can span the next slot.
+  When a backup or check is temporarily blocked (including a locked login keychain or busy set), the calendar helper releases the tick lock and waits two minutes before another pass. Each pass reads fresh state. Idle jobs exit immediately.
+  The previous plist is restored after a failed bootstrap when the job is
+  confirmed absent. After a crash or an external edit, inspect Schedules and
+  choose Repair Schedule if the active calendar differs from the config.
+  A disabled agent is never automatically enabled by a settings edit.
+- Check the helper’s Full Disk Access separately. Run Re-check to obtain
+  current evidence between widely spaced backups.
 
 ## Linux: systemd user timer
 
@@ -96,7 +106,7 @@ WantedBy=timers.target
   A machine that was off for a week ticks 2 minutes after it comes back, and
   that tick finds every set overdue from `schedule-state.json` — the same
   single catch-up run macOS gets from launchd coalescing missed
-  `StartInterval` fires on wake.
+  `StartCalendarInterval` fires on wake.
 - **`AccuracySec=1s` keeps the two-minute contract honest.** systemd otherwise
   defaults to a one-minute coalescing window, so a nominal two-minute tick can
   arrive almost three minutes later. A one-second window retains light
@@ -208,14 +218,14 @@ Only a confirmed `Linger=no` counts.
 
 `restic-station-helper status [--json]` reports the same verdict under a
 `scheduler` key. Linux uses the same code path as `timer status`; macOS asks
-launchd directly whether the SMAppService agent is loaded. A definite `false`
+launchd directly whether the backup agent is loaded. A definite `false`
 is a finding, while an unavailable probe remains unknown:
 
 | `scheduler` | meaning |
 |---|---|
 | `{"kind": "unknown", "healthy": null, …}` | no systemd here; the documented fallback is a cron line, which nothing can inspect |
 | `{"kind": "systemd-timer", "healthy": false, "problems": [...], …}` | a real finding — `status` exits 1 |
-| `{"kind": "launchd-agent", "healthy": true, …}` | macOS launchd reports the SMAppService agent loaded |
+| `{"kind": "launchd-agent", "healthy": true, …}` | macOS launchd reports the backup agent loaded |
 | `{"kind": "launchd-agent", "healthy": false, "problems": ["agentNotLoaded"], …}` | macOS launchd cannot find the agent — `status` exits 1 |
 | `{"kind": "launchd-agent", "healthy": null, "problems": ["launchctlProbeFailed"], …}` | the launchctl probe failed; state is unknown and does not fail status |
 
@@ -240,7 +250,7 @@ as its last run stayed inside the staleness window.
 
 ## Tick algorithm (`restic-station-helper tick`)
 
-Identical on every platform — this is the code path launchd's `StartInterval`
+Identical on every platform — this is the code path launchd's calendar
 and systemd's `restic-station.timer` both invoke, and neither passes it any
 scheduling information.
 
@@ -529,7 +539,7 @@ For every destination: `stale ⟺ now − lastSyncedAt > stalenessWarningDays` (
 
 The app is macOS-only; on Linux the helper is the whole product.
 
-The app never computes schedules. It renders `schedule-state.json` + `repo-status-*.json` + `nextDue()` (calling ScheduleMath for display only), registers/unregisters the LaunchAgent, and invokes the helper for manual actions. A schedule-state integrity failure makes the menu-bar glyph critical, names the recovery requirement in both menu and window, and disables **every** Back Up Now entry point until the canonical file is explicitly repaired. `AppModel.backUpNow` repeats that guard so a missed or future view cannot spawn the helper:
+The app computes launch times. Only the helper decides whether work is due. It renders `schedule-state.json` + `repo-status-*.json` + `nextDue()` (calling ScheduleMath for display only), registers/unregisters the LaunchAgent, and invokes the helper for manual actions. A schedule-state integrity failure makes the menu-bar glyph critical, names the recovery requirement in both menu and window, and disables **every** Back Up Now entry point until the canonical file is explicitly repaired. `AppModel.backUpNow` repeats that guard so a missed or future view cannot spawn the helper:
 - `Back Up Now` → `restic-station-helper run-set --set <uuid>`
 - kick a tick early (after config edits) → `launchctl kickstart gui/<uid>/net.herila.ResticStation.helper`
 
@@ -543,12 +553,12 @@ In Backup Sets → Schedules, Check Now reads settings, history and registration
 When registration is enabled, the app also asks launchd whether it has the job
 loaded (`launchctl print` for the helper in this user’s GUI domain). It checks
 on activation and approximately every two minutes while the app is open.
-An unsuccessful query is unverified unless macOS specifically reports the
+A loaded calendar whose schedule identifier disagrees with the resolved configuration reports `agentScheduleMismatch` and exits 1. An unsuccessful query is unverified unless macOS specifically reports the
 service missing. When launchd reports `job state = spawn failed`, the app warns even though
 registration succeeded. The CLI reports `agentLaunchFailed` and exits 1.
 Idle time between ticks is normal. A loaded job does not prove backups succeeded.
 
-The view uses Core’s per-machine due dates. Two tick intervals (four minutes)
+The view uses Core’s per-machine due dates. Four minutes
 after a due time, a set with no active work is marked overdue. A first backup
 still uses the first-backup rule above. A late start can mean sleep, another
 long backup, or a failed job. The warning never changes the schedule or

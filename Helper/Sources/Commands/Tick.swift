@@ -3,17 +3,68 @@ import Foundation
 import ResticStationCore
 
 /// The 7-step tick algorithm from `docs/scheduling.md` §Tick algorithm,
-/// verbatim — the single code path launchd's `StartInterval`/`RunAtLoad`
+/// verbatim — the single code path launchd's calendar, interval and login
 /// fires invoke.
 struct Tick: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "tick",
-        abstract: "Run one scheduling pass (invoked by launchd every 2 minutes). "
+        abstract: "Evaluate scheduled work (invoked by the host scheduler). "
             + "Exit 0 always, except unreadable schedule state, a hard config-load error, "
             + "or a data directory or tick lock that cannot be used at all (exit 1)."
     )
 
     func run() async throws {
+        #if os(macOS)
+        let calendarJob = ProcessInfo.processInfo.environment["RESTIC_STATION_CALENDAR"] != nil
+        #else
+        let calendarJob = false
+        #endif
+        try await Self.runPasses(calendarJob: calendarJob, pass: runPass) {
+            try await Task.sleep(for: .seconds(120))
+        }
+    }
+
+    struct PassResult {
+        private(set) var completed = false
+        private(set) var deferred = false
+
+        mutating func record(backup: SetRunOutcome) {
+            switch backup {
+            case .completed: completed = true
+            case .retryable, .skipped: deferred = true
+            case .misconfigured, .infrastructureFailure: break
+            }
+        }
+
+        mutating func record(check: CheckRunOutcome) {
+            switch check {
+            case .completed: completed = true
+            case .retryable, .skipped: deferred = true
+            case .misconfigured, .infrastructureFailure: break
+            }
+        }
+    }
+
+    static func runPasses(
+        calendarJob: Bool, pass: (inout PassResult) async throws -> Void,
+        wait: () async throws -> Void
+    ) async throws {
+        while true {
+            var work = PassResult()
+            try await pass(&work)
+            guard calendarJob else { return }
+            // launchd can coalesce slots while the helper is running.
+            // Completion advances the attempt timestamp. Read it back
+            // with a new clock snapshot before declaring the job idle.
+            if work.completed { continue }
+            guard work.deferred else { return }
+            // No tick lock or config snapshot survives this wait. Removal
+            // and schedule edits can unload the sleeping job safely.
+            try await wait()
+        }
+    }
+
+    private func runPass(_ work: inout PassResult) async throws {
         let paths = AppPaths.default()
         // Not `try?`. A data directory that cannot be created means this
         // tick can do nothing at all, and discarding the error handed that
@@ -139,6 +190,7 @@ struct Tick: AsyncParsableCommand {
             )
             if backupDue {
                 let outcome = await context.engine.runSet(set, trigger: .scheduled)
+                work.record(backup: outcome)
                 print("set \"\(set.name)\": \(describe(outcome))")
                 // A set that cannot take its own lock is a broken machine,
                 // not a skipped cycle. Recorded here and reported at the end
@@ -157,6 +209,7 @@ struct Tick: AsyncParsableCommand {
                 let checkDue = ScheduleMath.checkIsDue(lastCheckStart: setScheduleState?.lastCheckStart, now: now)
                 if checkDue {
                     let outcome = await context.engine.runCheck(set, trigger: .scheduled)
+                    work.record(check: outcome)
                     print("set \"\(set.name)\": check \(describe(outcome))")
                     if case .infrastructureFailure = outcome {
                         infrastructureFailures.append(
