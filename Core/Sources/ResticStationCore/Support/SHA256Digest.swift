@@ -36,22 +36,6 @@ enum SHA256Digest {
         return stream.finish()
     }
 
-    /// Hashes an already-open, no-follow file without loading an archive
-    /// into memory. The caller owns the descriptor and verifies its inode
-    /// and modification stamps before/after the read.
-    static func fileHex(descriptor: Int32) throws -> String {
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
-        #if canImport(CryptoKit)
-        var stream = CryptoKit.SHA256()
-        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty { stream.update(data: data) }
-        return stream.finalize().map { String(format: "%02x", $0) }.joined()
-        #else
-        var stream = PortableStream()
-        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty { stream.update(data) }
-        return stream.finish().map { String(format: "%02x", $0) }.joined()
-        #endif
-    }
-
     struct PortableStream {
         private var state: [UInt32] = [
             0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,

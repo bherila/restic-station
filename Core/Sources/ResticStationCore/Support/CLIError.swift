@@ -140,8 +140,6 @@ public enum CLIErrorCode: String, Sendable, Codable, CaseIterable, Equatable {
     case resticUnsupported = "restic_unsupported"
     /// restic ran and failed.
     case resticFailed = "restic_failed"
-    /// Folder sync found no usable rsync on this computer or the other one.
-    case rsyncNotFound = "rsync_not_found"
     /// The operation exceeded the caller's timeout and was stopped
     /// (`ResticRunnerError.timedOut`) — restic never reported anything.
     ///
@@ -199,7 +197,7 @@ extension CLIErrorCode {
              .secretNotConfigured, .secretStoreUnusable,
              .repositoryNotInitialized, .cloudRepositoryNotHydrated,
              .resticNotFound, .resticUnsupported,
-             .resticFailed, .rsyncNotFound, .operationTimedOut, .previewExpired, .operationNotAllowed,
+             .resticFailed, .operationTimedOut, .previewExpired, .operationNotAllowed,
              .operationCompletedAuditFailed, .internalError:
             return .error
         }
@@ -222,7 +220,7 @@ extension CLIErrorCode {
              .destinationNotFound, .destinationDisabledHere, .runNotFound,
              .secretRejected, .secretNotConfigured, .secretStoreUnusable,
              .repositoryNotInitialized, .cloudRepositoryNotHydrated, .resticNotFound,
-             .resticUnsupported, .resticFailed, .rsyncNotFound, .previewExpired, .operationNotAllowed,
+             .resticUnsupported, .resticFailed, .previewExpired, .operationNotAllowed,
              .operationCompletedAuditFailed, .internalError:
             return false
         case .operationTimedOut:
@@ -978,17 +976,6 @@ extension CLIFailure {
         case let configError as ConfigError:
             return classify(configError)
 
-        case let syncError as SourceSyncError:
-            let code: CLIErrorCode
-            switch syncError {
-            case .busy: code = .setBusy
-            case .invalidConfiguration, .unsafeRoot: code = .configInvalid
-            case .stalePlan, .conflict, .stateInvalid: code = .operationNotAllowed
-            case .protectionFailed, .transferFailed, .destinationUnavailable: code = .resticFailed
-            case .rsyncNotFound: code = .rsyncNotFound
-            }
-            return CLIFailure(code: code, message: bounded(syncError.description))
-
         case let runnerError as ResticRunnerError:
             return classify(runnerError)
 
@@ -1007,8 +994,6 @@ extension CLIFailure {
 
     static func classify(_ error: ConfigError) -> CLIFailure {
         switch error {
-        case .invalidSyncFolder(let setId, _):
-            return CLIFailure(code: .configInvalid, message: "A sync folder is not valid for this backup set.", details: CLIErrorDetails(setId: setId))
         case .newerVersion(let found, let supported):
             return CLIFailure(
                 code: .configInvalid,

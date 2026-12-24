@@ -13,10 +13,8 @@ let package = Package(
         )
     ],
     targets: [
-        .target(name: "ResticStationPOSIX"),
         .target(
-            name: "ResticStationCore",
-            dependencies: ["ResticStationPOSIX"]
+            name: "ResticStationCore"
         ),
         .testTarget(
             name: "ResticStationCoreTests",
