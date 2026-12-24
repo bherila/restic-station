@@ -29,6 +29,11 @@ public struct ResticInvocation: Sendable {
     /// for the child's whole life, including a file evicted after the
     /// pre-flight's scan.
     public let downloadsOnlineOnlyFiles: Bool
+    /// Drops `RESTIC_HOST` from the child's environment. restic takes it as
+    /// a default `--host` filter, so a destination that sets it would list
+    /// only one machine's snapshots to a caller that needs all of them. An
+    /// empty `--host` is not a substitute: 0.17 then matches nothing.
+    public let ignoresHostFilter: Bool
 
     public init(
         destination: Destination,
@@ -36,7 +41,8 @@ public struct ResticInvocation: Sendable {
         destinationSecretEnv: [String: String]? = nil,
         resticPathOverride: String? = nil,
         expectedExecutableIdentity: String? = nil,
-        downloadsOnlineOnlyFiles: Bool = false
+        downloadsOnlineOnlyFiles: Bool = false,
+        ignoresHostFilter: Bool = false
     ) {
         self.destination = destination
         self.fromDestination = fromDestination
@@ -44,6 +50,7 @@ public struct ResticInvocation: Sendable {
         self.resticPathOverride = resticPathOverride
         self.expectedExecutableIdentity = expectedExecutableIdentity
         self.downloadsOnlineOnlyFiles = downloadsOnlineOnlyFiles
+        self.ignoresHostFilter = ignoresHostFilter
     }
 }
 
@@ -286,6 +293,7 @@ public final class ResticRunner: Sendable {
     public func runRemoteMaintenance(
         _ command: RemoteResticCommand,
         destination: Destination,
+        timeout: TimeInterval? = nil,
         onRawLine: (@Sendable (String) -> Void)? = nil,
         beforeLaunch: (@Sendable () throws -> Void)? = nil,
         auditBeforeLaunch: (@Sendable () throws -> Void)? = nil,
@@ -315,12 +323,12 @@ public final class ResticRunner: Sendable {
             }
             result = try await runner.run(command.argv, env: nil, stdin: command.password, currentDirectory: nil, onStdoutLine: { line in
                 onRawLine?(line); let message = self.decoder.decodeLine(line); collector.append(message)
-                // No wall-clock timeout on purpose: a legitimate prune on a
+                // A prune passes no wall-clock timeout, on purpose: one on a
                 // large repository runs for hours, and killing it partway is
                 // worse than waiting. A *dead* session is bounded instead by
                 // ssh's ServerAlive keepalive in `RemoteResticCommand`, which
                 // distinguishes "slow" from "gone" — a timeout here cannot.
-            }, onStderrLine: { line in onRawLine?(line) }, timeout: nil)
+            }, onStderrLine: { line in onRawLine?(line) }, timeout: timeout)
         } catch let error as ProcessRunnerError {
             if case .launchFailed = error {
                 afterLaunchFailure?()
@@ -452,6 +460,9 @@ public final class ResticRunner: Sendable {
             destinationSecretEnv = try await secretEnv(for: inv.destination)
         }
         env.merge(destinationSecretEnv) { _, new in new }
+        if inv.ignoresHostFilter {
+            env["RESTIC_HOST"] = nil
+        }
 
         // Written last: these must not be overridable by configured env.
         env["RESTIC_CACHE_DIR"] = paths.resticCacheDir.path

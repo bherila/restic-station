@@ -351,9 +351,12 @@ build_helper() {
         # binary instead (issue #31: test what ships, not a debug build);
         # this path is the local-dev fallback for running this script
         # directly on a Linux box.
-        log "Building via swift build (Linux, no override given)"
-        (cd "$REPO_ROOT" && swift build --product restic-station-helper)
-        HELPER="$REPO_ROOT/.build/debug/restic-station-helper"
+        # Release: every pinned restic launch hashes the whole restic binary,
+        # and the portable SHA-256 used on Linux takes many seconds per launch
+        # in a debug build. Reclaiming a mirror makes about eight of them.
+        log "Building via swift build -c release (Linux, no override given)"
+        (cd "$REPO_ROOT" && swift build -c release --product restic-station-helper)
+        HELPER="$REPO_ROOT/.build/release/restic-station-helper"
         [[ -x "$HELPER" ]] || { echo "FATAL: helper not found at $HELPER after build." >&2; exit 1; }
         return 0
     fi
@@ -750,8 +753,178 @@ WIND
     rm -f "$marker"
 }
 
+# #111: a mirror is reclaimed only when live listings of both repositories
+# show it caught up. Real restic, because the rule rests on what `copy`,
+# `rewrite` and `snapshots` actually do with ids, `original` and `tree`.
+# Both repositories end as they began: in sync, four snapshots plus the runs
+# this step makes.
+run_reclaim() { # run_reclaim <args...> -> RECLAIM_OUT / RECLAIM_RC
+    set +e
+    RECLAIM_OUT="$("$HELPER" maintenance prune --set "$SET_ID" "$@" --json 2>/dev/null)"
+    RECLAIM_RC=$?
+    set -e
+}
+
+expect_reclaim_ok() { # expect_reclaim_ok <step> <what> <args...>
+    local step="$1" what="$2"
+    shift 2
+    run_reclaim "$@"
+    [[ $RECLAIM_RC -eq 0 ]] || fail "$step" "$what: expected success, got exit $RECLAIM_RC: $RECLAIM_OUT"
+    printf '%s' "$RECLAIM_OUT" | jq -e '.ok == true and .data.status == "success"' >/dev/null \
+        || fail "$step" "$what: not a success envelope: $RECLAIM_OUT"
+}
+
+# The preview and the real run must refuse alike, write no run record of any
+# status, and name the destination that needs attention.
+expect_reclaim_refused() { # expect_reclaim_refused <step> <what> <exit> <code> <dest-id> <message-regex>
+    local step="$1" what="$2" want_rc="$3" want_code="$4" want_dest="$5" want_message="$6"
+    local index_before
+    index_before="$(cat "$INDEX_FILE")"
+    local mode
+    for mode in preview apply; do
+        if [[ "$mode" == preview ]]; then
+            run_reclaim --dest "$SECONDARY_DEST_ID" --dry-run
+        else
+            run_reclaim --dest "$SECONDARY_DEST_ID"
+        fi
+        [[ $RECLAIM_RC -eq $want_rc ]] \
+            || fail "$step" "$what ($mode): expected exit $want_rc, got $RECLAIM_RC: $RECLAIM_OUT"
+        printf '%s' "$RECLAIM_OUT" | jq -e --arg code "$want_code" --arg dest "$want_dest" --arg re "$want_message" \
+            '.ok == false and .error.code == $code and .error.details.destinationId == $dest
+                and (.error.message | test($re))' >/dev/null \
+            || fail "$step" "$what ($mode): expected $want_code for $want_dest: $RECLAIM_OUT"
+        [[ "$(cat "$INDEX_FILE")" == "$index_before" ]] \
+            || fail "$step" "$what ($mode): a refusal wrote a run record"
+    done
+}
+
+stash_repos() {
+    cp -R "$PRIMARY_REPO" "$WORK/stash-primary"
+    cp -R "$SECONDARY_REPO" "$WORK/stash-secondary"
+}
+
+restore_repos() {
+    rm -rf "$PRIMARY_REPO" "$SECONDARY_REPO"
+    mv "$WORK/stash-primary" "$PRIMARY_REPO"
+    mv "$WORK/stash-secondary" "$SECONDARY_REPO"
+}
+
+assert_mirror_reclaim_evidence() {
+    local step="reclaim a mirror (live evidence, never recorded times)"
+    log "$step"
+
+    # ── caught up: previewed, confirmed, recorded once ───────────────────
+    local scount prunes_before binding out rc
+    scount="$(secondary_snapshot_count_at "$SECONDARY_REPO")"
+    prunes_before="$(idx_count prune success "$SET_ID" "$SECONDARY_DEST_ID" "")"
+    expect_reclaim_ok "$step" "caught-up preview" --dest "$SECONDARY_DEST_ID" --dry-run
+    binding="$(printf '%s' "$RECLAIM_OUT" | jq -r '.data.confirmationBinding')"
+    set +e
+    out="$(printf '%s\n' "$binding" | "$HELPER" maintenance prune --set "$SET_ID" \
+        --dest "$SECONDARY_DEST_ID" --expected-destination-stdin --json 2>/dev/null)"
+    rc=$?
+    set -e
+    [[ $rc -eq 0 ]] || fail "$step" "confirmed reclaim of a caught-up mirror exited $rc: $out"
+    [[ "$(idx_count prune success "$SET_ID" "$SECONDARY_DEST_ID" "")" -eq $((prunes_before + 1)) ]] \
+        || fail "$step" "the confirmed reclaim did not write exactly one prune record"
+    [[ "$(secondary_snapshot_count_at "$SECONDARY_REPO")" -eq "$scount" ]] \
+        || fail "$step" "reclaim changed the mirror's snapshots"
+
+    # ── the reported sequence: the mirror misses a backup, then the clock
+    #    makes its recorded sync the newer of the two ─────────────────────
+    mv "$SECONDARY_REPO" "$SECONDARY_REPO_PARKED"
+    mutate_source
+    run_backup
+    [[ $BACKUP_RC -eq 0 ]] || fail "$step" "run-set exited $BACKUP_RC: $BACKUP_OUT"
+    mv "$SECONDARY_REPO_PARKED" "$SECONDARY_REPO"
+    python3 - "$DATA_DIR/state/repo-status-${PRIMARY_DEST_ID}.json" "2026-01-01T00:00:50Z" \
+        "$DATA_DIR/state/repo-status-${SECONDARY_DEST_ID}.json" "2026-01-01T00:01:40Z" <<'STATUS'
+import json, sys
+for path, value in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
+    with open(path) as handle:
+        status = json.load(handle)
+    if "lastSyncedAt" not in status:
+        sys.exit("no lastSyncedAt in " + path)
+    status["lastSyncedAt"] = value
+    with open(path, "w") as handle:
+        json.dump(status, handle)
+STATUS
+    expect_reclaim_refused "$step" "rolled-back clock" 1 operation_not_allowed "$SECONDARY_DEST_ID" \
+        "1 of the primary's [0-9]+ snapshots"
+
+    # ── the next backup copies what was missing, and that clears it ──────
+    mutate_source
+    run_backup
+    [[ $BACKUP_RC -eq 0 ]] || fail "$step" "catch-up run-set exited $BACKUP_RC: $BACKUP_OUT"
+    expect_reclaim_ok "$step" "after the catch-up copy" --dest "$SECONDARY_DEST_ID" --dry-run
+
+    # ── cleanup that reached the mirror and not the primary ──────────────
+    # The next run copies the snapshots back; its own cleanup, mirror first
+    # and then primary, leaves the two equal. (Not after a purge: see below.)
+    stash_repos
+    restic_secondary_at "$SECONDARY_REPO" forget --keep-last 2 --prune >/dev/null
+    expect_reclaim_refused "$step" "interrupted cleanup" 1 operation_not_allowed "$SECONDARY_DEST_ID" \
+        "cleanup may have finished on the mirror but not on the primary"
+    restic_secondary_at "$SECONDARY_REPO" copy --from-repo "$PRIMARY_REPO" \
+        --from-password-command "$(password_command_for "$PRIMARY_DEST_ID_LOWER")" >/dev/null
+    restic_secondary_at "$SECONDARY_REPO" forget --keep-last 2 --prune >/dev/null
+    restic_primary forget --keep-last 2 --prune >/dev/null
+    expect_reclaim_ok "$step" "after a completed cleanup" --dest "$SECONDARY_DEST_ID" --dry-run
+    restore_repos
+
+    # ── purged primary: same `original`, different content ───────────────
+    stash_repos
+    restic_primary rewrite --forget --exclude a.txt >/dev/null
+    expect_reclaim_refused "$step" "mirror holds the unpurged copies" 1 operation_not_allowed \
+        "$SECONDARY_DEST_ID" "is behind its primary"
+    # Purged on its own, the mirror has the same content under other
+    # `original`s and counts as caught up.
+    restic_secondary_at "$SECONDARY_REPO" rewrite --forget --exclude a.txt >/dev/null
+    expect_reclaim_ok "$step" "both purged separately" --dest "$SECONDARY_DEST_ID" --dry-run
+    # The next copy adds each of those snapshots to the mirror a second time,
+    # and keep-last counts both. The refusal is right, and must not promise
+    # that one more run clears it.
+    restic_secondary_at "$SECONDARY_REPO" copy --from-repo "$PRIMARY_REPO" \
+        --from-password-command "$(password_command_for "$PRIMARY_DEST_ID_LOWER")" >/dev/null
+    restic_secondary_at "$SECONDARY_REPO" forget --keep-last 2 --prune >/dev/null
+    restic_primary forget --keep-last 2 --prune >/dev/null
+    expect_reclaim_refused "$step" "duplicates after a purge" 1 operation_not_allowed "$SECONDARY_DEST_ID" \
+        "1 of the primary's 2 snapshots.*it can take several runs"
+    restore_repos
+
+    # ── a primary snapshot nobody can read ───────────────────────────────
+    # Before 0.20, `restic snapshots --json` drops it and exits 0, so without
+    # the cross-check this mirror, which lacks it, would pass. From 0.20 the
+    # listing itself fails. Both must refuse, each with its own reason.
+    stash_repos
+    local ids_before damaged want_code want_message
+    ids_before="$(restic_primary list snapshots --no-cache)"
+    mutate_source
+    restic_primary backup --no-cache "$SOURCE_DIR" >/dev/null
+    damaged="$(restic_primary list snapshots --no-cache | grep -vxF "$ids_before")"
+    [[ "$damaged" =~ ^[0-9a-f]{64}$ ]] || fail "$step" "could not identify the new primary snapshot: '$damaged'"
+    chmod u+w "$PRIMARY_REPO/snapshots/$damaged"
+    echo "damaged" > "$PRIMARY_REPO/snapshots/$damaged"
+    if restic_primary snapshots --json --no-cache >/dev/null 2>&1; then
+        want_code=internal_error want_message="could not read 1 of the repository's"
+    else
+        want_code=restic_failed want_message="failed to load snapshot"
+    fi
+    expect_reclaim_refused "$step" "unreadable primary snapshot" 1 "$want_code" "$PRIMARY_DEST_ID" \
+        "$want_message"
+    restore_repos
+
+    # ── the primary is unplugged ─────────────────────────────────────────
+    mv "$PRIMARY_REPO" "$PRIMARY_REPO.parked"
+    expect_reclaim_refused "$step" "offline primary" 3 repository_offline "$PRIMARY_DEST_ID" "offline"
+    mv "$PRIMARY_REPO.parked" "$PRIMARY_REPO"
+
+    expect_reclaim_ok "$step" "back in sync" --dest "$SECONDARY_DEST_ID" --dry-run
+    log "$step OK"
+}
+
 assert_retention() {
-    # Manual retention apply is contained (Option A, issues #111/#82): the
+    # Manual retention apply is contained (Option A, issue #82): the
     # helper refuses `run-set --kind prune` outright. Retention itself is not
     # gone, so this step proves both halves — the refusal costs nothing, and
     # the scheduled path still applies the policy to the primary and to a
@@ -1650,6 +1823,7 @@ main() {
     assert_run3
     assert_run4
     assert_backup_dry_run
+    assert_mirror_reclaim_evidence
     assert_retention
     assert_purge_noop_self_heals
     assert_global_excludes

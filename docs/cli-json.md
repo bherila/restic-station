@@ -142,7 +142,7 @@ Two payload notes that are easy to get wrong:
   `{ lastSyncedAt, primaryLastSyncedAt, behindPrimary }` from repo-status
   and `warnings` says that a preview is not evidence the mirror is safe to
   prune (scheduled retention prunes a mirror only after that run's copy to
-  it succeeds, and manual apply stays contained — #82, #111); it is `null`
+  it succeeds, and manual apply stays contained — #82); it is `null`
   for the primary. Both commands are read-only: no run record, no
   repo-status write for their probe.
 - **`fda-check` has three states, not two.** Off macOS, `applicable` is
@@ -191,7 +191,7 @@ not read, because reading it would mean loading configuration).
   reason }`, from a table in code (`CapabilityDocument.build`):
   `excludeCloudFiles` needs macOS and restic 0.19+ (restic on Linux rejects
   the flag, #186); the two online-only protections exist only on macOS;
-  `manualRetentionApply` is `false` while #82/#111 keep it contained.
+  `manualRetentionApply` is `false` while #82 keeps it contained.
 - **`restic.version`** is reduced to a dotted triple, like `versionFound`
   (§Redaction). `restic.available: false` comes with a `reason`: none found,
   too old, or found but unusable.
@@ -286,7 +286,7 @@ never match on it. `details` is omitted entirely when empty.
 | `rsync_not_found` | no | 1 | `sync plan`, `sync apply` or `sync recover` found no usable rsync (protocol 29 or newer) on this computer or the other one. `message` says which computer, how to install it there, and how to continue: preview again when the check ran before anything was reserved; resume with `sync recover` when this computer's rsync is missing during an operation; cancel with `sync recover --cancel-unstarted` when the other computer's saved prepare reply named none, which happens before any protection backup. |
 | `operation_timed_out` | **yes** | 1 | The operation exceeded the caller's timeout and was told to stop; restic never reported. A child that survives the stop sequence is abandoned rather than waited out, so the helper does not hang — see `architecture.md` §DI, and #114's process-group half for reaping. A stalled network or a spinning-up remote clears on its own. |
 | `preview_expired` | no | 1 | A destructive preview token has expired. Run a fresh preview; the old token can never be applied. |
-| `operation_not_allowed` | no | 1 | Refused by a safety invariant — `forget` with an empty retention policy, `prune` on a mirror behind its primary (`architecture.md` §Invariants). |
+| `operation_not_allowed` | no | 1 | Refused by a safety invariant — `forget` with an empty retention policy, `prune` on a mirror that live listings do not show to be caught up with its primary (§Confirmation capabilities below). |
 | `operation_completed_audit_failed` | no | 1 | A destructive launch crossed its audit boundary, but complete terminal metadata plus its index projection could not be proven. Inspect repository state and reconcile run history; never retry the destructive request automatically. |
 | `internal_error` | no | 1 | An unexpected or structurally unrecoverable local failure, including an unusable process-control lock. Also restic exiting 0 when its output, which the command needed, was cut because a descendant kept writing past the drain bound (`resticExitCode: 0`, `architecture.md` §Process model, #150). Bounded; never a serialized object description. |
 
@@ -471,10 +471,10 @@ must not treat this as retryable: nothing about the invocation can make it
 succeed. The flag is still accepted and still parses; it is simply never
 reached.
 
-The reason is that this path proves mirror freshness from a persisted
-wall-clock comparison (#111) and forwards no exact keep/remove plan to the
-helper (#82), so it can apply a policy to repository state the operator never
-reviewed. Re-enabling it is those two issues' joint acceptance criterion.
+The reason is that this path forwards no exact keep/remove plan to the helper
+(#82), so it can apply a policy to repository state the operator never
+reviewed. Its other defect, judging a mirror by recorded times, is fixed
+(#111). Re-enabling it is #82's acceptance criterion.
 
 **Retention itself still runs.** `run-set --kind backup` (and every scheduled
 tick) applies the policy through `runSet`, which prunes a mirror only after
@@ -503,7 +503,40 @@ combining `--dry-run` with the selector is invalid. If selected, the binding
 is consumed and validated before context construction. Note what prune does
 and does not destroy: it removes unreferenced pack data only, so snapshots
 stay restorable; what it irrevocably finalises is a purge rewrite that already
-happened. The set lock and the stale-mirror invariant still apply either way.
+happened. The set lock and the mirror check still apply either way.
+
+**The mirror check (#111).** For a mirror, the dry run and the real run each
+compare live listings of the mirror and the primary under the set lock
+(`restic-cli.md` §Matching a mirror's snapshots to its primary's). Recorded
+sync times are not used. The binding does not carry the result, because the
+real run always takes its own evidence. Neither refusal runs a prune, writes a
+run record, or spends the binding:
+
+- **Shown not to be caught up:** `operation_not_allowed`, exit 1,
+  `details.destinationId` is the mirror. The message says how many of the
+  primary's snapshots are missing, or that the primary is empty, or that both
+  destinations report the same repository id, or that the mirror's remote
+  maintenance settings reach a different repository, or one with the same id
+  but other snapshots, such as an old copy of the mirror's files (`restic-cli.md`
+  §Remote maintenance). A mirror can be missing
+  snapshots because it missed a copy, or because a cleanup finished on the
+  mirror and then failed before the primary, which always goes last. The next
+  backup run that copies to it normally clears both. After a purge, with a
+  `keepLast` rule, it can take several successful runs (`restic-cli.md`
+  §Matching a mirror's snapshots to its primary's), so do not retry in a loop.
+  It never clears while `RESTIC_HOST` in either destination's environment limits
+  copies to one machine and the primary also holds other machines' snapshots.
+- **Could not be established:** the code that failure has everywhere else, and
+  `details.destinationId` names the destination that failed, **which can be the
+  primary** rather than the `--dest` you passed. The message names it by label
+  too. The codes are `repository_offline` (exit 3), `repository_locked`,
+  `repository_not_initialized`, `secret_rejected`, `secret_not_configured`,
+  `secret_store_unusable`, `secret_unavailable`, `cloud_repository_not_hydrated`, `restic_failed`,
+  `restic_not_found`, `operation_timed_out`, or `internal_error` when restic's
+  answer is incomplete or unreadable, which includes a damaged snapshot in
+  either repository.
+
+Pruning the primary itself needs no such check and reads no other destination.
 
 ## Migrating from the unwrapped shape
 

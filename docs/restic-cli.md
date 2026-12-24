@@ -43,6 +43,32 @@ written only to SSH stdin and remote restic reads it with `-p /dev/stdin`. If
 SSH or remote restic is unavailable, prune fails; it never falls back to a
 local network prune. Rewrite remains local.
 
+`sshTarget` and `remoteRepoPath` are settings of their own, separate from the
+destination's URL, so they can reach a different repository: another one with
+the same password, or an old copy of the mirror's files. A **mirror** is pruned only after it was
+compared with its primary (§Matching a mirror's snapshots to its primary's), and
+that comparison reads the destination's URL. Before both the preview and the
+real prune, the helper therefore runs, with the same SSH options and the
+password on stdin:
+```
+<remote restic> -r <remote path> -p /dev/stdin cat config
+<remote restic> -r <remote path> -p /dev/stdin list snapshots
+```
+Both the repository id and the set of snapshot ids must equal the ones just
+compared. The id alone is not enough: a copy made with `cp -a`, rsync or a
+filesystem snapshot keeps it, and a stale copy differs only in its snapshots.
+Any difference refuses, and so does a read with no complete answer within 30
+seconds. A snapshot added or removed during the check also differs, so the
+message says to try again first.
+
+What this cannot tell: an identical, current copy looks exactly like the
+mirror, and a repository replaced on the host between these SSH sessions and
+the prune's is not detected. The prune removes only data that no snapshot in
+the repository it reaches references. A **primary**
+claims nothing about another repository and needs only its password, so its
+remote path is not checked: a wrong one reclaims space in the wrong repository,
+where it can still remove only data that no snapshot references.
+
 SSH options, and why each is there:
 
 | Option | Reason |
@@ -133,7 +159,7 @@ Exit codes: 0 when restic finished (exit 3, some files unreadable, is still 0 wi
 ```
 restic -r <secondaryRepo> copy --from-repo <primaryRepo> [<snapshotID>...]
 ```
-Direction: **`-r` is the DESTINATION, `--from-repo` is the SOURCE.** Env: destination password via `RESTIC_PASSWORD_COMMAND`, source via `RESTIC_FROM_PASSWORD_COMMAND`. With active `purgeExcludes`, scheduled mirroring always supplies the exact resulting snapshot ids from the primary purge's complete launch-generation mapping. A snapshot created after that purge process starts is therefore not copied under stale purge authority. With no purge rules, no snapshot IDs means copy all snapshots not yet present (dedup via the `original` field restic stamps on copied snapshots). `copy` has **no `--json`** in 0.18 — output is human text (`copy.txt`):
+Direction: **`-r` is the DESTINATION, `--from-repo` is the SOURCE.** Env: destination password via `RESTIC_PASSWORD_COMMAND`, source via `RESTIC_FROM_PASSWORD_COMMAND`. With active `purgeExcludes`, scheduled mirroring always supplies the exact resulting snapshot ids from the primary purge's complete launch-generation mapping. A snapshot created after that purge process starts is therefore not copied under stale purge authority. With no purge rules, no snapshot IDs means copy all snapshots not yet present (restic matches on `original` *and* on content; see §Matching a mirror's snapshots to its primary's). `copy` has **no `--json`** in 0.18 — output is human text (`copy.txt`):
 ```
 snapshot e9ffc5cb of [/Users/user/example/src] at 2026-07-26 16:57:04…
   copy started, this may take a while...
@@ -156,7 +182,31 @@ primary.
 ```
 restic -r <repo> snapshots --json
 ```
-Single JSON **array** (not NDJSON) — fixture `snapshots.json`. Key fields per element: `id`, `short_id`, `time`, `parent?`, `paths`, `hostname`, `username`, `program_version`, `summary{files_new,files_changed,data_added,total_bytes_processed,backup_start,backup_end,…}`. Copied snapshots additionally carry `original` (id in the source repo).
+Single JSON **array** (not NDJSON) — fixture `snapshots.json`. Key fields per element: `id`, `short_id`, `time`, `parent?`, `paths`, `hostname`, `username`, `program_version`, `summary{files_new,files_changed,data_added,total_bytes_processed,backup_start,backup_end,…}`. Copied, tagged and rewritten snapshots additionally carry `original` (see the next section for what it does and does not mean).
+
+`snapshots --json` **leaves out a snapshot file it cannot read, prints one `Ignoring "<id>": …` line on stderr, and exits 0** (0.17.0 and 0.19.1, unless a good copy is still in the local cache). From 0.20.0 it exits 1 instead, and so does `forget --dry-run`, but older versions are supported, so the exit code is not enough. Before a listing decides whether something may be destroyed, compare its ids with the names in storage, which does not read the files:
+```
+restic -r <repo> list snapshots
+```
+One complete id per line, no JSON. Any difference between the two refuses.
+
+`snapshots` also takes a default `--host` filter from `RESTIC_HOST`, which `list snapshots` ignores. A destination may set that variable, so reads that need every snapshot run without it. (An empty `--host` is no substitute: 0.17.0 then matches nothing.)
+
+### Matching a mirror's snapshots to its primary's
+Restic Station prunes a mirror outside a backup run (`maintenance prune`) only when every primary snapshot has a counterpart on the mirror (#111). Checked against restic 0.19.1:
+
+| Command | New id | `original` | `tree` | Everything else |
+|---|---|---|---|---|
+| `copy` of a snapshot without `original` | yes | the source's id | same | same, except `parent` is dropped |
+| `copy` of a snapshot with `original` | yes | the source's **`original`**, not its id | same | same, except `parent` is dropped |
+| `tag` | yes | kept if set, otherwise the old id | same | `tags` change |
+| `rewrite --exclude … --forget` | yes | the id it replaced, even if `original` was set | changes when a file was excluded | same |
+
+So `original` cannot be the test. A mirror that still holds the unpurged copy shares its `original` with the primary's rewritten snapshot while the contents differ, and a primary and mirror purged separately hold equal content under unrelated `original`s. (In that second case the next `copy` also adds a second snapshot with the same content to the mirror, because the `original`s differ. `forget --keep-last N` counts both, so the mirror then keeps fewer distinct snapshots than the primary, until enough new backups have pushed the duplicates out of its newest N. Seen with 0.17.0, 0.19.1 and 0.20.0.)
+
+Two snapshots are counterparts when all of `tree`, `time` (restic's exact string), `hostname`, `username`, `uid`, `gid`, `paths`, `excludes` and `tags` are equal. Those are the fields restic's own `copy` compares, `paths` and `tags` in any order. `tree` is a SHA-256 over the whole snapshot's names, attributes and content chunks; `copy` moves chunks verbatim and writes the snapshot last, so an equal `tree` means the mirror received that content. The mirror may hold more: older snapshots, or both forms of a rewritten one.
+
+The comparison also requires two different repository ids (`cat config`) and at least one primary snapshot, because without them it is true of any mirror.
 
 ### rewrite
 ```
@@ -212,7 +262,15 @@ direct-operator path. The retired value-bearing selector is rejected with
 exit 64; see `cli-json.md` §Confirmation capabilities for the bounded
 43-character input and terminal flow.
 It may run with
-no retention policy, but refuses a mirror that is behind the primary.
+no retention policy, but refuses a mirror that is not shown to be caught up.
+For a mirror, both the dry run and the real run first read, under the set lock
+and with the same pinned executable, `cat config`, `list snapshots` and
+`snapshots --json` from the primary and then from the mirror, and apply the
+rule in §Matching a mirror's snapshots to its primary's. So reclaiming a mirror
+needs the **primary's** password and environment and a reachable primary. With
+remote maintenance enabled these reads still run on this machine, over the
+destination's own URL; only the prune runs on the remote host, after a check
+that it is the same repository (§Remote maintenance).
 
 ### ls (lazy directory browsing)
 ```

@@ -159,7 +159,7 @@ public enum CLIErrorCode: String, Sendable, Codable, CaseIterable, Equatable {
 
     /// The operation is understood and was refused by a safety invariant —
     /// `forget` with an empty retention policy, `prune` on a mirror that is
-    /// behind its primary (`docs/architecture.md` §Invariants).
+    /// behind its primary (`docs/cli-json.md` §Confirmation capabilities).
     case operationNotAllowed = "operation_not_allowed"
 
     /// A destructive argv crossed its audited launch boundary, but complete
@@ -695,7 +695,7 @@ extension CLIFailure {
             return classifyBackupDryRun(BackupDryRunError.lockUnusable(detail), setId: setId)
         case .noRetentionPolicy:
             // The invariant that `forget` never runs without a keep rule,
-            // previewed or not (`architecture.md` §Invariants).
+            // previewed or not (`cli-json.md` §Confirmation capabilities).
             return CLIFailure(
                 code: .operationNotAllowed,
                 message: "This backup set has no retention policy with a keep rule, so there is nothing to preview.",
@@ -740,6 +740,47 @@ extension CLIFailure {
                 details: CLIErrorDetails(setId: setId)
             )
         }
+    }
+
+    /// A reclaim that could not establish whether `mirror` is caught up
+    /// (#111). Same code, exit code and `details` as the same failure in
+    /// `snapshots list`; `details.destinationId` names the destination that
+    /// failed, which is often the primary rather than the mirror the caller
+    /// addressed. The message names it too: "wrong password" beside the
+    /// mirror's name alone would have the mirror's correct one replaced.
+    public static func classifyMirrorCheck(
+        _ error: RepositoryQueryError,
+        set: BackupSet,
+        mirror: Destination
+    ) -> CLIFailure {
+        let failure = classifyRepositoryQuery(error, setId: set.id)
+        let culprit: String
+        if let failed = set.destinations.first(where: { $0.id == error.destinationId }) {
+            culprit = failed.isPrimary
+                ? "The problem is with the primary, \"\(failed.label)\": "
+                : "The problem is with \"\(failed.label)\": "
+        } else {
+            culprit = ""
+        }
+        let detail: String
+        switch error {
+        case .probeFailed(_, .fatal(let stderrSummary)), .resticFailed(_, .fatal(let stderrSummary)):
+            // Not the shared wording, which speaks of a dry run.
+            detail = stderrSummary.isEmpty ? "restic reported a fatal error" : stderrSummary
+        case .probeFailed(_, .other(let code)), .resticFailed(_, .other(let code)):
+            detail = "restic exited unexpectedly (code \(code))"
+        case .busy, .lockUnusable, .noRetentionPolicy, .attention, .secretUnavailable, .offline, .probeFailed,
+             .resticDidNotRun, .resticFailed, .unreadableOutput, .notAPreview:
+            detail = failure.message
+        }
+        return CLIFailure(
+            code: failure.code,
+            message: bounded(
+                "Could not confirm that mirror \"\(mirror.label)\" is caught up with its primary, "
+                    + "so it was not pruned. \(culprit)\(detail)"
+            ),
+            details: failure.details
+        )
     }
 
     public static func invalidArguments(_ message: String) -> CLIFailure {
