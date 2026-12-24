@@ -881,15 +881,44 @@ STATUS
     # `original`s and counts as caught up.
     restic_secondary_at "$SECONDARY_REPO" rewrite --forget --exclude a.txt >/dev/null
     expect_reclaim_ok "$step" "both purged separately" --dest "$SECONDARY_DEST_ID" --dry-run
-    # The next copy adds each of those snapshots to the mirror a second time,
-    # and keep-last counts both. The refusal is right, and must not promise
-    # that one more run clears it.
+    # A plain copy, which is what versions before #238 ran, adds each of those
+    # snapshots to the mirror a second time, and keep-last counts both. The
+    # refusal is right, and must not promise that one more run clears it.
     restic_secondary_at "$SECONDARY_REPO" copy --from-repo "$PRIMARY_REPO" \
         --from-password-command "$(password_command_for "$PRIMARY_DEST_ID_LOWER")" >/dev/null
     restic_secondary_at "$SECONDARY_REPO" forget --keep-last 2 --prune >/dev/null
     restic_primary forget --keep-last 2 --prune >/dev/null
     expect_reclaim_refused "$step" "duplicates after a purge" 1 operation_not_allowed "$SECONDARY_DEST_ID" \
         "1 of the primary's 2 snapshots.*it can take several runs"
+    restore_repos
+
+    # ── purged separately, then backed up: no duplicates (#238) ──────────
+    # The helper names only what the mirror lacks, so both repositories hold
+    # the same snapshots once each and retention keeps the same ones.
+    stash_repos
+    local group_id copy_run id host
+    restic_primary rewrite --forget --exclude a.txt >/dev/null
+    restic_secondary_at "$SECONDARY_REPO" rewrite --forget --exclude a.txt >/dev/null
+    host="$(restic_primary snapshots --json | jq -r '.[0].hostname')"
+    cp "$DATA_DIR/config.json" "$WORK/config-before-host.json"
+    for id in 1 2; do
+        # The second time with RESTIC_HOST, which 0.20 refuses next to ids.
+        [[ $id -eq 1 ]] || jq --arg h "$host" '.sets[0].destinations[].nonSecretEnv.RESTIC_HOST = $h' \
+            "$WORK/config-before-host.json" > "$DATA_DIR/config.json"
+        mutate_source
+        run_backup
+        [[ $BACKUP_RC -eq 0 ]] || fail "$step" "run-set $id after a purge exited $BACKUP_RC: $BACKUP_OUT"
+        [[ "$(secondary_snapshot_count_at "$SECONDARY_REPO")" -eq "$(primary_snapshot_count)" ]] \
+            || fail "$step" "backup $id after a purge left $(secondary_snapshot_count_at "$SECONDARY_REPO") snapshots on the mirror and $(primary_snapshot_count) on the primary"
+    done
+    group_id="$(idx_select backup "" "$SET_ID" "$PRIMARY_DEST_ID" "" | tail -n1 | jq -r .groupId)"
+    copy_run="$(idx_select copy success "$SET_ID" "$SECONDARY_DEST_ID" "$group_id" | tail -n1 | jq -r .runId)"
+    cp "$WORK/config-before-host.json" "$DATA_DIR/config.json"
+    grep -q "are already on the mirror" "$DATA_DIR/runs/$copy_run/log.txt" \
+        || fail "$step" "the copy after a purge did not name snapshots, so this proves nothing"
+    restic_secondary_at "$SECONDARY_REPO" forget --keep-last 3 --prune >/dev/null
+    restic_primary forget --keep-last 3 --prune >/dev/null
+    expect_reclaim_ok "$step" "cleanup after a purge" --dest "$SECONDARY_DEST_ID" --dry-run
     restore_repos
 
     # ── a primary snapshot nobody can read ───────────────────────────────

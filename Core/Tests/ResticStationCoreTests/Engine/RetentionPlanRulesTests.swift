@@ -92,7 +92,7 @@ struct RetentionPlanRulesTests {
 
     @Test("a plan that removes more than fits in one command is refused")
     func tooManyRemovals() throws {
-        let limit = ResticCommand.maximumForgetSnapshotIDs
+        let limit = ResticCommand.maximumSnapshotIDs
         let all = Array(1...(limit + 2))
         let atLimit = Self.group(keep: [1], remove: Array(all[1...limit]))
         #expect(try Self.make([atLimit], listed: Array(all[0...limit])).get().removeIDs.count == limit)

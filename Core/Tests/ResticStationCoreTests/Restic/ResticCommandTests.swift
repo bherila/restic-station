@@ -166,6 +166,10 @@ struct ResticCommandTests {
         // restic -r <repo> snapshots --json
         let cmd = ResticCommand.snapshots(repo: Self.repo)
         #expect(cmd.argv == ["-r", Self.repo, "snapshots", "--json"])
+        #expect(
+            ResticCommand.snapshots(repo: Self.repo, noLock: true).argv
+                == ["-r", Self.repo, "snapshots", "--json", "--no-lock"]
+        )
     }
 
     @Test("list snapshots: names only, and never --json, which restic ignores here")
@@ -348,7 +352,7 @@ struct ResticCommandTests {
             let hex = String(number, radix: 16)
             return String(repeating: "0", count: 64 - hex.count) + hex
         }
-        let limit = ResticCommand.maximumForgetSnapshotIDs
+        let limit = ResticCommand.maximumSnapshotIDs
         #expect(ResticCommand.forgetSnapshotsProblem((0..<limit).map(id)) == nil)
         #expect(ResticCommand.forgetSnapshotsProblem((0...limit).map(id)) != nil)
         #expect(ResticCommand.forgetSnapshotsProblem([]) != nil)

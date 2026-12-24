@@ -56,6 +56,8 @@ final class FakeProcessRunner: ProcessRunning, @unchecked Sendable {
     private var _invocations: [(argv: [String], env: [String: String]?, stdin: Data?)] = []
     private var _datalessPolicies: [(argv: [String], policy: DatalessFileReads?)] = []
     private var _timeouts: [TimeInterval?] = []
+    private var _copyListings: [String: Expectation] = [:]
+    private var _copyListingCalls: [(argv: [String], env: [String: String]?)] = []
 
     init(script: [Expectation] = []) {
         self._script = script
@@ -69,6 +71,19 @@ final class FakeProcessRunner: ProcessRunning, @unchecked Sendable {
     private(set) var invocations: [(argv: [String], env: [String: String]?, stdin: Data?)] {
         get { withLock { _invocations } }
         set { withLock { _invocations = newValue } }
+    }
+
+    /// What each repository answers to the two listings that precede every
+    /// copy to a mirror (`snapshots --json --no-lock`, #238). They are kept
+    /// apart from ``script`` and ``invocations``, and by default list nothing,
+    /// so the copy runs as it was asked for.
+    var copyListings: [String: Expectation] {
+        get { withLock { _copyListings } }
+        set { withLock { _copyListings = newValue } }
+    }
+
+    var copyListingCalls: [(argv: [String], env: [String: String]?)] {
+        withLock { _copyListingCalls }
     }
 
     /// The wall-clock timeout each call was given, nil for none.
@@ -113,13 +128,21 @@ final class FakeProcessRunner: ProcessRunning, @unchecked Sendable {
         timeout: TimeInterval?,
         datalessFiles: DatalessFileReads?
     ) async throws -> ProcessResult {
+        let isCopyListing = argv.count == 6 && Array(argv[3...]) == ["snapshots", "--json", "--no-lock"]
         withLock {
+            if isCopyListing {
+                _copyListingCalls.append((argv, env))
+                return
+            }
             _invocations.append((argv, env, stdin))
             _datalessPolicies.append((argv, datalessFiles))
             _timeouts.append(timeout)
         }
 
         guard let expectation = withLock({ () -> Expectation? in
+            if isCopyListing {
+                return _copyListings[argv[2]] ?? Expectation(argvPrefix: argv, stdoutLines: ["[]"])
+            }
             guard !_script.isEmpty else { return nil }
             return _script.removeFirst()
         }) else {

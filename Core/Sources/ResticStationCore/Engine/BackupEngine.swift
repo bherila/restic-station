@@ -236,6 +236,10 @@ public final class BackupEngine: Sendable {
     /// check of the primary (`docs/scheduling.md` §Check scheduling).
     static let secondaryCheckEveryNChecks = 4
 
+    /// How often one run copies to a mirror while other machines keep adding
+    /// snapshots to the primary during the copy (#238).
+    static let maximumCopyRounds = 3
+
     /// Fallback for `CheckPolicy.readDataSubsetSlices` when a set has no
     /// `checkPolicy` (`docs/data-model.md`: default 20).
     static let defaultCheckSlices = 20
@@ -543,6 +547,7 @@ public final class BackupEngine: Sendable {
             return .infrastructureFailure(reason: reason)
         }
         var primaryPurgeSnapshotPrefixes: [String] = []
+        var snapshotsLeftBehind = false
         if !primaryPurgePatterns.isEmpty {
             do {
                 let purge = try await runAutomaticPurge(
@@ -694,26 +699,50 @@ public final class BackupEngine: Sendable {
                 }
             }
 
-            let copyResult = await performChild(
-                kind: .copy,
-                setId: set.id,
+            let copyInvocation = ResticInvocation(
                 destination: secondary,
-                trigger: trigger,
-                groupId: groupId,
-                phase: "copying-\(secondary.id.uuidString)",
-                // `-r` is the DESTINATION, `--from-repo` is the SOURCE.
-                command: .copy(
-                    toRepo: secondary.repoURL,
-                    fromRepo: primary.repoURL,
-                    snapshotIDs: copySnapshotIDs
-                ),
-                invocation: ResticInvocation(
-                    destination: secondary,
-                    fromDestination: primary,
-                    expectedExecutableIdentity: boundedCopyExecutable?.identity
-                ),
-                streamProgress: false
+                fromDestination: primary,
+                expectedExecutableIdentity: boundedCopyExecutable?.identity
             )
+            func copyOnce(seen: Set<SnapshotRecord.Content> = []) async -> RecordedChildResult {
+                await performChild(
+                    kind: .copy,
+                    setId: set.id,
+                    destination: secondary,
+                    trigger: trigger,
+                    groupId: groupId,
+                    phase: "copying-\(secondary.id.uuidString)",
+                    // `-r` is the DESTINATION, `--from-repo` is the SOURCE.
+                    command: .copy(
+                        toRepo: secondary.repoURL,
+                        fromRepo: primary.repoURL,
+                        snapshotIDs: copySnapshotIDs
+                    ),
+                    invocation: copyInvocation,
+                    streamProgress: false,
+                    chooseCommand: { [self] in
+                        await copyCommand(
+                            from: primary, to: secondary, requested: copySnapshotIDs, invocation: copyInvocation,
+                            seen: seen
+                        )
+                    }
+                )
+            }
+            var copyResult = await copyOnce()
+            // A success that left snapshots behind missed only ones that
+            // reached the primary during the copy. Another machine that backs
+            // up at the same time every day would then hold retention back
+            // every day, so copy those too. The next copy is short.
+            let behindOnOtherMirrors = snapshotsLeftBehind
+            for _ in 1..<Self.maximumCopyRounds {
+                guard case .completed(let earlier) = copyResult, earlier.child.status == .success,
+                      earlier.leftSnapshotsBehind, earlier.infrastructureFailureReason == nil
+                else { break }
+                children.append(earlier.child)
+                // Holds unless the last round ends with nothing left behind.
+                snapshotsLeftBehind = true
+                copyResult = await copyOnce(seen: earlier.primaryContent)
+            }
             let copy: ChildRun
             switch copyResult {
             case .completed(let child):
@@ -734,6 +763,11 @@ public final class BackupEngine: Sendable {
             if Self.refusesOnlyMirror(copy.verdict, mirror: secondary) {
                 mirrorSecretRefusals.insert(copy.child.runId)
             }
+
+            // The same gap as after a bounded copy, but only when it was seen
+            // or could not be ruled out: a snapshot the named ids left out
+            // has to stay on the primary until a copy has taken it.
+            if copy.leftSnapshotsBehind { snapshotsLeftBehind = true }
 
             // SAFETY: retention on a mirror runs *only* when this run's copy
             // succeeded. A stale mirror plus an aggressive policy is a data
@@ -759,6 +793,14 @@ public final class BackupEngine: Sendable {
                 )
                 continue
             }
+            if copy.leftSnapshotsBehind {
+                logWarning(
+                    "BackupEngine: the primary keeps gaining snapshots during the copy to "
+                        + "\"\(secondary.label)\" — withholding sync marker and retention"
+                )
+                continue
+            }
+            snapshotsLeftBehind = behindOnOtherMirrors
             markSynced(secondary)
 
             switch await forgetChild(
@@ -790,7 +832,7 @@ public final class BackupEngine: Sendable {
         // authorizing mirror retention also prevents it from authorizing
         // primary retention. A peer snapshot omitted from the bounded copy
         // must remain on the primary until the next purge/copy cycle.
-        if primaryPurgeSnapshotPrefixes.isEmpty {
+        if primaryPurgeSnapshotPrefixes.isEmpty, !snapshotsLeftBehind {
             switch await forgetChild(
                 destination: primary,
                 policy: set.retention,
@@ -810,6 +852,8 @@ public final class BackupEngine: Sendable {
             case .notRequired:
                 break
             }
+        } else if primaryPurgeSnapshotPrefixes.isEmpty {
+            logWarning("BackupEngine: some snapshots may not be on every mirror yet — withholding primary retention")
         } else {
             logWarning(
                 "BackupEngine: bounded primary generation — withholding primary retention"
@@ -1869,13 +1913,7 @@ public final class BackupEngine: Sendable {
         }
 
         let outcome = try await readOnlyQuery(.snapshots(repo: repo), invocation: invocation)
-        let snapshots: [SnapshotRecord]
-        do {
-            let document = Self.unstructuredStdout(outcome).joined(separator: "\n")
-            snapshots = try JSONDecoder().decode([SnapshotRecord].self, from: Data(document.utf8))
-        } catch {
-            throw unreadable("could not read restic's snapshot list: \(error)")
-        }
+        let snapshots = try Self.snapshotRecords(outcome, of: destination)
         let readIDs = Set(snapshots.map(\.id))
         let unread = storedIDs.subtracting(readIDs).count
         guard unread == 0 else {
@@ -1888,6 +1926,21 @@ public final class BackupEngine: Sendable {
             throw unreadable("the repository's snapshots changed while they were being read; try again")
         }
         return RepositoryEvidence(repositoryId: repositoryId, snapshots: snapshots)
+    }
+
+    /// The answer of `snapshots --json`, every element of it or an error.
+    private static func snapshotRecords(
+        _ outcome: ResticOutcome,
+        of destination: Destination
+    ) throws -> [SnapshotRecord] {
+        do {
+            let document = unstructuredStdout(outcome).joined(separator: "\n")
+            return try JSONDecoder().decode([SnapshotRecord].self, from: Data(document.utf8))
+        } catch {
+            throw RepositoryQueryError.unreadableOutput(
+                destinationId: destination.id, reason: "could not read restic's snapshot list: \(error)"
+            )
+        }
     }
 
     /// Stdout's lines from a command with no NDJSON envelope, without
@@ -2644,7 +2697,7 @@ public final class BackupEngine: Sendable {
         case .tooManyRemovals(let count):
             exclusion = .tooManyRemovals
             reason = "\"\(label)\" would lose \(count) snapshots, more than the "
-                + "\(ResticCommand.maximumForgetSnapshotIDs) one request may remove. "
+                + "\(ResticCommand.maximumSnapshotIDs) one request may remove. "
                 + "A backup run of this set applies the policy without that limit."
         }
         return RetentionProblem(
@@ -4580,6 +4633,152 @@ public final class BackupEngine: Sendable {
         }
     }
 
+    // MARK: - Choosing what to copy
+
+    /// The `copy` to run, naming snapshots only when a copy of everything
+    /// requested would duplicate some on the mirror (#238). See
+    /// ``MirrorCopySelection``.
+    ///
+    /// If either repository cannot be read, the copy fails without running.
+    /// Running it anyway could add the duplicates that make this run's
+    /// retention remove too much; a failed copy withholds that retention.
+    ///
+    /// Read without a lock: this deletes nothing, and a lock left behind by a
+    /// killed restic is for the copy itself to clear. But a plain `copy` lists
+    /// both repositories itself, under locks that keep other machines from
+    /// removing snapshots. A copy that names ids acts on what was read
+    /// earlier, so both are read again after it, before the run may count as
+    /// synced or prune anything. A failure of those reads makes the copy a
+    /// warning even when the mirror's own secret is the cause, because restic
+    /// did run (#172).
+    ///
+    /// `seen` is what an earlier copy of this run saw on the primary. It still
+    /// has to be on the mirror, even if it is no longer listed.
+    private func copyCommand(
+        from primary: Destination,
+        to mirror: Destination,
+        requested: [String],
+        invocation: ResticInvocation,
+        seen: Set<SnapshotRecord.Content>
+    ) async -> CommandChoice {
+        @Sendable func snapshots(_ destination: Destination) async throws -> [SnapshotRecord] {
+            let outcome = try await readOnlyQuery(
+                .snapshots(repo: destination.repoURL, noLock: true),
+                invocation: ResticInvocation(
+                    destination: destination,
+                    expectedExecutableIdentity: invocation.expectedExecutableIdentity,
+                    ignoresHostFilter: true
+                )
+            )
+            return try Self.snapshotRecords(outcome, of: destination)
+        }
+        let selection: MirrorCopySelection
+        let host: String?
+        let considered: Set<SnapshotRecord.Content>
+        do {
+            let value = try await restic.environment(for: invocation)["RESTIC_HOST"]
+            host = value?.isEmpty == true ? nil : value
+            let listed = try await snapshots(primary)
+            considered = seen.union(
+                MirrorCopySelection.candidates(requested: requested, host: host, primary: listed).map(\.content)
+            )
+            selection = MirrorCopySelection(
+                requested: requested, host: host, primary: listed, mirror: try await snapshots(mirror)
+            )
+        } catch {
+            return .abort(copyPreflightFailure(error))
+        }
+
+        // Restic 0.20 refuses RESTIC_HOST together with ids. Older versions
+        // still apply it to the mirror's snapshots, and so copy again what
+        // the mirror has from another machine.
+        let naming = ResticInvocation(
+            destination: invocation.destination,
+            fromDestination: invocation.fromDestination,
+            destinationSecretEnv: invocation.destinationSecretEnv,
+            resticPathOverride: invocation.resticPathOverride,
+            expectedExecutableIdentity: invocation.expectedExecutableIdentity,
+            ignoresHostFilter: true
+        )
+        func copy(_ snapshotIDs: [String]) -> ResticCommand {
+            .copy(toRepo: mirror.repoURL, fromRepo: primary.repoURL, snapshotIDs: snapshotIDs)
+        }
+        @Sendable func confirm() async -> CommandChoice.Confirmation {
+            do {
+                // The mirror last, closest to its retention.
+                let now = MirrorCopySelection.candidates(
+                    requested: requested, host: host, primary: try await snapshots(primary)
+                )
+                switch MirrorCopySelection.afterCopy(
+                    considered: considered, primary: now, mirror: try await snapshots(mirror)
+                ) {
+                case .complete:
+                    return .complete
+                case .incomplete(let missing):
+                    return .doubtful("After the copy, \(missing) of the primary's snapshots "
+                        + "\(missing == 1 ? "is" : "are") not on the mirror. The next backup copies what is missing.")
+                case .overtaken(let missing):
+                    return .overtaken(
+                        "\(missing) new on the primary since this copy was prepared.",
+                        seen: considered.union(now.map(\.content))
+                    )
+                }
+            } catch {
+                return .doubtful(copyPreflightFailure(
+                    error, "The copy finished, but its result could not be checked."
+                ).message)
+            }
+        }
+        switch selection {
+        case .asRequested:
+            return .run(
+                copy(requested), requested.isEmpty ? invocation : naming, confirm: seen.isEmpty ? nil : confirm
+            )
+        case .only(let snapshotIDs, let held):
+            // Past the limit the rest waits for the next backup, and the
+            // check below withholds all retention until it has been copied.
+            return .run(
+                copy(Array(snapshotIDs.prefix(ResticCommand.maximumSnapshotIDs))),
+                naming,
+                note: "naming snapshots, because \(held) are already on the mirror and restic would copy some again",
+                confirm: confirm
+            )
+        case .nothingToName:
+            return .abort(.reason(
+                "The mirror already holds every snapshot, so nothing was copied. The next backup will copy normally."
+            ))
+        }
+    }
+
+    /// Why the snapshots could not be compared, as the copy's own failure. A
+    /// secret problem keeps its classification, as if the copy had met it.
+    private func copyPreflightFailure(
+        _ error: any Error,
+        _ consequence: String = "Could not compare the snapshots of the primary and the mirror, so nothing was copied."
+    ) -> PreflightFailure {
+        if let secretError = postPreflightSecretError(error) { return secretError.preflightFailure }
+        let detail: String
+        switch error as? RepositoryQueryError {
+        case .attention(let attention, let destinationId, let message):
+            return .secret(.attention(attention, destinationId: destinationId), message: message)
+        case .secretUnavailable(let destinationId, let message):
+            return .secret(.secretUnavailable(destinationId: destinationId), message: message)
+        case .resticFailed(let destinationId, let exitClass):
+            detail = "\(label(destinationId)): \(exitClass.userFacingMessage)"
+        case .resticDidNotRun(let destinationId, let runnerError):
+            detail = "\(label(destinationId)): \(runnerError.userFacingMessage)"
+        case .unreadableOutput(let destinationId, let reason):
+            detail = "\(label(destinationId)): \(reason)"
+        case .busy, .lockUnusable, .noRetentionPolicy, .offline, .probeFailed, .notAPreview, nil:
+            detail = "\(error)"
+        }
+        return .reason("\(consequence) \(detail)")
+    }
+
+    private func label(_ destinationId: UUID) -> String {
+        locate(destId: destinationId).map { "\"\($0.1.label)\"" } ?? "\(destinationId)"
+    }
+
     // MARK: - Child runs
 
     /// A finished child run: its index projection plus the raw restic
@@ -4594,13 +4793,22 @@ public final class BackupEngine: Sendable {
         /// while the append-only index write failed. Every caller must
         /// surface that as machine infrastructure failure, never success.
         let infrastructureFailure: ChildInfrastructureFailure?
+        /// The copy ran, and was not then confirmed to have left every
+        /// snapshot of the primary on the mirror (``CommandChoice/Confirmation``).
+        let leftSnapshotsBehind: Bool
+        /// What the copy saw on the primary, when that calls for another one.
+        let primaryContent: Set<SnapshotRecord.Content>
 
         init(
             child: SetRunChild,
             outcome: ResticOutcome?,
             preflightFailure: PreflightFailure?,
-            infrastructureFailure: ChildInfrastructureFailure?
+            infrastructureFailure: ChildInfrastructureFailure?,
+            leftSnapshotsBehind: Bool = false,
+            primaryContent: Set<SnapshotRecord.Content> = []
         ) {
+            self.leftSnapshotsBehind = leftSnapshotsBehind
+            self.primaryContent = primaryContent
             self.child = child
             self.outcome = outcome
             self.preflightFailure = preflightFailure
@@ -4660,6 +4868,26 @@ public final class BackupEngine: Sendable {
         /// recorded or launched, so callers may safely defer and retry.
         case deferred(String)
         case infrastructureFailure(ChildInfrastructureFailure)
+    }
+
+    /// What `chooseCommand` of ``performChild`` decided.
+    private enum CommandChoice: Sendable {
+        enum Confirmation: Sendable {
+            case complete
+            /// The run cannot vouch for its result, and is a warning.
+            case doubtful(String)
+            /// The run did what was decided, but others have added to it since.
+            /// `seen` is everything the run has seen on the primary.
+            case overtaken(String, seen: Set<SnapshotRecord.Content>)
+        }
+
+        /// `note` goes to the run log, above the command. `confirm` is asked
+        /// once the command succeeded.
+        case run(
+            ResticCommand, ResticInvocation, note: String? = nil,
+            confirm: (@Sendable () async -> Confirmation)? = nil
+        )
+        case abort(PreflightFailure)
     }
 
     private enum RetentionChildResult {
@@ -4742,6 +4970,9 @@ public final class BackupEngine: Sendable {
     ///
     /// - Parameters:
     ///   - preflightPhase: written to `current-run` before `preflight` runs.
+    ///   - chooseCommand: replaces `command` with one that depends on what
+    ///     the repositories hold, or aborts the run as `preflight` does.
+    ///     Asked before `preflight`.
     ///   - preflight: returns a failure classification to abort the run *before*
     ///     spawning restic (used for the primary reachability probe), or
     ///     `nil` to proceed.
@@ -4764,6 +4995,7 @@ public final class BackupEngine: Sendable {
         streamProgress: Bool,
         remoteCommand: RemoteResticCommand? = nil,
         preflightPhase: String? = nil,
+        chooseCommand: (@Sendable () async -> CommandChoice)? = nil,
         preflight: (@Sendable (LogWriter?) async -> PreflightFailure?)? = nil,
         launchPreflight: (@Sendable () async throws -> Void)? = nil,
         beforeLaunch: (@Sendable () throws -> Void)? = nil,
@@ -4860,14 +5092,32 @@ public final class BackupEngine: Sendable {
             logWriter = nil
         }
         defer { logWriter?.close() }
-        logWriter?.appendLine("$ \(run.argvRedacted.joined(separator: " "))")
 
         let reporter = progressReporter(setId: setId, run: run, phase: preflightPhase ?? phase)
         reporter.writePhaseMarker()
         reporter.startHeartbeat()
         defer { reporter.stopHeartbeat() }
 
-        if let preflight, let failure = await preflight(logWriter) {
+        var command = command
+        var invocation = invocation
+        var confirm: (@Sendable () async -> CommandChoice.Confirmation)?
+        var leftSnapshotsBehind = false
+        var primaryContent: Set<SnapshotRecord.Content> = []
+        var failure: PreflightFailure?
+        switch await chooseCommand?() {
+        case nil: break
+        case .run(let chosen, let chosenInvocation, let note, let confirmation):
+            command = chosen
+            invocation = chosenInvocation
+            confirm = confirmation
+            run.argvRedacted = restic.redactedArgv(chosen, for: invocation)
+            if let note { logWriter?.appendLine(note) }
+        case .abort(let reason): failure = reason
+        }
+        logWriter?.appendLine("$ \(run.argvRedacted.joined(separator: " "))")
+        if failure == nil { failure = await preflight?(logWriter) }
+
+        if let failure {
             logWriter?.appendLine("aborted: \(failure.message)")
             if case .previewUnavailable = failure {
                 do {
@@ -5006,6 +5256,24 @@ public final class BackupEngine: Sendable {
                 status = .failed
                 errorSummary = outcome.status.userFacingMessage
             }
+            // Until confirmed, a copy that ran on an earlier choice is taken to
+            // have left some behind, also when restic's own answer is a
+            // warning. A failed one is like any failed copy: a broken mirror
+            // must not stop the primary's retention for good.
+            leftSnapshotsBehind = confirm != nil && status != .failed
+            if status == .success, let confirm {
+                switch await confirm() {
+                case .complete:
+                    leftSnapshotsBehind = false
+                case .doubtful(let reason):
+                    status = .warning
+                    errorSummary = reason
+                    logWriter?.appendLine(reason)
+                case .overtaken(let reason, let seen):
+                    primaryContent = seen
+                    logWriter?.appendLine(reason)
+                }
+            }
             if let settleOutcome {
                 (status, errorSummary) = await settleOutcome(outcome)
                 if let errorSummary { logWriter?.appendLine(errorSummary) }
@@ -5057,7 +5325,9 @@ public final class BackupEngine: Sendable {
             child: SetRunChild(runId: run.runId, kind: kind, destId: destination.id, status: status),
             outcome: result.outcome,
             preflightFailure: executionPreflightFailure,
-            infrastructureFailure: childInfrastructureFailure
+            infrastructureFailure: childInfrastructureFailure,
+            leftSnapshotsBehind: leftSnapshotsBehind,
+            primaryContent: primaryContent
         ))
     }
 

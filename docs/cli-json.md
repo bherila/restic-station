@@ -503,9 +503,9 @@ run record, or spends the binding:
   §Remote maintenance). A mirror can be missing
   snapshots because it missed a copy, or because a cleanup finished on the
   mirror and then failed before the primary, which always goes last. The next
-  backup run that copies to it normally clears both. After a purge, with a
-  `keepLast` rule, it can take several successful runs (`restic-cli.md`
-  §Matching a mirror's snapshots to its primary's), so do not retry in a loop.
+  backup run that copies to it normally clears both. After a purge by
+  a version before #238, with a `keepLast` rule, it can take several successful
+  runs (`restic-cli.md` §Copying after a purge), so do not retry in a loop.
   It never clears while `RESTIC_HOST` in either destination's environment limits
   copies to one machine and the primary also holds other machines' snapshots.
 - **Could not be established:** the code that failure has everywhere else, and

@@ -2091,7 +2091,8 @@ struct BackupEngineTests {
             script: [],
             reachableSecondaries: [true],
             onSpawn: { argv in
-                guard argv.first == Self.resticPath, let paths = paths.value else { return }
+                guard argv.first == Self.resticPath, !argv.contains("--no-lock"),
+                      let paths = paths.value else { return }
                 let state = StateStore(paths: paths).readCurrentRun(setId: Self.setId)
                 statesBox.lock.lock()
                 statesBox.states.append((argv, state))
@@ -4568,6 +4569,7 @@ struct BackupEngineTests {
             as: UTF8.self
         )
         let secondary = env.secondaries[0]
+        env.secrets.store(secretEnv: ["RESTIC_HOST": "one"], for: secondary.id)
         env.fake.script = Self.resticCall(Self.backupArgv(env.primary.repoURL, excludes: env.set.purgeExcludes), dest: Self.primaryId, stdoutLines: Self.backupStream())
             + Self.repositoryConfigCall(env.primary.repoURL, dest: Self.primaryId)
             + Self.resticCall(["-r", env.primary.repoURL, "snapshots", "--json"], dest: Self.primaryId, stdoutLines: [snapshotsJSON])
@@ -4631,6 +4633,8 @@ struct BackupEngineTests {
         ]
         #expect(env.resticArgvs == expectedArgvs)
         #expect(copyExcludedLateSnapshot.value)
+        // Restic 0.20 refuses the variable together with ids (#238).
+        #expect(env.fake.invocations.last?.env?["RESTIC_HOST"] == nil)
         guard case .completed(let status, _, let children) = outcome else {
             Issue.record("the bounded copy should complete without claiming catch-up: \(outcome)")
             return
