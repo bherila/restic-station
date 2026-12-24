@@ -33,6 +33,8 @@ public struct ResticInvocation: Sendable {
     /// a default `--host` filter, so a destination that sets it would list
     /// only one machine's snapshots to a caller that needs all of them. An
     /// empty `--host` is not a substitute: 0.17 then matches nothing.
+    /// A command that names snapshots never gets the variable, whatever this
+    /// says (``ResticCommand/namesSnapshots``).
     public let ignoresHostFilter: Bool
 
     public init(
@@ -199,7 +201,10 @@ public final class ResticRunner: Sendable {
             try await preflightSecrets(destination: fromDestination)
         }
 
-        let env = try await environment(for: inv)
+        var env = try await environment(for: inv)
+        if cmd.namesSnapshots {
+            env["RESTIC_HOST"] = nil
+        }
         return try await execute(
             cmd,
             env: env,

@@ -212,6 +212,40 @@ struct ResticRunnerTests {
         }
     }
 
+    @Test("RESTIC_HOST never accompanies snapshot ids, and still filters everything else (#240)")
+    func hostFilterIsDroppedNextToSnapshotIDs() async throws {
+        let repo = Self.primary.repoURL
+        let ids = [String(repeating: "a", count: 64)]
+        let naming: [ResticCommand] = [
+            .rewrite(repo: repo, snapshotIDs: ids, excludes: ["*.tmp"], forget: true),
+            .rewrite(repo: repo, snapshotIDs: ids, excludes: ["*.tmp"], dryRun: true),
+            .find(repo: repo, pattern: "*.txt", snapshotID: ids[0]),
+            .copy(toRepo: repo, fromRepo: Self.secondary.repoURL, snapshotIDs: ids),
+            .forgetSnapshots(repo: repo, snapshotIDs: ids),
+        ]
+        let filtering: [ResticCommand] = [
+            .snapshots(repo: repo),
+            .find(repo: repo, pattern: "*.txt"),
+            .copy(toRepo: repo, fromRepo: Self.secondary.repoURL),
+            .forget(repo: repo, policy: RetentionPolicy(keepLast: 1)),
+            .stats(repo: repo),
+        ]
+        for (commands, expected) in [(naming, nil), (filtering, "one")] as [([ResticCommand], String?)] {
+            for command in commands {
+                let fake = FakeProcessRunner(script: [.init(argvPrefix: [Self.resticPath] + command.argv)])
+                let secrets = FakeSecretStore(defaultPassword: Self.password)
+                secrets.store(secretEnv: ["RESTIC_HOST": "one", "OTHER": "kept"], for: Self.primaryId)
+                _ = try await Self.makeRunner(fake, secrets: secrets).run(
+                    command,
+                    for: ResticInvocation(destination: Self.primary)
+                )
+                let env = try #require(fake.invocations.first?.env)
+                #expect(env["RESTIC_HOST"] == expected, "\(command.argv)")
+                #expect(env["OTHER"] == "kept")
+            }
+        }
+    }
+
     @Test("from-destination: both password commands, destination wins every env conflict")
     func environmentWithFromDestination() async throws {
         // Both destinations define AWS_ACCESS_KEY_ID (secret) and

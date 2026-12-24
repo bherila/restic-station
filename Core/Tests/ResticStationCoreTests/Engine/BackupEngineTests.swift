@@ -4569,6 +4569,7 @@ struct BackupEngineTests {
             as: UTF8.self
         )
         let secondary = env.secondaries[0]
+        env.secrets.store(secretEnv: ["RESTIC_HOST": "one"], for: env.primary.id)
         env.secrets.store(secretEnv: ["RESTIC_HOST": "one"], for: secondary.id)
         env.fake.script = Self.resticCall(Self.backupArgv(env.primary.repoURL, excludes: env.set.purgeExcludes), dest: Self.primaryId, stdoutLines: Self.backupStream())
             + Self.repositoryConfigCall(env.primary.repoURL, dest: Self.primaryId)
@@ -4633,8 +4634,12 @@ struct BackupEngineTests {
         ]
         #expect(env.resticArgvs == expectedArgvs)
         #expect(copyExcludedLateSnapshot.value)
-        // Restic 0.20 refuses the variable together with ids (#238).
-        #expect(env.fake.invocations.last?.env?["RESTIC_HOST"] == nil)
+        // Restic 0.20 refuses the variable together with ids (#238, #240).
+        // The listing a purge attributes from keeps it.
+        let namingIDs = env.fake.invocations.filter { $0.argv.contains("rewrite") || $0.argv.contains("copy") }
+        #expect(namingIDs.count == 3)
+        #expect(namingIDs.allSatisfy { $0.env?["RESTIC_HOST"] == nil })
+        #expect(env.fake.invocations.first { $0.argv.contains("snapshots") }?.env?["RESTIC_HOST"] == "one")
         guard case .completed(let status, _, let children) = outcome else {
             Issue.record("the bounded copy should complete without claiming catch-up: \(outcome)")
             return
