@@ -121,7 +121,7 @@ struct ConfigExport: AsyncParsableCommand {
     /// and the export after it is portable.
     static func refusal(for inspection: ConfigInspection) -> String? {
         guard inspection.migrationPending, let from = inspection.onDiskVersion else { return nil }
-        let to = AppConfig.currentVersion
+        let to = inspection.config.version
         return "config.json is schema v\(from), older than this helper's v\(to), and `config export` "
             + "does not upgrade it. Run `restic-station-helper config upgrade` first, then export again. "
             + "The upgrade rewrites the shared config.json, so every machine that shares it must then "
@@ -139,7 +139,9 @@ struct ConfigExport: AsyncParsableCommand {
         if let refusal = Self.refusal(for: inspection) {
             HelperExit.fail(refusal)
         }
-        let config = inspection.config
+        // At the version a save would write, so an older host can import what
+        // it can read: a retired v6 file is exported as v5.
+        let config = context.configStore.asWritten(inspection.config)
 
         let data: Data
         do {
@@ -207,10 +209,10 @@ struct ConfigImport: AsyncParsableCommand {
             HelperExit.fail("\(path) is not a valid config.json: \(error)")
         }
 
-        if decoded.version > AppConfig.currentVersion {
+        if decoded.version > AppConfig.newestReadableVersion {
             HelperExit.fail(
                 "\(path) was written by a newer Restic Station (version \(decoded.version), "
-                    + "this build supports up to \(AppConfig.currentVersion))"
+                    + "this build supports up to \(AppConfig.newestReadableVersion))"
             )
         }
 
@@ -223,9 +225,12 @@ struct ConfigImport: AsyncParsableCommand {
             HelperExit.fail("\(path) failed validation: \(error)")
         }
 
-        let needsMigration = decoded.version < AppConfig.currentVersion
+        let needsMigration = decoded.version < AppConfig.baselineVersion
         let existing = Self.loadExistingForDiff(paths: context.paths)
-        if existing == nil {
+        let newer = Self.newerInstalledVersion(paths: context.paths)
+        if let newer {
+            print(Self.replacesNewerNote(newer))
+        } else if existing == nil {
             print("note: the existing config.json could not be read for a diff; it will still be backed up "
                 + "before import.")
         }
@@ -235,7 +240,9 @@ struct ConfigImport: AsyncParsableCommand {
             // write, no config.json backup or install — --dry-run must not
             // write anything at all.
             let migrated = needsMigration ? ConfigStore.previewMigration(decoded) : decoded
-            Self.printSummary(ConfigDiff.summarize(from: existing ?? AppConfig(), to: migrated))
+            Self.printSummary(
+                ConfigDiff.summarize(from: existing ?? AppConfig(), to: migrated), replacesNewer: newer != nil
+            )
             print("dry run — nothing written (a migration preview does not simulate moving resticPath into "
                 + "machine.json; only a real import does that)")
             HelperExit.code(0)
@@ -244,22 +251,22 @@ struct ConfigImport: AsyncParsableCommand {
         let result = Self.performImport(
             decoded: decoded, originalBytes: data, needsMigration: needsMigration, existing: existing, context: context
         )
-        Self.printSummary(result.summary)
+        Self.printSummary(result.summary, replacesNewer: newer != nil)
         switch result.outcome {
         case .failed(let message):
             HelperExit.fail(message)
         case .installed(let backupPath):
             if let backupPath {
-                print("backed up the existing config to \(backupPath)")
+                print("backed up the existing config\(newer.map { " (schema v\($0))" } ?? "") to \(backupPath)")
             }
             print("installed \(context.paths.configFile.path)")
             HelperExit.code(0)
         }
     }
 
-    private static func printSummary(_ summary: ConfigDiff.Summary) {
+    private static func printSummary(_ summary: ConfigDiff.Summary, replacesNewer: Bool) {
         if summary.isEmpty {
-            print("no changes")
+            print(replacesNewer ? "no other changes that this helper can see" : "no changes")
         } else {
             for line in summary.lines {
                 print(line)
@@ -345,7 +352,7 @@ struct ConfigImport: AsyncParsableCommand {
         let migrated: AppConfig
         if needsMigration {
             let migration = context.configStore.migrateToCurrentVersion(decoded, originalBytes: originalBytes)
-            guard migration.backupWritten else {
+            guard migration.backup != nil else {
                 restoreMachineIdentity()
                 return ImportResult(
                     summary: summary(to: decoded),
@@ -385,6 +392,25 @@ struct ConfigImport: AsyncParsableCommand {
         }
         guard let data = try? Data(contentsOf: paths.configFile) else { return nil }
         return try? ConfigStore.makeDecoder().decode(AppConfig.self, from: data)
+    }
+
+    /// The version of the installed `config.json` when this build does not
+    /// read it. Decoded on its own, because a newer file need not have a
+    /// shape ``loadExistingForDiff(paths:)`` can decode, and one it can may
+    /// hold keys the diff does not see.
+    static func newerInstalledVersion(paths: AppPaths) -> Int? {
+        struct Versioned: Decodable { let version: Int }
+        guard let data = try? Data(contentsOf: paths.configFile),
+              let version = try? ConfigStore.makeDecoder().decode(Versioned.self, from: data).version,
+              version > AppConfig.newestReadableVersion
+        else { return nil }
+        return version
+    }
+
+    static func replacesNewerNote(_ version: Int) -> String {
+        "note: the installed config.json is at schema v\(version), newer than this helper reads "
+            + "(up to v\(AppConfig.newestReadableVersion)). An import replaces it with an older one and drops any "
+            + "setting that only the newer schema has. The installed file is backed up first."
     }
 
     /// `config.import-backup-<UTC timestamp>.json`, colliding candidates
@@ -439,6 +465,8 @@ struct ConfigValidate: AsyncParsableCommand, JSONRenderable {
         let machineId: String
         let errors: [String]
         let warnings: [String]
+        /// Worth knowing, with nothing wrong on this machine.
+        let notes: [String]
         let effective: EffectiveConfigReport
         /// The machine-readable form of the human "nothing will run on this
         /// machine." line — the anti-silent-failure guarantee (T27), which a
@@ -596,6 +624,7 @@ struct ConfigValidate: AsyncParsableCommand, JSONRenderable {
         }
 
         let nothingRunsHere = report.sets.allSatisfy { !$0.enabledHere }
+        let notes = [inspection.loweringNote].compactMap { $0 }
 
         if json {
             CLIJSON.print(
@@ -603,6 +632,7 @@ struct ConfigValidate: AsyncParsableCommand, JSONRenderable {
                     machineId: targetMachineId,
                     errors: [],
                     warnings: warnings,
+                    notes: notes,
                     effective: report,
                     nothingRunsHere: nothingRunsHere
                 )
@@ -616,6 +646,13 @@ struct ConfigValidate: AsyncParsableCommand, JSONRenderable {
         } else {
             for warning in warnings {
                 print("  - \(warning)")
+            }
+        }
+        if !notes.isEmpty {
+            print("")
+            print("Notes:")
+            for note in notes {
+                print("  - \(note)")
             }
         }
         print("")
@@ -674,8 +711,10 @@ struct ConfigShow: AsyncParsableCommand, JSONRenderable {
 
 // MARK: - config upgrade
 
-/// `config upgrade [--json]` — migrate `config.json` to this build's schema
-/// on purpose, rather than as a side effect of the next load (#161).
+/// `config upgrade [--json]` — write `config.json` at the schema this build
+/// writes, on purpose, rather than as a side effect of the next load or save
+/// (#161). That is usually a migration of an older file. A file at a retired
+/// version (v6) is written back at v5, which no load does.
 ///
 /// Every loader still migrates an older file (`docs/data-model.md`
 /// §Versioning & migration); this is the explicit form, for a Linux host or
@@ -686,7 +725,7 @@ struct ConfigShow: AsyncParsableCommand, JSONRenderable {
 struct ConfigUpgrade: AsyncParsableCommand, JSONRenderable {
     static let configuration = CommandConfiguration(
         commandName: "upgrade",
-        abstract: "Migrate config.json to this build's schema now (keeping config.v<N>.backup.json), "
+        abstract: "Write config.json at this build's schema now (keeping config.v<N>.backup.json), "
             + "and say what every other machine sharing it must do. A no-op when it is already current."
     )
 
@@ -698,9 +737,10 @@ struct ConfigUpgrade: AsyncParsableCommand, JSONRenderable {
         let fromVersion: Int
         let toVersion: Int
         let migrated: Bool
-        /// `config.v<from>.backup.json` when a migration ran, else `null`.
+        /// The copy kept of the file this command replaced, else `null`.
         let backupFile: String?
-        /// The fleet warning when `migrated`, else `null`.
+        /// The fleet warning when the version went up, else `null`: a file
+        /// written at a lower version needs nothing of the other machines.
         let message: String?
 
         private enum CodingKeys: String, CodingKey {
@@ -727,16 +767,25 @@ struct ConfigUpgrade: AsyncParsableCommand, JSONRenderable {
             throw CLIFailure.configInvalid(underlying: error)
         }
 
-        let after: Int
+        let replaced: (fromVersion: Int, backup: URL)?
         do {
-            _ = try context.configStore.load(.migrating)
-            after = try context.configStore.reconciliationSnapshot().config.version
+            replaced = try context.configStore.rewriteAtRequiredVersion()
+        } catch {
+            throw CLIFailure(
+                code: .internalError,
+                message: "config.json could not be rewritten from schema v\(before): \(error)"
+            )
+        }
+        let onDisk: AppConfig
+        do {
+            onDisk = try context.configStore.reconciliationSnapshot().config
         } catch {
             throw CLIFailure.configInvalid(underlying: error)
         }
+        let after = onDisk.version
         // `load()` migrates in memory even when it cannot write; an upgrade
         // that did not reach the file is a failure, not a success.
-        guard after == AppConfig.currentVersion else {
+        guard after == context.configStore.asWritten(onDisk).version else {
             throw CLIFailure(
                 code: .internalError,
                 message: "config.json is still at schema v\(after): the migrated file could not be written "
@@ -744,21 +793,25 @@ struct ConfigUpgrade: AsyncParsableCommand, JSONRenderable {
             )
         }
 
-        let migrated = before < AppConfig.currentVersion
+        // Not `before`: another process can have migrated the file since, and
+        // then this command replaced nothing and has no backup to name.
+        let from = replaced?.fromVersion ?? after
         let report = Report(
-            fromVersion: before,
+            fromVersion: from,
             toVersion: after,
-            migrated: migrated,
-            backupFile: migrated ? context.paths.configBackupFile(fromVersion: before).path : nil,
-            message: migrated ? ConfigMigrationRecord.fleetWarning(from: before, to: after) : nil
+            migrated: replaced != nil,
+            backupFile: replaced?.backup.path,
+            message: from < after ? ConfigMigrationRecord.fleetWarning(from: from, to: after) : nil
         )
         if json {
             CLIJSON.print(report)
-        } else if migrated {
-            print("Upgraded config.json from schema v\(before) to v\(after).")
+        } else if replaced != nil {
+            print("\(from < after ? "Upgraded" : "Rewrote") config.json from schema v\(from) to v\(after).")
             print("The previous file is kept at \(report.backupFile ?? "")")
-            print(report.message ?? "")
-            print("Once they are, run: restic-station-helper config acknowledge-migration")
+            if let message = report.message {
+                print(message)
+                print("Once they are, run: restic-station-helper config acknowledge-migration")
+            }
         } else {
             print("config.json is already at schema v\(after); nothing to do.")
         }

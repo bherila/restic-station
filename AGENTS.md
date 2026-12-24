@@ -85,9 +85,11 @@ These three rules account for the largest clusters of past review findings
   behaviour: there is no Xcode or macOS SDK. Say what went unverified rather
   than inferring macOS results from a Linux run; that work needs a Mac (Claude
   Code Remote Control, or a local session).
-- A config schema version bump affects every machine sharing a repo; hosts
-  must upgrade in lockstep or backups stop on the laggard. Treat migrations
-  as fleet events, not code details (`docs/data-model.md` §Versioning).
+- A config is written at the lowest schema version that covers what is in it
+  (`AppConfig.requiredVersion`), so an update must not change the shared file.
+  Writing a newer version stops backups on every host that cannot read it.
+  Treat that as a fleet event, not a code detail, and never reuse version 6
+  (`docs/data-model.md` §Versioning).
 - `docs/tasks/` (T01–T20) is the historical build-out record; work after T20
   is tracked in GitHub issues, not task files. Don't infer current scope
   from the task series (`docs/tasks/README.md`).

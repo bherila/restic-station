@@ -15,7 +15,7 @@
 #                      published at the feed URL; "none" for the first release)
 #
 # Every value in the appcast is read from the artifact, never from source:
-# the version and build from its Info.plist, the config schema from its own
+# the version and build from its Info.plist, the config schemas from its own
 # helper's `version --json`, and the signature is verified against the
 # SUPublicEDKey baked into the app before anything is written.
 #
@@ -37,6 +37,9 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SPARKLE_BIN=${SPARKLE_BIN:-"$REPO_ROOT/build/SourcePackages/artifacts/sparkle/Sparkle/bin"}
 SCHEMA_ELEMENT=resticstation:configSchemaVersion
 SCHEMA_NS=https://github.com/bherila/restic-station/blob/main/docs/release.md
+# The release's own schema is on the last entry; one before it is only for
+# builds that wrote the retired schema 6 (see "Builds from main" further down).
+SCHEMA_XPATH='string((//*[local-name()="configSchemaVersion"])[last()])'
 
 [ -d "$APP" ] || die "no app bundle at $APP"
 [ -x "$SPARKLE_BIN/sign_update" ] || die "sign_update not found in $SPARKLE_BIN (build once, or set SPARKLE_BIN)"
@@ -101,6 +104,18 @@ case $BUILD in ''|*[!0-9]*) die "CFBundleVersion '$BUILD' is not a plain integer
 SCHEMA=$("$APP/Contents/MacOS/restic-station-helper" version --json | jq -er '.data.configSchemaVersion') \
     || die "the embedded helper does not report configSchemaVersion"
 case $SCHEMA in ''|*[!0-9]*|0) die "configSchemaVersion '$SCHEMA' is not a positive integer" ;; esac
+READS=$("$APP/Contents/MacOS/restic-station-helper" version --json | jq -er '.data.newestReadableConfigSchemaVersion') \
+    || die "the embedded helper does not report newestReadableConfigSchemaVersion"
+case $READS in ''|*[!0-9]*|0) die "newestReadableConfigSchemaVersion '$READS' is not a positive integer" ;; esac
+
+# Whether to write the extra entry for builds from main (see further down).
+# Those are numbered 6, and Sparkle offers only a higher number, so a release
+# at 6 or below would never reach them however it is declared.
+MAIN_ENTRY=no
+if [ "$SCHEMA" -lt 6 ] && [ "$READS" -ge 6 ]; then
+    MAIN_ENTRY=yes
+    [ "$BUILD" -gt 6 ] || die "build $BUILD would not be offered to builds from main, which are numbered 6 — set CURRENT_PROJECT_VERSION to 7 or higher"
+fi
 
 # Releases carry the pinned self-signed identity, never an ad-hoc signature:
 # its stable designated requirement is what keeps Full Disk Access across
@@ -125,7 +140,7 @@ if [ "$PREVIOUS" != none ]; then
         || die "the published appcast at $PREVIOUS is not signed by the app's SUPublicEDKey"
     PREV_XML=$(cat "$WORK/previous-content.xml")
     PREV_BUILD=$(printf '%s' "$PREV_XML" | xmllint --xpath 'string(//*[local-name()="version"])' - 2>/dev/null || true)
-    PREV_SCHEMA=$(printf '%s' "$PREV_XML" | xmllint --xpath 'string(//*[local-name()="configSchemaVersion"])' - 2>/dev/null || true)
+    PREV_SCHEMA=$(printf '%s' "$PREV_XML" | xmllint --xpath "$SCHEMA_XPATH" - 2>/dev/null || true)
     [ -n "$PREV_BUILD" ] || die "previous appcast has no sparkle:version"
     [ -n "$PREV_SCHEMA" ] || die "previous appcast has no $SCHEMA_ELEMENT"
     [ "$BUILD" -gt "$PREV_BUILD" ] || die "build $BUILD is not newer than the published build $PREV_BUILD — bump CURRENT_PROJECT_VERSION"
@@ -156,22 +171,43 @@ fi
 [ -z "$NOTES" ] || NOTES_HTML="$NOTES_HTML$(cat "$NOTES")"
 case $NOTES_HTML in *']]>'*) die "release notes contain ']]>', which would end the CDATA section" ;; esac
 
+PUB_DATE=$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')
+
+# item <schema> [extra elements]: one appcast entry for this release's archive.
+item() {
+    cat <<EOF
+    <item>
+      <title>Restic Station $VERSION</title>
+      <pubDate>$PUB_DATE</pubDate>
+      <sparkle:version>$BUILD</sparkle:version>
+      <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>$MIN_OS</sparkle:minimumSystemVersion>${2:-}
+      <$SCHEMA_ELEMENT>$1</$SCHEMA_ELEMENT>
+      <description><![CDATA[$NOTES_HTML]]></description>
+      <enclosure url="https://github.com/bherila/restic-station/releases/download/$TAG/$ZIP_NAME" length="$LENGTH" type="application/octet-stream" sparkle:edSignature="$SIGNATURE"/>
+    </item>
+EOF
+}
+
+# Builds from main numbered 6 wrote config schema 6, and their gate refuses an
+# entry that declares less, though this release reads what they wrote. They get
+# an entry of their own that declares 6. Sparkle hides it from any build below
+# 6 (sparkle:minimumUpdateVersion) and, between entries of the same version,
+# takes the first, so it must come first. docs/release.md §Updates.
+ITEMS=$(item "$SCHEMA")
+if [ "$MAIN_ENTRY" = yes ]; then
+    MAIN_ONLY=$'\n      <sparkle:minimumUpdateVersion>6</sparkle:minimumUpdateVersion>'
+    ITEMS="$(item 6 "$MAIN_ONLY")
+$ITEMS"
+fi
+
 cat > "$OUT/appcast.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:resticstation="$SCHEMA_NS">
   <channel>
     <title>Restic Station</title>
     <link>$FEED_URL</link>
-    <item>
-      <title>Restic Station $VERSION</title>
-      <pubDate>$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')</pubDate>
-      <sparkle:version>$BUILD</sparkle:version>
-      <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>$MIN_OS</sparkle:minimumSystemVersion>
-      <$SCHEMA_ELEMENT>$SCHEMA</$SCHEMA_ELEMENT>
-      <description><![CDATA[$NOTES_HTML]]></description>
-      <enclosure url="https://github.com/bherila/restic-station/releases/download/$TAG/$ZIP_NAME" length="$LENGTH" type="application/octet-stream" sparkle:edSignature="$SIGNATURE"/>
-    </item>
+$ITEMS
   </channel>
 </rss>
 EOF
@@ -189,7 +225,7 @@ fail_feed() { rm -f "$ZIP" "$OUT/appcast.xml"; die "$1"; }
 signed_feed_content "$OUT/appcast.xml" "$WORK/content.xml" \
     || fail_feed "the appcast signature does not verify against the app's SUPublicEDKey"
 xmllint --noout "$WORK/content.xml" || fail_feed "the signed appcast is malformed XML"
-SIGNED_SCHEMA=$(xmllint --xpath 'string(//*[local-name()="configSchemaVersion"])' "$WORK/content.xml")
+SIGNED_SCHEMA=$(xmllint --xpath "$SCHEMA_XPATH" "$WORK/content.xml")
 [ "$SIGNED_SCHEMA" = "$SCHEMA" ] || fail_feed "the signed appcast declares schema '$SIGNED_SCHEMA', not $SCHEMA"
 
 echo "Wrote $ZIP ($LENGTH bytes) and $OUT/appcast.xml"

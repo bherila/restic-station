@@ -901,7 +901,7 @@ public struct GlobalExcludePlan: Equatable, Sendable {
 /// effect without rewriting anyone's file.
 public struct GlobalExcludeSettings: Codable, Equatable, Sendable {
     /// Current `global-excludes.json` schema version. Independent of
-    /// `AppConfig.currentVersion` and of ``GlobalExcludeCatalog/version`` —
+    /// `AppConfig`'s version and of ``GlobalExcludeCatalog/version`` —
     /// the file's *shape* and the list's *contents* change for different
     /// reasons.
     public static let currentVersion = 1

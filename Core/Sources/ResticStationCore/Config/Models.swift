@@ -10,7 +10,19 @@ import Foundation
 /// stays diffable and matches the documented example byte-for-byte modulo
 /// key order.
 public struct AppConfig: Codable, Equatable, Sendable {
-    /// Current config schema version. Bump on breaking schema change.
+    // MARK: Schema versions (`docs/data-model.md` §Versioning & migration)
+    //
+    // The version a build reads and the version it writes are separate. A
+    // config is written at the lowest version that covers what is in it, so
+    // installing an update never changes the shared file, and hosts on older
+    // releases keep working until someone uses a feature they cannot read.
+    //
+    // To add version 7 for a feature: raise `newestReadableVersion`, return 7
+    // from `requiredVersion` for a config that uses the feature, and have
+    // `validate()` refuse the feature's keys in a file below 7.
+
+    /// The version every config is written at unless its contents need a newer
+    /// one. An older file is migrated to it on load.
     ///
     /// - 1: the original single-machine schema.
     /// - 2: per-machine scoping — `machines` overrides on `BackupSet` and
@@ -23,10 +35,23 @@ public struct AppConfig: Codable, Equatable, Sendable {
     ///   global exclusion list (`docs/data-model.md`
     ///   §global-excludes.json) is applied to the set, or the set is opted
     ///   out of it.
-    /// - 6: adds no field. It carried a feature that was removed before any
-    ///   release; the number stays because builds from `main` already wrote
-    ///   v6 files (`docs/data-model.md` §v5 → v6).
-    public static let currentVersion = 6
+    public static let baselineVersion = 5
+
+    /// The newest version this build reads. A newer file is refused.
+    public static let newestReadableVersion = 6
+
+    /// Versions that are read but never written, and never reused.
+    ///
+    /// - 6: adds no field to 5. It carried folder sync, which was removed
+    ///   before any release, but builds from `main` had already written v6
+    ///   files (`docs/data-model.md` §Version 6 is retired).
+    public static let retiredVersions: Set<Int> = [6]
+
+    /// The lowest version that covers what is in this config. This is the one
+    /// place that decides what version a config is written at.
+    public var requiredVersion: Int {
+        Self.baselineVersion
+    }
 
     public var version: Int
     /// **Deprecated** — superseded by `MachineConfig.resticPath`, because
@@ -46,7 +71,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var sets: [BackupSet]
 
     public init(
-        version: Int = AppConfig.currentVersion,
+        version: Int = AppConfig.baselineVersion,
         resticPath: String? = nil,
         showMenuBarIcon: Bool = true,
         onboardingCompleted: Bool? = nil,
@@ -772,7 +797,7 @@ public struct CheckPolicy: Codable, Equatable, Sendable {
 /// Errors thrown by `AppConfig.validate()` and `ConfigStore`.
 public enum ConfigError: Error, Equatable, Sendable, CustomStringConvertible {
     case remoteMaintenanceRequiresSFTP(destinationId: UUID)
-    /// `config.version` is greater than `AppConfig.currentVersion` — refuse
+    /// `config.version` is greater than `AppConfig.newestReadableVersion` — refuse
     /// to load a config written by a newer build.
     case newerVersion(found: Int, supported: Int)
     /// Invariant 1: a set does not have exactly one primary destination.

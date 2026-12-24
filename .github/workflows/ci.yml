@@ -160,7 +160,7 @@ jobs:
           grep -qE '"machineId"[[:space:]]*:[[:space:]]*"[a-z0-9-]+"' "$RESTIC_STATION_DATA_DIR/machine.json"
 
           # A migrating command upgrades it in place: version bumped, backup
-          # taken verbatim. The literal below is `AppConfig.currentVersion`
+          # taken verbatim. The literal below is `AppConfig.baselineVersion`
           # and must be bumped with it. This is the only migration assertion
           # that lives in the workflow rather than under scripts/, so
           # `local-ci.sh` cannot catch it going stale; the v2 → v3 bump
@@ -168,7 +168,7 @@ jobs:
           # jump, so the backup is named for the version the file started at
           # (v1 here), not for current - 1.
           .build/debug/restic-station-helper config upgrade
-          grep -qE '"version"[[:space:]]*:[[:space:]]*6' "$RESTIC_STATION_DATA_DIR/config.json"
+          grep -qE '"version"[[:space:]]*:[[:space:]]*5' "$RESTIC_STATION_DATA_DIR/config.json"
           grep -qE '"version"[[:space:]]*:[[:space:]]*1' "$RESTIC_STATION_DATA_DIR/config.v1.backup.json"
 
           # 2. A restic on PATH is discovered and used, with no configuration

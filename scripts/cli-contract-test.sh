@@ -411,7 +411,7 @@ write_config() { # write_config <dir> <resticPath-or-null-json>
     local dir="$1" restic_json="$2"
     cat > "$dir/config.json" <<EOF
 {
-  "version": 6,
+  "version": 5,
   "resticPath": $restic_json,
   "showMenuBarIcon": true,
   "sets": [
@@ -500,8 +500,9 @@ log "PART 2a: success envelopes and documented payloads"
 RESTIC_STATION_DATA_DIR="$FIXTURE" run_helper_split version --json
 expect_rc 0
 assert_success_envelope "version --json"
-jq -e '.data | has("name") and has("version") and has("platform") and (.configSchemaVersion | type == "number")' "$OUT_FILE" >/dev/null \
-    || fail "version --json payload is not { name, version, platform, configSchemaVersion }"
+jq -e '.data | has("name") and has("version") and has("platform")
+        and .configSchemaVersion == 5 and .newestReadableConfigSchemaVersion == 6' "$OUT_FILE" >/dev/null \
+    || fail "version --json payload is not { name, version, platform, configSchemaVersion, newestReadableConfigSchemaVersion }"
 mark_cmd "version"
 
 RESTIC_STATION_DATA_DIR="$FIXTURE" run_helper_split status --json
@@ -594,7 +595,7 @@ for name in "${INSPECTING[@]}"; do
         || fail "$name rewrote an older-schema config.json (#191)"
     cmp -s "$INSPECT_DIR/machine.json" "$WORK/inspect-machine.before" \
         || fail "$name changed machine.json while reading an older-schema config (#191)"
-    for leftover in "$INSPECT_DIR"/config.v*.backup.json "$INSPECT_DIR/state/config-migration.json"; do
+    for leftover in "$INSPECT_DIR"/config.v*.backup*.json "$INSPECT_DIR/state/config-migration.json"; do
         [[ ! -e "$leftover" ]] || fail "$name wrote $(basename "$leftover") (#191)"
     done
 done
@@ -652,6 +653,19 @@ jq -e --argjson from "$OLDER_SCHEMA" --argjson to "$CURRENT_SCHEMA" \
 [[ "$(jq -r '.version' "$UPGRADE_DIR/config.json")" == "$CURRENT_SCHEMA" ]] \
     || fail "config upgrade did not rewrite config.json"
 grep -q "must run a Restic Station that reads" "$ERR_FILE" || fail "config upgrade printed no fleet warning on stderr"
+# A backup of that name which is not this file is neither overwritten nor
+# reported as the copy of it.
+printf 'cut short' > "$UPGRADE_DIR/config.v$OLDER_SCHEMA.backup.json"
+jq --argjson v "$OLDER_SCHEMA" '.version = $v' "$FIXTURE/config.json" > "$UPGRADE_DIR/config.json"
+cp "$UPGRADE_DIR/config.json" "$WORK/older-config.before"
+RESTIC_STATION_DATA_DIR="$UPGRADE_DIR" run_helper_split config upgrade --json
+expect_rc 0
+NAMED_BACKUP="$(jq -r '.data.backupFile' "$OUT_FILE")"
+[[ "$NAMED_BACKUP" == *"/config.v$OLDER_SCHEMA.backup-2.json" ]] \
+    || fail "config upgrade named $NAMED_BACKUP, not the numbered copy it had to write"
+cmp -s "$NAMED_BACKUP" "$WORK/older-config.before" || fail "$NAMED_BACKUP does not hold the replaced file"
+[[ "$(cat "$UPGRADE_DIR/config.v$OLDER_SCHEMA.backup.json")" == "cut short" ]] \
+    || fail "config upgrade overwrote an existing backup"
 mark_cmd "config upgrade"
 
 RESTIC_STATION_DATA_DIR="$UPGRADE_DIR" run_helper_split status --json
@@ -679,6 +693,56 @@ expect_rc 0
 jq -e '.data | .hadMigration == false and .fromVersion == null' "$OUT_FILE" >/dev/null \
     || fail "config acknowledge-migration --json with nothing recorded is not a no-op"
 mark_cmd "config acknowledge-migration"
+
+# Schema 6 is retired: an inspecting command leaves a v6 file as it is and
+# asks for nothing (scripts/headless-cli-test.sh covers a backup and a tick).
+# `config upgrade` writes it as v5, keeping the original,
+# and that ends the fleet warning a build from main left, for hosts that read v5.
+V6_DIR="$WORK/v6-fixture"
+cp -R "$FIXTURE" "$V6_DIR"
+jq '.version = 6' "$FIXTURE/config.json" > "$V6_DIR/config.json"
+cp "$V6_DIR/config.json" "$WORK/v6-config.before"
+jq -n '{fromVersion: 5, toVersion: 6, migratedAt: "2026-12-01T00:00:00.000Z", process: "restic-station-helper",
+        machineId: null, acknowledgedAt: null}' > "$V6_DIR/state/config-migration.json"
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split config validate --json
+expect_rc 0
+jq -e '.data | (.warnings | any(contains("schema v")) | not)
+        and (.notes | length == 1 and (.[0] | contains("config upgrade")))' "$OUT_FILE" >/dev/null \
+    || fail "config validate --json does not carry a v6 config as a note rather than a warning"
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split status --json
+jq -e '.data | .pendingConfigMigration == null and .configMigration.toVersion == 6 and .health == "warning"
+        and (.notes | length == 1 and (.[0] | contains("config upgrade")))' \
+    "$OUT_FILE" >/dev/null || fail "status --json does not carry the v6 migration warning and note while the file is v6"
+# Acknowledged, the note is what is left, and it changes neither health nor the exit code.
+RESTIC_STATION_DATA_DIR="$FIXTURE" run_helper_split status --json
+V5_RC="$RC" V5_HEALTH="$(jq -r '.data.health' "$OUT_FILE")"
+jq -e '.data.notes == []' "$OUT_FILE" >/dev/null || fail "status --json has a note for a v5 config"
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split config acknowledge-migration --json
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split status --json
+[[ "$RC" == "$V5_RC" && "$(jq -r '.data.health' "$OUT_FILE")" == "$V5_HEALTH" ]] \
+    || fail "a v6 config changes the health or exit code of status"
+jq -e '.data.notes | length == 1' "$OUT_FILE" >/dev/null || fail "status --json has no note once the warning is acknowledged"
+# Unacknowledged again, and about hosts that read only v4.
+V6_RECORD='{fromVersion: 4, toVersion: 6, migratedAt: "2026-12-01T00:00:00.000Z", process: "restic-station-helper",
+            machineId: null, acknowledgedAt: null}'
+jq -n "$V6_RECORD" > "$V6_DIR/state/config-migration.json"
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split config upgrade --json
+expect_rc 0
+jq -e '.data | .migrated == true and .fromVersion == 6 and .toVersion == 5 and .message == null
+        and (.backupFile | endswith("config.v6.backup.json"))' "$OUT_FILE" >/dev/null \
+    || fail "config upgrade --json did not report writing a v6 config as v5"
+! grep -q "must run a Restic Station that reads" "$ERR_FILE" \
+    || fail "writing a v6 config as v5 told the operator to upgrade other machines"
+[[ "$(jq -r '.version' "$V6_DIR/config.json")" == 5 ]] || fail "config upgrade did not write a v6 config as v5"
+cmp -s "$V6_DIR/config.v6.backup.json" "$WORK/v6-config.before" || fail "config upgrade did not keep the v6 file"
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split status --json
+jq -e '.data | .notes == [] and .configMigration.fromVersion == 4 and .configMigration.toVersion == 5
+        and (.configMigration.message | contains("reads v5")) and .health == "warning"' "$OUT_FILE" >/dev/null \
+    || fail "status --json dropped the warning about hosts that read only v4 when the file went from v6 to v5"
+jq -n "$V6_RECORD | .fromVersion = 5" > "$V6_DIR/state/config-migration.json"
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split status --json
+jq -e '.data.configMigration == null' "$OUT_FILE" >/dev/null \
+    || fail "status --json still warns hosts that read v5 after the file went back to v5"
 
 RESTIC_STATION_DATA_DIR="$FIXTURE" run_helper_split secret list --json
 expect_rc 0

@@ -88,7 +88,7 @@ public struct AppPaths: Equatable, Sendable {
 
     /// `config.v<N>.backup.json` — the untouched copy of a `config.json` at
     /// schema version `N` that `ConfigStore` writes once, immediately before
-    /// the first write at a newer version (`docs/data-model.md` §Versioning &
+    /// the first write at another version (`docs/data-model.md` §Versioning &
     /// migration). Never overwritten.
     ///
     /// **Keyed by the version being migrated *from*, not by a fixed name.**
@@ -100,8 +100,12 @@ public struct AppPaths: Equatable, Sendable {
     /// with no copy of the v2 file anywhere. One file per source version
     /// keeps "never overwritten unless a backup of it exists" true for every
     /// step of the chain.
-    public func configBackupFile(fromVersion version: Int) -> URL {
-        root.appendingPathComponent("config.v\(version).backup.json", isDirectory: false)
+    ///
+    /// A save that changes the version adds a `copy` number from 2 up when the
+    /// first name already holds other bytes (`ConfigStore.save(_:)`).
+    public func configBackupFile(fromVersion version: Int, copy: Int = 1) -> URL {
+        let suffix = copy == 1 ? "" : "-\(copy)"
+        return root.appendingPathComponent("config.v\(version).backup\(suffix).json", isDirectory: false)
     }
 
     /// `config.v1.backup.json` — the schema-v1 copy specifically.

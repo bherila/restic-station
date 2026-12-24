@@ -32,7 +32,7 @@ import Testing
 
         let config = try store.load()
         #expect(config == AppConfig())
-        #expect(config.version == AppConfig.currentVersion)
+        #expect(config.version == AppConfig.baselineVersion)
         #expect(config.resticPath == nil)
         #expect(config.showMenuBarIcon == true)
         #expect(config.sets.isEmpty)
@@ -309,7 +309,7 @@ import Testing
 
         let loaded = try store.load()
 
-        #expect(loaded.version == AppConfig.currentVersion)
+        #expect(loaded.version == AppConfig.baselineVersion)
         #expect(FileManager.default.fileExists(atPath: store.paths.locksDir.path))
         #expect(FileManager.default.fileExists(atPath: store.paths.configV1BackupFile.path))
     }
@@ -364,7 +364,7 @@ import Testing
         """
         try Data(futureJSON.utf8).write(to: store.paths.configFile)
 
-        #expect(throws: ConfigError.newerVersion(found: 999, supported: AppConfig.currentVersion)) {
+        #expect(throws: ConfigError.newerVersion(found: 999, supported: AppConfig.newestReadableVersion)) {
             _ = try store.load()
         }
     }

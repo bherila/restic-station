@@ -71,7 +71,8 @@ commands read it as the current schema in memory and leave the file alone
 (#191). `config validate` lists it in `warnings`, and `status` reports it in
 `pendingConfigMigration`. Any command above `localStateWrite` migrates the
 file in place (keeping `config.v<N>.backup.json`), and so does the next
-scheduled tick. When `config.json` is shared, every other host must then run
+scheduled tick. A version from `current` up to `configSchema.newestReadable`
+is not older: no load rewrites it. When `config.json` is shared, every other host must then run
 a helper that reads the new schema or it stops backing up (`data-model.md`
 §Versioning). So when `pendingConfigMigration` is not `null`, tell the user
 and get their go-ahead before any command above `localStateWrite`.

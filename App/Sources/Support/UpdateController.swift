@@ -38,7 +38,7 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate {
 
     init(
         defaults: UserDefaults = .standard,
-        runningSchema: Int = AppConfig.currentVersion,
+        runningSchema: Int = AppConfig.baselineVersion,
         startingUpdater: Bool = !UpdateController.isTestHost,
         confirm: (@MainActor (_ title: String, _ message: String) -> Bool)? = nil
     ) {

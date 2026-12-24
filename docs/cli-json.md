@@ -44,17 +44,17 @@ itself, unwrapped, because its output is meant to be fed straight back into
 
 | Command | `--json` | Payload (`data`) |
 |---|---|---|
-| `version` | ✅ | `{ name, version, platform, configSchemaVersion }` — the last is the newest `config.json` schema this binary reads and writes |
+| `version` | ✅ | `{ name, version, platform, configSchemaVersion, newestReadableConfigSchemaVersion }` — the schema this binary writes a `config.json` at unless its contents need a newer one, and the newest it reads |
 | `capabilities` | ✅ | `{ capabilitiesVersion, application, platform, configSchema, restic, features, scheduler, secretBackend, safetyClasses, commands }` — see §`capabilities` below |
 | `status` | ✅ | `StatusReport` — see `data-model.md` §`status --json` |
 | `sets list` | ✅ | array of set entries — `data-model.md` §`sets list --json` |
 | `runs list` | ✅ | array of `RunIndexEntry` |
 | `runs show <id>` | ✅ | `RunMetadata` |
 | `config show` | ✅ | effective-config report |
-| `config validate` | ✅ | `{ machineId, errors, warnings, effective, nothingRunsHere }` |
+| `config validate` | ✅ | `{ machineId, errors, warnings, notes, effective, nothingRunsHere }` — `notes` are remarks that need no action on this machine, such as a `config.json` at a newer schema than its contents need |
 | `excludes show` | ✅ | this host's global exclusion list — `data-model.md` §`excludes show --json` |
-| `config upgrade` | ✅ | `{ fromVersion, toVersion, migrated, backupFile, message }` — migrates `config.json` to this binary's schema now; `migrated: false` (with `backupFile`/`message` `null`) when it was already current. A migration that could not be written is `internal_error` |
-| `config acknowledge-migration` | ✅ | `{ hadMigration, fromVersion, toVersion, acknowledgedAt }` — clears the warning `status` raises for this machine's last schema migration (`configMigration`); `hadMigration: false` and nulls when none was recorded |
+| `config upgrade` | ✅ | `{ fromVersion, toVersion, migrated, backupFile, message }` — writes `config.json` at this binary's schema now; `migrated: false` (with `backupFile`/`message` `null`) when this command replaced nothing. `backupFile` is the copy that holds the replaced bytes, numbered (`config.v<N>.backup-2.json`) when another file has the usual name. `message` is also `null` when the version went down (a retired v6 file written as v5), because no other machine has to change. A rewrite that could not be written is `internal_error` |
+| `config acknowledge-migration` | ✅ | `{ hadMigration, fromVersion, toVersion, acknowledgedAt }` — clears the warning `status` raises for this machine's last schema migration (`configMigration`, whose `toVersion` is the version the file has now while unacknowledged, and which is `null` once the file is back at `fromVersion`); `hadMigration: false` and nulls when none was recorded |
 | `probe-repo` | ✅ | `{ setId, destinationId, label, outcome, reachable, reason }` |
 | `snapshots list` | ✅ | `{ setId, destination, totalCount, limit, pathsIncluded, snapshots }` — see §`snapshots list` below |
 | `retention preview` | ✅ | `{ setId, destination, previewedAt, policy, keepCount, removeCount, pathsIncluded, groups, mirror, fingerprint, warnings }` — see §`retention preview` below |
@@ -160,7 +160,7 @@ not read, because reading it would mean loading configuration).
   "capabilitiesVersion": 1,
   "application": { "name": "restic-station-helper", "version": "0.1.3" },
   "platform": "macOS",
-  "configSchema": { "current": 6 },
+  "configSchema": { "current": 5, "newestReadable": 6 },
   "restic": { "available": true, "version": "0.19.1", "minimumVersion": "0.17.0", "reason": null },
   "features": {
     "backupDryRun": { "available": true, "reason": null },
@@ -182,6 +182,9 @@ not read, because reading it would mean loading configuration).
 - **`capabilitiesVersion`** is bumped only for a breaking change to this
   shape. A new feature key, command or safety class is additive; callers
   ignore what they do not know.
+- **`configSchema`**: a `config.json` below `current` is migrated by the next
+  command that writes; one above `newestReadable` is refused. In between it is
+  read as it is (`data-model.md` §Versioning & migration).
 - **Features describe behaviour, not versions.** Each is `{ available,
   reason }`, from a table in code (`CapabilityDocument.build`):
   `excludeCloudFiles` needs macOS and restic 0.19+ (restic on Linux rejects
