@@ -343,7 +343,7 @@ Every field is an id, a small integer, or a closed enum value:
 | `resticCategory` | `success` \| `warning` \| `terminal` \| `retryable` | Alongside a restic failure whose run-record category and `retryable` agree. Omitted for `operation_timed_out`, where they do not: the operation did not complete (a `.failed` record is written) *and* repeating it can succeed. |
 | `versionFound` / `versionSupported` | string | A version mismatch — schema or restic binary. Reduced to a dotted numeric triple; see §Redaction. |
 | `diagnosticReference` | string | A run id or log path worth fetching, when safe. |
-| `completedDestinationIds` | array of UUID strings | An unfinished `retention apply` that changed something: the destinations whose planned snapshots are all gone. |
+| `completedDestinationIds` | array of UUID strings | An unfinished `retention apply` that changed something: the destinations that finished, with their planned snapshots removed and the space reclaimed. The one that stopped the request is `destinationId` and is never listed here, although some or all of its snapshots may be gone; `message` says. |
 | `unattemptedDestinationIds` | array of UUID strings | The same: the destinations it never reached. |
 
 ## Redaction

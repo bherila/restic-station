@@ -363,6 +363,27 @@ struct RetentionTokenTests {
         #expect(fingerprint(["HOME": "/home/example"]) != fingerprint(["HOME": "/home/example", "USER": ""]))
     }
 
+    @Test("a later version's plan is refused, and does not make other operations' tokens unusable")
+    func laterVersionInTheIndex() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let token = try fixture.issue()
+        // A field this build requires is renamed as well.
+        try fixture.editIndex { text in
+            let key = "\"resticExecutablePath\""
+            #expect(text.contains(key))
+            let later = text.replacingOccurrences(of: key, with: "\"renamedLater\"")
+            return later.replacingOccurrences(
+                of: "\"version\"\\s*:\\s*1", with: "\"version\" : 2", options: .regularExpression
+            )
+        }
+        #expect(throws: PreviewTokenError.unknown) { try fixture.read(token.value) }
+        // The index still works: a new token can be issued and read.
+        let next = try fixture.issue()
+        #expect(try fixture.read(next.value) == next)
+        #expect(throws: PreviewTokenError.unknown) { try fixture.read(token.value) }
+    }
+
     // MARK: - The index itself
 
     @Test("a damaged or shared index is a permanent fault that names the file and quotes nothing from it")

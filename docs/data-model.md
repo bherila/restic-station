@@ -351,7 +351,7 @@ A write is durable before it is acted on: the file is synced, renamed into place
 
 | Field | Meaning |
 |---|---|
-| `version` | `1`. Any other value refuses. A new field here must raise it, because an older build would drop the field silently. |
+| `version` | `1`. Any other value refuses this token, and nothing else in the object is read, so the other tokens in the file stay usable. A new field here must raise it, because an older build would drop the field silently. |
 | `policy` | The keep rules the plan was made with. |
 | `resticExecutablePath`, `resticExecutableIdentity` | Canonical path and SHA-256 of the restic that made the plan. Never absent. |
 | `environmentFingerprint` | SHA-256 over `HOME` and `USER`, which select the ssh, rclone and cloud configuration. The contents of those files are not covered. |

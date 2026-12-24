@@ -283,9 +283,10 @@ public struct CLIErrorDetails: Encodable, Equatable, Sendable {
     /// A run id or log path the caller may fetch for the full story. Only
     /// set when it is both safe to publish and useful.
     public var diagnosticReference: String?
-    /// For ``CLIErrorCode/retentionPartiallyApplied``: the destinations whose
-    /// planned snapshots are all gone. `destinationId` is the one that
-    /// stopped the request.
+    /// For ``CLIErrorCode/retentionPartiallyApplied``: the destinations that
+    /// finished, with their planned snapshots removed and the space reclaimed.
+    /// `destinationId` is the one that stopped the request; its snapshots may
+    /// be gone too.
     public var completedDestinationIds: [UUID]?
     /// And the ones it never reached.
     public var unattemptedDestinationIds: [UUID]?

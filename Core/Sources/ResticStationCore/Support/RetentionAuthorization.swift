@@ -44,6 +44,32 @@ struct RetentionAuthorization: Codable, Equatable, Sendable {
     }
 }
 
+extension RetentionAuthorization {
+    /// Reads `version` first, and nothing more of any other version. Such an
+    /// entry is not well formed, so it authorizes nothing, but it must not
+    /// make the whole index undecodable: purge and reclaim keep their tokens
+    /// there too, and a later version may rename or drop any other field.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let version = try container.decode(Int.self, forKey: .version)
+        guard version == Self.currentVersion else {
+            self.init(
+                version: version, policy: RetentionPolicy(), resticExecutablePath: "",
+                resticExecutableIdentity: "", environmentFingerprint: "", destinations: []
+            )
+            return
+        }
+        self.init(
+            version: version,
+            policy: try container.decode(RetentionPolicy.self, forKey: .policy),
+            resticExecutablePath: try container.decode(String.self, forKey: .resticExecutablePath),
+            resticExecutableIdentity: try container.decode(String.self, forKey: .resticExecutableIdentity),
+            environmentFingerprint: try container.decode(String.self, forKey: .environmentFingerprint),
+            destinations: try container.decode([RetentionAuthorizedDestination].self, forKey: .destinations)
+        )
+    }
+}
+
 /// One repository's part of a ``RetentionAuthorization``.
 struct RetentionAuthorizedDestination: Codable, Equatable, Sendable {
     let destinationId: UUID
