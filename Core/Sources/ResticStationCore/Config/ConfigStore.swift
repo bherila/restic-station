@@ -507,6 +507,17 @@ public struct ConfigStore: Sendable {
         waitingUpTo patience: Duration = .zero,
         at date: Date = Date()
     ) throws -> ConfigMigrationRecord? {
+        try acknowledgeMigration(shown: shown, waitingUpTo: patience, at: date) { usleep(20_000) }
+    }
+
+    /// `pause` runs each time the lock is found taken, before the next try.
+    /// Tests use it to do what another process does meanwhile.
+    func acknowledgeMigration(
+        shown: ConfigMigrationRecord?,
+        waitingUpTo patience: Duration,
+        at date: Date,
+        pause: () throws -> Void
+    ) throws -> ConfigMigrationRecord? {
         let state = StateStore(paths: paths)
         // Before any wait, so that a raise which arrives during it is not
         // acknowledged by somebody who never saw it.
@@ -523,7 +534,7 @@ public struct ConfigStore: Sendable {
                     )
                 }
             } catch ConfigStoreError.writeLockBusy where clock.now < deadline {
-                usleep(20_000)
+                try pause()
             }
         }
     }

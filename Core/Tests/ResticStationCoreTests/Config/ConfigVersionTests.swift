@@ -445,7 +445,7 @@ import Musl
 
     /// The command shows nothing first, so it answers what was there when it
     /// started, not what arrives while it waits for the lock.
-    @Test func aRaiseDuringTheWaitIsNotAcknowledged() async throws {
+    @Test func aRaiseDuringTheWaitIsNotAcknowledged() throws {
         let (store, paths, cleanup) = try makeStore()
         defer { cleanup() }
         let state = StateStore(paths: paths)
@@ -462,12 +462,15 @@ import Musl
             Issue.record("could not take the config lock")
             return
         }
-        let waiting = Task.detached { try store.acknowledgeMigration(waitingUpTo: .seconds(30)) }
-        try await Task.sleep(for: .milliseconds(300))
-        try state.writeConfigMigration(record(at: 1))
-        lock.release()
-
-        await #expect(throws: ConfigStoreError.migrationWarningChanged) { try await waiting.value }
+        var pauses = 0
+        #expect(throws: ConfigStoreError.migrationWarningChanged) {
+            try store.acknowledgeMigration(shown: nil, waitingUpTo: .seconds(600), at: Date()) {
+                pauses += 1
+                try state.writeConfigMigration(record(at: 1))
+                lock.release()
+            }
+        }
+        #expect(pauses == 1)
         #expect(state.readConfigMigration() == record(at: 1))
     }
 
