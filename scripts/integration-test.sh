@@ -860,7 +860,7 @@ STATUS
 
     # ── cleanup that reached the mirror and not the primary ──────────────
     # The next run copies the snapshots back; its own cleanup, mirror first
-    # and then primary, leaves the two equal.
+    # and then primary, leaves the two equal. (Not after a purge: see below.)
     stash_repos
     restic_secondary_at "$SECONDARY_REPO" forget --keep-last 2 --prune >/dev/null
     expect_reclaim_refused "$step" "interrupted cleanup" 1 operation_not_allowed "$SECONDARY_DEST_ID" \
@@ -881,6 +881,15 @@ STATUS
     # `original`s and counts as caught up.
     restic_secondary_at "$SECONDARY_REPO" rewrite --forget --exclude a.txt >/dev/null
     expect_reclaim_ok "$step" "both purged separately" --dest "$SECONDARY_DEST_ID" --dry-run
+    # The next copy adds each of those snapshots to the mirror a second time,
+    # and keep-last counts both. The refusal is right, and must not promise
+    # that one more run clears it.
+    restic_secondary_at "$SECONDARY_REPO" copy --from-repo "$PRIMARY_REPO" \
+        --from-password-command "$(password_command_for "$PRIMARY_DEST_ID_LOWER")" >/dev/null
+    restic_secondary_at "$SECONDARY_REPO" forget --keep-last 2 --prune >/dev/null
+    restic_primary forget --keep-last 2 --prune >/dev/null
+    expect_reclaim_refused "$step" "duplicates after a purge" 1 operation_not_allowed "$SECONDARY_DEST_ID" \
+        "1 of the primary's 2 snapshots.*it can take several runs"
     restore_repos
 
     # ── a primary snapshot nobody can read ───────────────────────────────
