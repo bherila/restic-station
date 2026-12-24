@@ -1667,9 +1667,9 @@ public final class BackupEngine: Sendable {
 
     private enum MirrorVerdict {
         case refused(PruneRepositorySkipReason)
-        /// The id of the mirror repository that was compared, for a caller
-        /// that prunes it at another address (``remoteRepositorySkip``).
-        case caughtUp(repositoryId: String)
+        /// The mirror as it was compared, for a caller that prunes it at
+        /// another address (``remoteRepositorySkip``).
+        case caughtUp(mirror: RepositoryEvidence)
     }
 
     /// ``mirrorSkip`` with the identity of what was proven.
@@ -1699,7 +1699,7 @@ public final class BackupEngine: Sendable {
             let primaryEvidence = try await repositoryEvidence(primaryInvocation)
             let mirrorEvidence = try await repositoryEvidence(mirrorInvocation)
             guard let refusal = RepositoryEvidence.refusal(primary: primaryEvidence, mirror: mirrorEvidence) else {
-                return .caughtUp(repositoryId: mirrorEvidence.repositoryId)
+                return .caughtUp(mirror: mirrorEvidence)
             }
             logWarning("BackupEngine: \(refusal.message(mirrorLabel: mirror.label))")
             return .refused(.staleMirror(refusal))
@@ -1716,60 +1716,87 @@ public final class BackupEngine: Sendable {
 
     /// Why remote maintenance may not prune `mirror`, or `nil` when the
     /// repository at the exact ssh target and path the prune will be given
-    /// reports `expectedRepositoryId`.
+    /// has the id and the snapshots of the one that was `compared`.
     ///
     /// The evidence was read through the destination's own URL, but
-    /// `sshTarget` and `remoteRepoPath` are separate settings: a typo, or an
-    /// old copy with the same password, would have the prune run on a
-    /// repository nothing was compared with. The id is what binds the two.
+    /// `sshTarget` and `remoteRepoPath` are separate settings, so the prune
+    /// could run on a repository nothing was compared with. The id catches
+    /// an unrelated repository. It does not catch a copy of the mirror's
+    /// files (`cp -a`, rsync, a filesystem snapshot), which keeps the id and
+    /// opens with the same password; a stale one differs in its snapshot
+    /// ids, which hash each snapshot's whole content.
+    ///
+    /// A copy that is identical and current cannot be told apart. Pruning it
+    /// removes only data that no snapshot in it references. Nor is a
+    /// repository replaced between these reads and the prune noticed.
+    ///
     /// Bounded, because it runs while the set lock is held.
     private func remoteRepositorySkip(
         mirror: Destination,
         operands: (sshTarget: String, repoPath: String, resticPath: String),
-        expectedRepositoryId: String
+        compared: RepositoryEvidence
     ) async -> PruneRepositorySkipReason? {
-        let failure: RepositoryQueryError
+        func refused(_ refusal: MirrorRefusal) -> PruneRepositorySkipReason {
+            logWarning("BackupEngine: \(refusal.message(mirrorLabel: mirror.label))")
+            return .staleMirror(refusal)
+        }
         do {
-            let outcome = try await restic.runRemoteMaintenance(
+            let identity = try await remoteRead(
                 .catConfig(sshTarget: operands.sshTarget, resticPath: operands.resticPath, repoPath: operands.repoPath),
-                destination: mirror,
-                timeout: Self.remoteIdentityTimeout
+                mirror: mirror
             )
-            guard outcome.status == .success else {
-                if outcome.status == .repoLocked {
-                    return .mirrorUnverified(.resticFailed(destinationId: mirror.id, .repoLocked))
-                }
-                // Not `secret_rejected` or `repository_not_initialized`: the
-                // mirror's own address has just accepted this password, so
-                // the setting to repair is the remote path.
-                return .mirrorUnverified(.resticFailed(destinationId: mirror.id, .fatal(
-                    stderrSummary: "The repository in its remote maintenance settings could not be read over SSH "
-                        + "(exit code \(outcome.exitCode)). Check the SSH target and the remote repository path."
-                )))
+            guard try Self.repositoryId(identity) == compared.repositoryId else {
+                return refused(.remoteRepositoryDiffers)
             }
-            guard try Self.repositoryId(outcome) == expectedRepositoryId else {
-                logWarning(
-                    "BackupEngine: remote maintenance for \"\(mirror.label)\" reaches a different repository — "
-                        + "refusing to prune it"
-                )
-                return .staleMirror(.remoteRepositoryDiffers)
+            let stored = try await remoteRead(
+                .listSnapshotIDs(
+                    sshTarget: operands.sshTarget, resticPath: operands.resticPath, repoPath: operands.repoPath
+                ),
+                mirror: mirror
+            )
+            guard try Self.snapshotIDs(stored) == Set(compared.snapshots.map(\.id)) else {
+                return refused(.remoteSnapshotsDiffer)
             }
             return nil
-        } catch let error as RepositoryIdentityError {
-            failure = .unreadableOutput(
+        } catch let error as UnreadableRepositoryError {
+            return .mirrorUnverified(.unreadableOutput(
                 destinationId: mirror.id, reason: "on the maintenance host, \(error.reason)"
-            )
+            ))
+        } catch let error as RepositoryQueryError {
+            return .mirrorUnverified(error)
         } catch {
-            failure = readOnlyQueryError(error, destination: mirror)
+            return .mirrorUnverified(readOnlyQueryError(error, destination: mirror))
         }
-        return .mirrorUnverified(failure)
+    }
+
+    /// One read of ``remoteRepositorySkip``, complete and successful.
+    private func remoteRead(_ command: RemoteResticCommand, mirror: Destination) async throws -> ResticOutcome {
+        let outcome = try await restic.runRemoteMaintenance(
+            command, destination: mirror, timeout: Self.remoteReadTimeout
+        )
+        switch outcome.status {
+        case .success:
+            return outcome
+        case .successUnverified:
+            throw UnreadableRepositoryError(reason: "restic's answer was cut off before its end")
+        case .repoLocked:
+            throw RepositoryQueryError.resticFailed(destinationId: mirror.id, .repoLocked)
+        case .warningIncompleteRead, .fatal, .repoDoesNotExist, .wrongPassword, .other:
+            // Not `secret_rejected` or `repository_not_initialized`: the
+            // mirror's own address has just accepted this password, so the
+            // setting to repair is the remote path.
+            throw RepositoryQueryError.resticFailed(destinationId: mirror.id, .fatal(
+                stderrSummary: "The repository in its remote maintenance settings could not be read over SSH "
+                    + "(exit code \(outcome.exitCode)). Check the SSH target and the remote repository path."
+            ))
+        }
     }
 
     /// Longer than ``Reachability/probeTimeout``: ssh alone may take
     /// `ConnectTimeout`'s 15 seconds.
-    private static let remoteIdentityTimeout: TimeInterval = 30
+    private static let remoteReadTimeout: TimeInterval = 30
 
-    private struct RepositoryIdentityError: Error {
+    private struct UnreadableRepositoryError: Error {
         let reason: String
     }
 
@@ -1779,12 +1806,26 @@ public final class BackupEngine: Sendable {
         do {
             id = try parseRepositoryConfig(Data(unstructuredStdout(outcome).joined(separator: "\n").utf8)).id
         } catch {
-            throw RepositoryIdentityError(reason: "could not read the repository's id: \(error)")
+            throw UnreadableRepositoryError(reason: "could not read the repository's id: \(error)")
         }
         guard isCompleteSnapshotID(id) else {
-            throw RepositoryIdentityError(reason: "the repository's id is not a complete restic hash")
+            throw UnreadableRepositoryError(reason: "the repository's id is not a complete restic hash")
         }
         return id
+    }
+
+    /// The complete ids in `restic list snapshots`' output.
+    private static func snapshotIDs(_ outcome: ResticOutcome) throws -> Set<String> {
+        var ids: Set<String> = []
+        for line in unstructuredStdout(outcome) {
+            let id = line.trimmingCharacters(in: .whitespaces)
+            if id.isEmpty { continue }
+            guard isCompleteSnapshotID(id) else {
+                throw UnreadableRepositoryError(reason: "restic's list of snapshot files is not a list of ids")
+            }
+            ids.insert(id)
+        }
+        return ids
     }
 
     /// One repository's id and complete snapshot listing.
@@ -1806,21 +1847,14 @@ public final class BackupEngine: Sendable {
             .catConfig(repo: repo), invocation: invocation, timeout: Reachability.probeTimeout
         )
         let repositoryId: String
+        let storedIDs: Set<String>
         do {
             repositoryId = try Self.repositoryId(identity)
-        } catch let error as RepositoryIdentityError {
+            storedIDs = try Self.snapshotIDs(
+                await readOnlyQuery(.listSnapshotIDs(repo: repo), invocation: invocation)
+            )
+        } catch let error as UnreadableRepositoryError {
             throw unreadable(error.reason)
-        }
-
-        let stored = try await readOnlyQuery(.listSnapshotIDs(repo: repo), invocation: invocation)
-        var storedIDs: Set<String> = []
-        for line in Self.unstructuredStdout(stored) {
-            let id = line.trimmingCharacters(in: .whitespaces)
-            if id.isEmpty { continue }
-            guard Self.isCompleteSnapshotID(id) else {
-                throw unreadable("restic's list of snapshot files is not a list of ids")
-            }
-            storedIDs.insert(id)
         }
 
         let outcome = try await readOnlyQuery(.snapshots(repo: repo), invocation: invocation)
@@ -2086,8 +2120,8 @@ public final class BackupEngine: Sendable {
             switch refusal {
             case .behind, .sameRepository:
                 return nil
-            // `.remoteRepositoryDiffers` is reclaim's: retention runs locally.
-            case .remoteRepositoryDiffers:
+            // The remote cases are reclaim's: retention runs locally.
+            case .remoteRepositoryDiffers, .remoteSnapshotsDiffer:
                 return nil
             case .primaryHasNoSnapshots, .noPrimary:
                 return .operationNotAllowed(reason: refusal.message(mirrorLabel: mirror.label))
@@ -2277,9 +2311,9 @@ public final class BackupEngine: Sendable {
             } catch {
                 return .failed(.didNotRun)
             }
-            if case .caughtUp(let repositoryId) = verdict,
+            if case .caughtUp(let compared) = verdict,
                let skip = await remoteRepositorySkip(
-                   mirror: destination, operands: operands, expectedRepositoryId: repositoryId
+                   mirror: destination, operands: operands, compared: compared
                ) {
                 return .skipped(skip)
             }

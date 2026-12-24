@@ -44,18 +44,27 @@ SSH or remote restic is unavailable, prune fails; it never falls back to a
 local network prune. Rewrite remains local.
 
 `sshTarget` and `remoteRepoPath` are settings of their own, separate from the
-destination's URL, so they can reach a different repository: a typo, or an old
-copy that opens with the same password. A **mirror** is pruned only after it was
+destination's URL, so they can reach a different repository: another one with
+the same password, or an old copy of the mirror's files. A **mirror** is pruned only after it was
 compared with its primary (§Matching a mirror's snapshots to its primary's), and
 that comparison reads the destination's URL. Before both the preview and the
 real prune, the helper therefore runs, with the same SSH options and the
 password on stdin:
 ```
 <remote restic> -r <remote path> -p /dev/stdin cat config
+<remote restic> -r <remote path> -p /dev/stdin list snapshots
 ```
-The id must equal the one just compared; a different id, or no readable answer
-within 30 seconds, refuses. The read and the prune are two SSH sessions, so a
-repository replaced on the host between them is not detected. A **primary**
+Both the repository id and the set of snapshot ids must equal the ones just
+compared. The id alone is not enough: a copy made with `cp -a`, rsync or a
+filesystem snapshot keeps it, and a stale copy differs only in its snapshots.
+Any difference refuses, and so does a read with no complete answer within 30
+seconds. A snapshot added or removed during the check also differs, so the
+message says to try again first.
+
+What this cannot tell: an identical, current copy looks exactly like the
+mirror, and a repository replaced on the host between these SSH sessions and
+the prune's is not detected. The prune removes only data that no snapshot in
+the repository it reaches references. A **primary**
 claims nothing about another repository and needs only its password, so its
 remote path is not checked: a wrong one reclaims space in the wrong repository,
 where it can still remove only data that no snapshot references.

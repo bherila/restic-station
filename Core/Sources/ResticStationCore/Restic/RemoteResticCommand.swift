@@ -56,6 +56,15 @@ public struct RemoteResticCommand: Equatable, Sendable {
         repositoryCommand(sshTarget: sshTarget, resticPath: resticPath, repoPath: repoPath, ["cat", "config"])
     }
 
+    /// `restic list snapshots` at that same path: the ids of the snapshot
+    /// files there, which is what tells the repository from an older copy of
+    /// its files. The copy keeps the repository's id.
+    public static func listSnapshotIDs(
+        sshTarget: String, resticPath: String, repoPath: String
+    ) -> RemoteResticCommand {
+        repositoryCommand(sshTarget: sshTarget, resticPath: resticPath, repoPath: repoPath, ["list", "snapshots"])
+    }
+
     private static func repositoryCommand(
         sshTarget: String, resticPath: String, repoPath: String, _ subcommand: [String]
     ) -> RemoteResticCommand {

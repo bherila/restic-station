@@ -682,6 +682,21 @@ struct MirrorEvidenceTests {
         )
     }
 
+    private static func remoteList(
+        _ path: String = "/srv/repo",
+        stdoutLines: [String],
+        exitCode: Int32 = 0,
+        failure: ProcessRunnerError? = nil,
+        outputComplete: Bool = true
+    ) -> FakeProcessRunner.Expectation {
+        .init(
+            argvPrefix: RemoteResticCommand.listSnapshotIDs(
+                sshTarget: "backup@example", resticPath: "/opt/restic", repoPath: path
+            ).passwordStdinArgv,
+            stdoutLines: stdoutLines, exitCode: exitCode, failure: failure, outputComplete: outputComplete
+        )
+    }
+
     private static func remotePrune(dryRun: Bool) -> FakeProcessRunner.Expectation {
         .init(argvPrefix: RemoteResticCommand(
             sshTarget: "backup@example", resticPath: "/opt/restic", repoPath: "/srv/repo", dryRun: dryRun
@@ -707,29 +722,51 @@ struct MirrorEvidenceTests {
 
         env.fake.script = try Self.proof(
             primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
-        ) + [Self.remoteVersion, Self.remoteIdentity(), Self.remotePrune(dryRun: dryRun)]
+        ) + [
+            Self.remoteVersion, Self.remoteIdentity(),
+            // Storage lists files in no particular order.
+            Self.remoteList(stdoutLines: try Self.ids(Self.mirrorOfTwo).reversed()),
+            Self.remotePrune(dryRun: dryRun),
+        ]
         #expect(await env.engine.runPruneRepository(set: set, destination: mirror, dryRun: dryRun)
             == .completed(.success))
         #expect(env.fake.script.isEmpty)
-        #expect(ssh().map(\.stdin) == [nil, Data("repo-password\n".utf8), Data("repo-password\n".utf8)])
+        #expect(ssh().map(\.stdin) == [nil] + Array(repeating: Data("repo-password\n".utf8), count: 3))
         #expect(!env.fake.invocations.contains { $0.argv.contains { $0.contains("repo-password") } })
-        // The identity read holds the set lock, so it must be bounded; a
-        // prune must not be.
-        #expect(env.fake.timeouts.suffix(2) == [30, nil])
+        // Both reads hold the set lock, so they must be bounded; a prune
+        // must not be.
+        #expect(env.fake.timeouts.suffix(3) == [30, 30, nil])
         #expect(!env.resticArgvs.contains { $0.contains("prune") }, "no local fallback")
     }
 
-    /// `remoteRepoPath` is its own setting. An old copy of the repository
-    /// opens with the same password, so only its id tells it apart.
-    @Test("remote maintenance that reaches another repository refuses", arguments: [true, false])
-    func remoteRepositoryMustBeTheOneCompared(dryRun: Bool) async throws {
+    /// What `remoteRepoPath`, a setting of its own, can lead to instead of
+    /// the mirror. A copy of the mirror's files keeps the repository's id, so
+    /// an old one differs only in its snapshots.
+    enum WrongRemote: CaseIterable, Sendable {
+        case unrelatedRepository, staleCopy, newerCopy, divergedCopy, emptiedCopy
+    }
+
+    @Test("remote maintenance that reaches another repository, or a copy with other snapshots, refuses",
+          arguments: WrongRemote.allCases, [true, false])
+    func remoteRepositoryMustBeTheOneCompared(remote: WrongRemote, dryRun: Bool) async throws {
         let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
         defer { env.cleanUp() }
-        let (set, mirror) = Self.remoteMirror(env, remoteRepoPath: "/srv/old-copy")
-        let other = String(repeating: "c", count: 64)
+        let path = "/srv/old-copy"
+        let (set, mirror) = Self.remoteMirror(env, remoteRepoPath: path)
+        let held = try Self.ids(Self.mirrorOfTwo)
+        let answers: [FakeProcessRunner.Expectation] = switch remote {
+        case .unrelatedRepository:
+            [Self.remoteIdentity(path, stdoutLines: [
+                "{\"version\":2,\"id\":\"\(String(repeating: "c", count: 64))\"}",
+            ])]
+        case .staleCopy: [Self.remoteIdentity(path), Self.remoteList(path, stdoutLines: [held[0]])]
+        case .newerCopy: [Self.remoteIdentity(path), Self.remoteList(path, stdoutLines: held + [Self.hash(13)])]
+        case .divergedCopy: [Self.remoteIdentity(path), Self.remoteList(path, stdoutLines: [held[0], Self.hash(13)])]
+        case .emptiedCopy: [Self.remoteIdentity(path), Self.remoteList(path, stdoutLines: [])]
+        }
         env.fake.script = try Self.proof(
             primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
-        ) + [Self.remoteVersion, Self.remoteIdentity("/srv/old-copy", stdoutLines: ["{\"version\":2,\"id\":\"\(other)\"}"])]
+        ) + [Self.remoteVersion] + answers
         let fingerprint = mirror.pruneConfirmationFingerprint(secretEnv: [:])
         let token = try PreviewTokenStore(paths: env.paths).issueMaintenancePrune(
             machineId: env.machineId, setId: set.id, destinationId: mirror.id,
@@ -744,34 +781,53 @@ struct MirrorEvidenceTests {
             dryRun: dryRun
         )
 
-        #expect(result == .skipped(.staleMirror(.remoteRepositoryDiffers)))
+        let refusal: MirrorRefusal = remote == .unrelatedRepository ? .remoteRepositoryDiffers : .remoteSnapshotsDiffer
+        #expect(result == .skipped(.staleMirror(refusal)))
+        let message = refusal.message(mirrorLabel: mirror.label)
+        #expect(message.contains("SSH target"))
+        #expect(CLIFailure.bounded(message) == message, "the advice must survive the message limit")
         #expect(env.fake.script.isEmpty)
         #expect(!env.fake.invocations.contains { $0.argv.contains("'prune'") }, "not even the dry-run prune")
         Self.expectNothingPruned(env)
         #expect(try PreviewTokenStore(paths: env.paths).token(token).value == token, "the binding is not spent")
     }
 
-    @Test("a remote repository that cannot be identified refuses", arguments: [
-        "wrong password", "no repository", "ssh failed", "locked", "garbage", "short id", "cut", "blank", "timeout",
+    /// Each fault in each of the two remote reads.
+    @Test("a remote repository that cannot be read refuses", arguments: [true, false], [
+        "wrong password", "no repository", "ssh failed", "locked", "garbage", "short id", "cut", "timeout",
     ])
-    func unidentifiedRemoteRepositoryRefuses(fault: String) async throws {
+    func unreadableRemoteRepositoryRefuses(inList: Bool, fault: String) async throws {
         let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
         defer { env.cleanUp() }
         let (set, mirror) = Self.remoteMirror(env)
-        let (identity, code): (FakeProcessRunner.Expectation, CLIErrorCode) = switch fault {
-        case "wrong password": (Self.remoteIdentity(stdoutLines: [], exitCode: 12), .resticFailed)
-        case "no repository": (Self.remoteIdentity(stdoutLines: [], exitCode: 10), .resticFailed)
-        case "ssh failed": (Self.remoteIdentity(stdoutLines: [], exitCode: 255), .resticFailed)
-        case "locked": (Self.remoteIdentity(stdoutLines: [], exitCode: 11), .repositoryLocked)
-        case "garbage": (Self.remoteIdentity(stdoutLines: ["Welcome to example"]), .internalError)
-        case "short id": (Self.remoteIdentity(stdoutLines: ["{\"version\":2,\"id\":\"bbbb\"}"]), .internalError)
-        case "cut": (Self.remoteIdentity(outputComplete: false), .resticFailed)
-        case "blank": (Self.remoteIdentity(stdoutLines: []), .internalError)
-        default: (Self.remoteIdentity(failure: .timeout), .operationTimedOut)
+        let held = try Self.ids(Self.mirrorOfTwo)
+        func read(
+            _ lines: [String]? = nil, exitCode: Int32 = 0, failure: ProcessRunnerError? = nil, complete: Bool = true
+        ) -> [FakeProcessRunner.Expectation] {
+            guard inList else {
+                let identity = lines.map {
+                    Self.remoteIdentity(stdoutLines: $0, exitCode: exitCode, failure: failure, outputComplete: complete)
+                } ?? Self.remoteIdentity(exitCode: exitCode, failure: failure, outputComplete: complete)
+                return [identity]
+            }
+            return [Self.remoteIdentity(), Self.remoteList(
+                stdoutLines: lines ?? held, exitCode: exitCode, failure: failure, outputComplete: complete
+            )]
+        }
+        let (answers, code): ([FakeProcessRunner.Expectation], CLIErrorCode) = switch fault {
+        case "wrong password": (read([], exitCode: 12), .resticFailed)
+        case "no repository": (read([], exitCode: 10), .resticFailed)
+        case "ssh failed": (read([], exitCode: 255), .resticFailed)
+        case "locked": (read([], exitCode: 11), .repositoryLocked)
+        case "garbage": (read(["Welcome to example"]), .internalError)
+        case "short id": (read(inList ? held + ["bbbb"] : ["{\"version\":2,\"id\":\"bbbb\"}"]), .internalError)
+        // Everything arrived, but nothing says so.
+        case "cut": (read(complete: false), .internalError)
+        default: (read(failure: .timeout), .operationTimedOut)
         }
         env.fake.script = try Self.proof(
             primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
-        ) + [Self.remoteVersion, identity]
+        ) + [Self.remoteVersion] + answers
 
         let result = await env.engine.runPruneRepository(set: set, destination: mirror)
 
@@ -780,8 +836,29 @@ struct MirrorEvidenceTests {
             return
         }
         #expect(error.destinationId == mirror.id)
-        #expect(CLIFailure.classifyMirrorCheck(error, set: set, mirror: mirror).code == code)
+        let failure = CLIFailure.classifyMirrorCheck(error, set: set, mirror: mirror)
+        #expect(failure.code == code)
+        #expect(!failure.message.contains("exit code 0"))
+        if fault == "cut" { #expect(failure.message.contains("cut off before its end")) }
         #expect(env.fake.script.isEmpty)
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("a blank answer about the remote repository's id refuses")
+    func blankRemoteIdentityRefuses() async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let (set, mirror) = Self.remoteMirror(env)
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        ) + [Self.remoteVersion, Self.remoteIdentity(stdoutLines: [])]
+
+        let result = await env.engine.runPruneRepository(set: set, destination: mirror)
+
+        guard case .skipped(.mirrorUnverified(.unreadableOutput)) = result else {
+            Issue.record("expected an unreadable id, got \(result)")
+            return
+        }
         Self.expectNothingPruned(env)
     }
 

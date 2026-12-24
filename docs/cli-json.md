@@ -516,12 +516,16 @@ run record, or spends the binding:
   `details.destinationId` is the mirror. The message says how many of the
   primary's snapshots are missing, or that the primary is empty, or that both
   destinations report the same repository id, or that the mirror's remote
-  maintenance settings reach a different repository. A mirror can be missing
+  maintenance settings reach a different repository, or one with the same id
+  but other snapshots, such as an old copy of the mirror's files (`restic-cli.md`
+  §Remote maintenance). A mirror can be missing
   snapshots because it missed a copy, or because a cleanup finished on the
   mirror and then failed before the primary, which always goes last. The next
   backup run that copies to it normally clears both. After a purge, with a
   `keepLast` rule, it can take several successful runs (`restic-cli.md`
   §Matching a mirror's snapshots to its primary's), so do not retry in a loop.
+  It never clears while `RESTIC_HOST` in either destination's environment limits
+  copies to one machine and the primary also holds other machines' snapshots.
 - **Could not be established:** the code that failure has everywhere else, and
   `details.destinationId` names the destination that failed, **which can be the
   primary** rather than the `--dest` you passed. The message names it by label

@@ -31,6 +31,10 @@ public enum MirrorRefusal: Equatable, Sendable {
     /// different id from the one that was compared, so a prune there would
     /// change a repository nothing has been shown about.
     case remoteRepositoryDiffers
+    /// The repository there has the id that was compared but not the same
+    /// snapshots. Either it is an older or diverged copy of the mirror's
+    /// files, or the mirror changed between the two reads; they look alike.
+    case remoteSnapshotsDiffer
     /// The set has no primary to compare with (`AppConfig.validate()`
     /// rejects such a set; checked anyway).
     case noPrimary
@@ -55,6 +59,11 @@ public enum MirrorRefusal: Equatable, Sendable {
             return "Remote maintenance for mirror \"\(mirrorLabel)\" points at a different repository than the "
                 + "mirror's own address, so it was not pruned. Check the SSH target and the remote repository "
                 + "path in its remote maintenance settings."
+        case .remoteSnapshotsDiffer:
+            return "The repository in the remote maintenance settings of mirror \"\(mirrorLabel)\" does not list the "
+                + "same snapshots as the mirror's own address, so it was not pruned. The mirror may have changed "
+                + "during the check, so try again first. If this repeats, check that the SSH target and the remote "
+                + "repository path lead to the mirror itself and not to a copy of its files."
         case .noPrimary:
             return "The backup set has no primary destination to compare mirror \"\(mirrorLabel)\" with."
         }

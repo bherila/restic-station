@@ -45,10 +45,10 @@ import Testing
         #expect(!pending.passwordStdinArgv.contains("secret"))
     }
 
-    /// The identity read must reach the same repository as the prune, so
+    /// The remote reads must reach the same repository as the prune, so
     /// everything up to the subcommand has to be the same argv.
-    @Test("remote cat config differs from the prune only in the subcommand", arguments: ["/repo; nope", "prune"])
-    func catConfigAddressesThePrunedRepository(repoPath: String) {
+    @Test("the remote reads differ from the prune only in the subcommand", arguments: ["/repo; nope", "prune"])
+    func readsAddressThePrunedRepository(repoPath: String) {
         let identity = RemoteResticCommand.catConfig(
             sshTarget: "backup@example", resticPath: "/usr/local/bin/restic", repoPath: repoPath
         ).withPassword("secret")
@@ -61,6 +61,11 @@ import Testing
             "'cat'", "'config'",
         ])
         #expect(identity.argv.dropLast(2) == prune.argv.dropLast(1))
+        let list = RemoteResticCommand.listSnapshotIDs(
+            sshTarget: "backup@example", resticPath: "/usr/local/bin/restic", repoPath: repoPath
+        ).withPassword("secret")
+        #expect(list.argv == identity.argv.dropLast(2) + ["'list'", "'snapshots'"])
+        #expect(list.password == identity.password)
         #expect(identity.password == Data("secret\n".utf8))
         #expect(!identity.argv.contains { $0.contains("secret") })
     }
@@ -84,6 +89,7 @@ import Testing
             RemoteResticCommand(sshTarget: "backup@example", resticPath: "restic", repoPath: "/repo", dryRun: false).argv,
             RemoteResticCommand.version(sshTarget: "backup@example", resticPath: "restic").argv,
             RemoteResticCommand.catConfig(sshTarget: "backup@example", resticPath: "restic", repoPath: "/repo").argv,
+            RemoteResticCommand.listSnapshotIDs(sshTarget: "backup@example", resticPath: "restic", repoPath: "/repo").argv,
         ] {
             #expect(argv.contains("ServerAliveInterval=15"))
             #expect(argv.contains("ServerAliveCountMax=3"))
