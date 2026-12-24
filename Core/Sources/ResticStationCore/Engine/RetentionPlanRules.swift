@@ -92,7 +92,7 @@ struct RetentionRepositoryPlan: Equatable, Sendable {
         guard namedSet == listedIDs else { return .failure(.vanished) }
         guard groups.allSatisfy({ !$0.keep.isEmpty }) else { return .failure(.groupKeepsNothing) }
         let removeIDs = groups.flatMap { $0.remove.map(\.id) }.sorted()
-        guard removeIDs.count <= ResticCommand.maximumForgetSnapshotIDs else {
+        guard removeIDs.count <= ResticCommand.maximumSnapshotIDs else {
             return .failure(.tooManyRemovals(removeIDs.count))
         }
         return .success(RetentionRepositoryPlan(
