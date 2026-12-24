@@ -548,6 +548,59 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         #expect(!onDiskSets.isEmpty && onDiskSets.allSatisfy { $0["usesGlobalExcludes"] as? Bool == true })
     }
 
+    /// v5 → v6: nothing but the number changes, and the v5 bytes are kept.
+    @Test func aV5ConfigIsMigratedToV6WithItsSetsUnchanged() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let set = BackupSet(
+            id: UUID(), name: "Projects", sources: ["/workspace"], schedule: .daily(hour: 2, minute: 0),
+            destinations: [Destination(id: UUID(), label: "Archive", repoURL: "/archive", isPrimary: true)]
+        )
+        let original = try ConfigStore.makeEncoder().encode(AppConfig(version: 5, sets: [set]))
+        try original.write(to: paths.configFile)
+
+        #expect(try store.load(.inspecting).sets == [set])
+        #expect(try Data(contentsOf: paths.configFile) == original, "inspecting never migrates")
+
+        let migrated = try store.load(.migrating)
+
+        #expect(migrated.version == 6)
+        #expect(migrated.sets == [set])
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 5)) == original)
+    }
+
+    /// Builds from `main` migrated configs to v6 before any release did, so
+    /// a file already at 6 (a literal, not `currentVersion`) must load as it
+    /// is and back up.
+    @Test func aV6ConfigLoadsUnchangedAndBacksUp() async throws {
+        let env = BackupEngineTests.makeEnv(script: [], retention: nil, reachableSecondaries: [])
+        defer { env.cleanUp() }
+        env.fake.script = BackupEngineTests.resticCall(
+            BackupEngineTests.backupArgv(env.primary.repoURL),
+            dest: BackupEngineTests.primaryId,
+            stdoutLines: BackupEngineTests.backupStream()
+        )
+        try env.paths.ensureDirectories()
+        let original = try ConfigStore.makeEncoder().encode(AppConfig(version: 6, sets: [env.set]))
+        try original.write(to: env.paths.configFile)
+
+        let loaded = try ConfigStore(paths: env.paths).load(.migrating)
+
+        #expect(loaded.version == 6)
+        #expect(try Data(contentsOf: env.paths.configFile) == original)
+        #expect(StateStore(paths: env.paths).readConfigMigration() == nil)
+
+        let outcome = await env.engine.runSet(try #require(loaded.sets.first), trigger: .scheduled)
+
+        guard case .completed(let status, _, let children) = outcome else {
+            Issue.record("expected .completed, got \(outcome)")
+            return
+        }
+        #expect(status == .success)
+        #expect(children.map(\.kind) == [.backup])
+        #expect(env.resticArgvs == [[BackupEngineTests.resticPath] + BackupEngineTests.backupArgv(env.primary.repoURL)])
+    }
+
     /// `previewMigration` is a pure version bump: no `machine.json` access,
     /// no `resticPath` relocation, no disk I/O of any kind — the property
     /// `config import --dry-run` depends on.

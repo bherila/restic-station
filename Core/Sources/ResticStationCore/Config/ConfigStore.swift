@@ -288,6 +288,7 @@ public struct ConfigStore: Sendable {
     ///   exists precisely so a cache directory does not have to be named in
     ///   every set on every machine (`docs/data-model.md` §v4 → v5). Still a
     ///   pure version bump; no value is written.
+    /// - **v5 → v6.** No field changed (`docs/data-model.md` §v5 → v6).
     ///
     /// The pre-migration bytes are copied to `config.v<from>.backup.json`,
     /// keyed by the version being migrated *from*, so each step of the chain
