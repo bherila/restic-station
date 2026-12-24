@@ -844,21 +844,35 @@ struct MirrorEvidenceTests {
         Self.expectNothingPruned(env)
     }
 
-    @Test("a blank answer about the remote repository's id refuses")
-    func blankRemoteIdentityRefuses() async throws {
+    enum IdentityRead: CaseIterable, Sendable { case primary, mirror, remote }
+
+    @Test("a blank or unreadable repository configuration refuses with a plain reason",
+          arguments: IdentityRead.allCases, [[], ["Welcome to example"], ["{\"version\":2}"]])
+    func unreadableIdentityIsExplained(in read: IdentityRead, stdoutLines: [String]) async throws {
         let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
         defer { env.cleanUp() }
         let (set, mirror) = Self.remoteMirror(env)
-        env.fake.script = try Self.proof(
+        func local(_ destination: Destination) -> [FakeProcessRunner.Expectation] {
+            T.resticCall(
+                ["-r", destination.repoURL, "cat", "config"], dest: destination.id, stdoutLines: stdoutLines
+            )
+        }
+        env.fake.script = switch read {
+        case .primary: local(env.primary)
+        case .mirror: try Self.reads(env.primary, repositoryId: T.repositoryId, listing: Self.two) + local(mirror)
+        case .remote: try Self.proof(
             primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
-        ) + [Self.remoteVersion, Self.remoteIdentity(stdoutLines: [])]
+        ) + [Self.remoteVersion, Self.remoteIdentity(stdoutLines: stdoutLines)]
+        }
 
         let result = await env.engine.runPruneRepository(set: set, destination: mirror)
 
-        guard case .skipped(.mirrorUnverified(.unreadableOutput)) = result else {
-            Issue.record("expected an unreadable id, got \(result)")
-            return
-        }
+        let reason = "the output of \"cat config\" is not a repository configuration"
+        #expect(result == .skipped(.mirrorUnverified(.unreadableOutput(
+            destinationId: read == .primary ? T.primaryId : mirror.id,
+            reason: read == .remote ? "on the maintenance host, " + reason : reason
+        ))))
+        #expect(env.fake.script.isEmpty)
         Self.expectNothingPruned(env)
     }
 

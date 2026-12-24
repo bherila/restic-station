@@ -64,7 +64,9 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         // A second load of the now-current file is not a migration and
         // must not replace (or re-arm) the record.
-        let acknowledged = try #require(try state.acknowledgeConfigMigration(at: Date(timeIntervalSince1970: 1)))
+        let acknowledged = try #require(try state.acknowledgeConfigMigration(
+            forFileAt: AppConfig.baselineVersion, at: Date(timeIntervalSince1970: 1)
+        ))
         _ = try store.load()
         #expect(state.readConfigMigration() == acknowledged)
         #expect(state.readConfigMigration()?.needsAcknowledgement == false)

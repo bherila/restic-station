@@ -148,6 +148,9 @@ public enum CLIErrorCode: String, Sendable, Codable, CaseIterable, Equatable {
     /// human-facing message has always said ("try again"). Reporting it as
     /// `restic_failed` told an agent the opposite of what the same failure
     /// told a person.
+    ///
+    /// Also `config upgrade` when another process stayed in the way of the
+    /// rewrite, which clears on its own in the same way.
     case operationTimedOut = "operation_timed_out"
     /// A destructive-preview capability passed its bounded lifetime. A new
     /// read-only preview is required before anything can be changed.

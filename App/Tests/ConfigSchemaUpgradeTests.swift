@@ -165,6 +165,12 @@ struct ConfigSchemaUpgradeTests {
 
         #expect(model.unacknowledgedConfigMigration?.fromVersion == 4)
         #expect(model.unacknowledgedConfigMigration?.toVersion == 5)
+
+        model.acknowledgeConfigMigration()
+        #expect(model.unacknowledgedConfigMigration == nil)
+        let acknowledged = try #require(StateStore(paths: paths).readConfigMigration())
+        #expect(!acknowledged.needsAcknowledgement)
+        #expect(acknowledged.toVersion == 5, "the version the banner named, not the stored one")
     }
 
     @Test("the offer only exists for an older schema")
