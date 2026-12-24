@@ -399,6 +399,7 @@ adding another layer of revalidation.
    observed in this run — a terminal successful purge child, or a plan proven
    to have nothing to rewrite because the repository was observed empty during
    the all-destination planning pass (the case at the end of this section).
+   An empty `snapshots` listing alone is not that observation.
    It is never inferred from historical run records, and a lost one is left to
    heal by re-running rather than reconstructed.
 4. **Evidence is bound to the thing that consumes it.** Schedule-state reads,
@@ -412,8 +413,10 @@ each other, refuse or repeat work rather than widening what a destructive
 command may touch.
 
 **Attribution** decides which snapshots a purge is allowed to touch, and is
-therefore normative. A repository-wide `snapshots --json` listing is filtered
-in Swift; a snapshot is attributed to the set when **both** hold:
+therefore normative. A `snapshots --json` listing is filtered in Swift. It
+covers the whole repository unless the destination sets `RESTIC_HOST`, which
+limits it, and so the purge, to that host (`docs/restic-cli.md` §snapshots). A
+listed snapshot is attributed to the set when **both** hold:
 
 - every path in the snapshot is a member of the set's source union — the
   shared `sources` plus every machine override's `sources`, since an override
@@ -421,7 +424,7 @@ in Swift; a snapshot is attributed to the set when **both** hold:
 - the snapshot's hostname matches the local machine identity or one of the
   set's `machines` keys, compared after `MachineIdentity.slugify`.
 
-Everything else is *unattributed* and is listed as such in the preview rather
+Every other listed snapshot is *unattributed* and is shown as such in the preview rather
 than silently skipped. Two consequences are deliberate:
 
 - The machine running the purge is **always** in the hostname set, whether or
@@ -448,9 +451,26 @@ repository has nothing to rewrite. A plan that matched nothing while snapshots
 *were* declined instead fails the complete apply during its all-destination
 read-only planning pass, before token consumption or any rewrite/copy launch:
 that combination is evidence attribution is wrong, and recording the patterns
-as applied would create a false success-shaped outcome. A removed pattern
-stays recorded as history, but only currently configured patterns are
-revalidated.
+as applied would create a false success-shaped outcome.
+
+A plan that listed no snapshot at all proves nothing by itself: `RESTIC_HOST`
+may hide every snapshot, and before restic 0.20 `snapshots` leaves out the ones
+it cannot read. So the repository is read once more without the variable, and
+its snapshot files are listed by name (`list snapshots`). It counts as empty
+only when both are empty (#242). Otherwise nothing is recorded:
+
+- **Unreadable snapshots, or no usable answer:** the purge fails, and like any
+  failed purge it skips that destination's copy.
+- **Hidden snapshots, in a backup run:** the purge stays due, a warning says so,
+  and the run goes on to the copy. Refusing would be permanent for a machine
+  that joins a shared mirror with `RESTIC_HOST` set: none of its snapshots are
+  there until that copy. The copy obeys the same variable, so it cannot put
+  rewritten snapshots next to hidden ones of the same host.
+- **Hidden snapshots, in `purge apply`:** refused in the planning pass, with the
+  token unspent.
+
+A removed pattern stays recorded as history, but only currently configured
+patterns are revalidated.
 
 Both manual and scheduled apply narrow each destination to the preview
 patterns absent from its watermark, read beneath the held schedule-state

@@ -1244,6 +1244,34 @@ CLEAR
         *) fail "$step" "the watermark was not re-established by the healing tick: $healed" ;;
     esac
 
+    # --- a mirror whose snapshots RESTIC_HOST hides (#242) -----------------
+    # restic lists none, which is not an empty repository: the new rule must
+    # stay due there, and be applied once the snapshots are visible again.
+    local seen
+    jq --arg id "$SECONDARY_DEST_ID" --arg host "nobody" \
+        '.sets[0].purgeExcludes += ["*/hidden-rule/*"]
+         | (.sets[0].destinations[] | select((.id | ascii_downcase) == ($id | ascii_downcase)) | .nonSecretEnv.RESTIC_HOST) = $host' \
+        "$DATA_DIR/config.json" > "$WORK/config-hidden.json" || fail "$step" "could not hide the mirror's snapshots"
+    cp "$DATA_DIR/config.json" "$WORK/config-visible.json"
+    cp "$WORK/config-hidden.json" "$DATA_DIR/config.json"
+    for seen in hidden visible; do
+        if [[ "$seen" == visible ]]; then
+            jq --argjson rules "$(jq '.sets[0].purgeExcludes' "$WORK/config-hidden.json")" \
+                '.sets[0].purgeExcludes = $rules' "$WORK/config-visible.json" > "$DATA_DIR/config.json"
+        fi
+        mutate_source
+        run_backup
+        [[ $BACKUP_RC -eq 0 ]] || fail "$step" "run-set with the mirror's snapshots $seen exited $BACKUP_RC: $BACKUP_OUT"
+        healed="$(jq -r --arg s "$SET_ID" --arg d "$SECONDARY_DEST_ID" \
+            '.sets[$s].appliedPurgeExcludes | to_entries | map(select((.key | tostring | ascii_downcase) == ($d | ascii_downcase))) | tostring' \
+            "$DATA_DIR/state/schedule-state.json")"
+        case "$seen:$healed" in
+            hidden:*hidden-rule*) fail "$step" "a purge the mirror never had was recorded as applied: $healed" ;;
+            visible:*hidden-rule*) : ;;
+            visible:*) fail "$step" "the purge was not applied once the snapshots were visible: $healed" ;;
+        esac
+    done
+
     jq 'del(.sets[].destinations[].nonSecretEnv.RESTIC_HOST)' "$DATA_DIR/config.json" > "$WORK/config-no-host.json" \
         || fail "$step" "could not remove RESTIC_HOST from the config"
     cp "$WORK/config-no-host.json" "$DATA_DIR/config.json"
