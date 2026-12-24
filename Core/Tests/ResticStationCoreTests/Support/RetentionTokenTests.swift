@@ -285,7 +285,7 @@ struct RetentionTokenTests {
         ) -> [RetentionAuthorizedDestination] {
             [Self.destination(primary, primary: true, repository: repository, keep: keep, remove: remove)]
         }
-        let limit = ResticCommand.maximumForgetSnapshotIDs
+        let limit = ResticCommand.maximumSnapshotIDs
         let tooMany = (0...limit).map { number -> String in
             let hex = String(number, radix: 16)
             return "f" + String(repeating: "0", count: 63 - hex.count) + hex

@@ -2091,7 +2091,8 @@ struct BackupEngineTests {
             script: [],
             reachableSecondaries: [true],
             onSpawn: { argv in
-                guard argv.first == Self.resticPath, let paths = paths.value else { return }
+                guard argv.first == Self.resticPath, !argv.contains("--no-lock"),
+                      let paths = paths.value else { return }
                 let state = StateStore(paths: paths).readCurrentRun(setId: Self.setId)
                 statesBox.lock.lock()
                 statesBox.states.append((argv, state))

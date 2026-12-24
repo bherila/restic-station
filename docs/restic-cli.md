@@ -159,7 +159,7 @@ Exit codes: 0 when restic finished (exit 3, some files unreadable, is still 0 wi
 ```
 restic -r <secondaryRepo> copy --from-repo <primaryRepo> [<snapshotID>...]
 ```
-Direction: **`-r` is the DESTINATION, `--from-repo` is the SOURCE.** Env: destination password via `RESTIC_PASSWORD_COMMAND`, source via `RESTIC_FROM_PASSWORD_COMMAND`. With active `purgeExcludes`, scheduled mirroring always supplies the exact resulting snapshot ids from the primary purge's complete launch-generation mapping. A snapshot created after that purge process starts is therefore not copied under stale purge authority. With no purge rules, no snapshot IDs means copy all snapshots not yet present (restic matches on `original` *and* on content; see §Matching a mirror's snapshots to its primary's). `copy` has **no `--json`** in 0.18 — output is human text (`copy.txt`):
+Direction: **`-r` is the DESTINATION, `--from-repo` is the SOURCE.** Env: destination password via `RESTIC_PASSWORD_COMMAND`, source via `RESTIC_FROM_PASSWORD_COMMAND`. With active `purgeExcludes`, scheduled mirroring always supplies the exact resulting snapshot ids from the primary purge's complete launch-generation mapping. A snapshot created after that purge process starts is therefore not copied under stale purge authority. Otherwise no snapshot IDs are given, which means copy all snapshots not yet present, unless that would duplicate some (§Copying after a purge). `copy` has **no `--json`** in 0.18 — output is human text (`copy.txt`):
 ```
 snapshot e9ffc5cb of [/Users/user/example/src] at 2026-07-26 16:57:04…
   copy started, this may take a while...
@@ -202,11 +202,32 @@ Restic Station prunes a mirror outside a backup run (`maintenance prune`) only w
 | `tag` | yes | kept if set, otherwise the old id | same | `tags` change |
 | `rewrite --exclude … --forget` | yes | the id it replaced, even if `original` was set | changes when a file was excluded | same |
 
-So `original` cannot be the test. A mirror that still holds the unpurged copy shares its `original` with the primary's rewritten snapshot while the contents differ, and a primary and mirror purged separately hold equal content under unrelated `original`s. (In that second case the next `copy` also adds a second snapshot with the same content to the mirror, because the `original`s differ. `forget --keep-last N` counts both, so the mirror then keeps fewer distinct snapshots than the primary, until enough new backups have pushed the duplicates out of its newest N. Seen with 0.17.0, 0.19.1 and 0.20.0.)
+So `original` cannot be the test. A mirror that still holds the unpurged copy shares its `original` with the primary's rewritten snapshot while the contents differ, and a primary and mirror purged separately hold equal content under unrelated `original`s. (In that second case the next `copy` also adds a second snapshot with the same content to the mirror, because the `original`s differ. See §Copying after a purge.)
 
 Two snapshots are counterparts when all of `tree`, `time` (restic's exact string), `hostname`, `username`, `uid`, `gid`, `paths`, `excludes` and `tags` are equal. Those are the fields restic's own `copy` compares, `paths` and `tags` in any order. `tree` is a SHA-256 over the whole snapshot's names, attributes and content chunks; `copy` moves chunks verbatim and writes the snapshot last, so an equal `tree` means the mirror received that content. The mirror may hold more: older snapshots, or both forms of a rewritten one.
 
 The comparison also requires two different repository ids (`cat config`) and at least one primary snapshot, because without them it is true of any mirror.
+
+### Copying after a purge
+`copy` skips a snapshot only when the mirror holds one with equal content **and** the same origin: the source's `original` (or its id without one) must be the mirror snapshot's `original` or id. A purge rewrites the primary and the mirror separately, so the origins no longer match, and a plain `copy` adds every purged snapshot to the mirror again. `forget --keep-last N` counts both, so the mirror drops snapshots the primary keeps, until new backups have pushed the duplicates out of its newest N. Seen with 0.17.0, 0.19.1 and 0.20.0 (#238).
+
+So before each copy, Restic Station reads both repositories and compares them by the content rule above:
+```
+restic -r <primaryRepo>   snapshots --json --no-lock
+restic -r <secondaryRepo> snapshots --json --no-lock
+```
+| What the mirror holds | Command |
+|---|---|
+| Nothing that `copy` would duplicate | the copy as described in §copy |
+| Something it would duplicate | `copy … <id>...` with only the requested snapshots the mirror lacks |
+| The same, and it lacks nothing | `copy … <id>` with one snapshot restic will skip, because no id means all |
+| The same, and restic would skip none | no copy; the run is recorded as failed and the next backup, which is new to the mirror, copies normally |
+
+- Naming ids turns off the `RESTIC_HOST` filter, so Restic Station applies it to the ids itself. The two reads run without it.
+- If either answer fails, is cut short or cannot be parsed, or more than 8,000 snapshots would have to be named, the copy is recorded as failed without running, which also withholds that mirror's retention. Falling back to a plain copy could cause the loss this prevents.
+- `--no-lock`, because nothing is deleted on this evidence, and a stale lock is for the copy's own `unlock` and retry to clear.
+- A snapshot removed from the primary after the reads is ignored by `copy` before 0.20 and fails it from 0.20.
+- Nothing is removed from the mirror. Duplicates made by earlier versions are recognised by `copy` and age out as before.
 
 ### rewrite
 ```

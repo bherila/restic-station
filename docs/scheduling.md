@@ -335,7 +335,7 @@ away from the peer by `machines` is reachable by the peer's *snapshots* but not
 by its *purge*. Host A applies rule R everywhere it owns and satisfies its
 watermark. Peer B, still stale, writes matching snapshot S to the shared
 primary. A's next run has no pending patterns, so its copy is unbounded —
-plain `restic copy --from-repo`, no explicit ids — and ferries S to A's mirror
+it takes every primary snapshot the mirror lacks — and ferries S to A's mirror
 M. B then upgrades and rewrites S on the primary, but B has M disabled and
 never purges it; A will not either, because its watermark records R as applied
 and manual apply narrows by that same watermark and refuses a token with no
@@ -364,7 +364,10 @@ The fixed order is:
 4. resolve the purge outputs to exact full primary snapshot ids and use those
    as bounded copy operands; because no cross-repository transaction can
    exclude a later primary commit, a bounded copy never advances mirror
-   freshness and never authorizes mirror retention;
+   freshness and never authorizes mirror retention. Snapshots the mirror
+   already holds from its own purge are left out, in this and every later
+   copy, because restic would copy them again
+   (`docs/restic-cli.md` §Copying after a purge);
 5. run primary retention last only for an unbounded copy generation. A bounded
    generation withholds retention on both mirrors and the primary because a
    peer snapshot omitted from copy must remain recoverable at the source.
@@ -484,7 +487,7 @@ the separate attribution query and `rewrite --forget` spawn. The remaining
 cross-host race is contained by the terminal rewrite metadata: it maps every
 full snapshot id in the launch-time repository generation to its resulting
 short id, including identity mappings for legitimate no-ops and unattributed
-snapshots. Scheduled `copy` passes exactly those result ids as operands. A
+snapshots. Scheduled `copy` passes only those result ids as operands. A
 snapshot created after the launch observation is absent from the copy argv. It
 carries the forward excludes if this host wrote it, and is a peer's snapshot
 otherwise — see the multi-host disposition above. Before copying, Restic Station resolves each output

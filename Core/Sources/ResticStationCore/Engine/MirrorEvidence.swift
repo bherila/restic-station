@@ -15,11 +15,11 @@ public enum MirrorRefusal: Equatable, Sendable {
     /// the same from here, and the next backup run that copies to the mirror
     /// normally clears both.
     ///
-    /// Not always at once. After a purge, `copy` adds a second copy of every
-    /// snapshot that was purged separately on the mirror, and
-    /// `forget --keep-last N` counts both, so the mirror keeps fewer
-    /// distinct snapshots than the primary until enough new backups have
-    /// pushed the duplicates out of the newest N.
+    /// Not always at once. After a purge, versions before #238 copied every
+    /// snapshot that was purged separately to the mirror a second time, and
+    /// `forget --keep-last N` counts both. Such a mirror keeps fewer distinct
+    /// snapshots than the primary until enough new backups have pushed the
+    /// duplicates out of the newest N.
     case behind(missing: Int, total: Int)
     /// The primary listed no snapshots. "Every primary snapshot is on the
     /// mirror" is then true of any mirror at all, so it proves nothing.
@@ -140,20 +140,25 @@ struct SnapshotRecord: Decodable, Equatable, Sendable {
     }
 
     let id: String
+    /// The id this snapshot was made from. Only for predicting what `copy`
+    /// will recognise (``MirrorCopySelection``), never as proof of content.
+    let original: String?
     let content: Content
 
     private enum CodingKeys: String, CodingKey {
-        case id, tree, time, hostname, username, uid, gid, paths, excludes, tags
+        case id, original, tree, time, hostname, username, uid, gid, paths, excludes, tags
     }
 
-    init(id: String, content: Content) {
+    init(id: String, original: String? = nil, content: Content) {
         self.id = id
+        self.original = original
         self.content = content
     }
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try Self.hash(container, .id)
+        original = try container.decodeIfPresent(String.self, forKey: .original)
         content = Content(
             tree: try Self.hash(container, .tree),
             time: try container.decode(String.self, forKey: .time),
@@ -178,5 +183,75 @@ struct SnapshotRecord: Decodable, Equatable, Sendable {
             )
         }
         return value
+    }
+}
+
+// MARK: - What to copy to a mirror (#238)
+
+/// Which snapshots a `restic copy` to a mirror should name.
+///
+/// `copy` skips a snapshot only when the mirror holds the same content *and*
+/// the two agree on where it came from (`original`, or the id without one). A
+/// purge rewrites the primary and the mirror separately, which breaks the
+/// second half, so a plain `copy` then adds every purged snapshot to the
+/// mirror again. `forget --keep-last N` counts both, and the mirror drops
+/// snapshots the primary keeps.
+enum MirrorCopySelection: Equatable, Sendable {
+    /// Nothing would be duplicated: copy as asked.
+    case asRequested
+    /// Name exactly these; `held` more are already on the mirror.
+    case only([String], held: Int)
+    /// The mirror holds everything, and `copy` would recognise none of it,
+    /// so there is no id that could be named without duplicating it.
+    case nothingToName
+
+    /// - Parameters:
+    ///   - requested: the ids `copy` was to be given; empty for all.
+    ///   - host: `RESTIC_HOST` as `copy` will see it. It limits a copy of
+    ///     all snapshots, and has no effect once ids are named.
+    init(requested: [String], host: String?, primary: [SnapshotRecord], mirror: [SnapshotRecord]) {
+        let candidates: [SnapshotRecord]
+        /// Requested, but no longer listed: still named, so that restic
+        /// answers for them as it always did.
+        let unlisted: [String]
+        if requested.isEmpty {
+            candidates = primary.filter { host == nil || $0.content.hostname == host }
+            unlisted = []
+        } else {
+            let wanted = Set(requested)
+            candidates = primary.filter { wanted.contains($0.id) }
+            let listed = Set(candidates.map(\.id))
+            unlisted = requested.filter { !listed.contains($0) }
+        }
+
+        let onMirror = Dictionary(grouping: mirror, by: \.content)
+        var missing: [String] = []
+        var recognised: [String] = []
+        var unrecognised = 0
+        for snapshot in candidates {
+            guard let same = onMirror[snapshot.content] else {
+                missing.append(snapshot.id)
+                continue
+            }
+            let origin = snapshot.original ?? snapshot.id
+            if same.contains(where: { $0.id == origin || $0.original == origin }) {
+                recognised.append(snapshot.id)
+            } else {
+                unrecognised += 1
+            }
+        }
+
+        guard unrecognised > 0 else {
+            self = .asRequested
+            return
+        }
+        // Without any id `copy` takes every snapshot, so with nothing to
+        // copy it is given one that it will skip.
+        let named = missing + unlisted
+        if named.isEmpty {
+            self = recognised.last.map { .only([$0], held: candidates.count - 1) } ?? .nothingToName
+        } else {
+            self = .only(named, held: candidates.count - missing.count)
+        }
     }
 }

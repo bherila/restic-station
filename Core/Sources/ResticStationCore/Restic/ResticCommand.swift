@@ -165,8 +165,11 @@ public struct ResticCommand: Equatable, Sendable {
     // MARK: - Read-only queries
 
     /// `restic -r <repo> snapshots --json`
-    public static func snapshots(repo: String) -> ResticCommand {
-        ResticCommand(argv: ["-r", repo, "snapshots", "--json"], repoURL: repo)
+    ///
+    /// - Parameter noLock: as for ``listSnapshotIDs(repo:noLock:)``. Never for
+    ///   deciding what may be deleted.
+    public static func snapshots(repo: String, noLock: Bool = false) -> ResticCommand {
+        ResticCommand(argv: ["-r", repo, "snapshots", "--json"] + (noLock ? ["--no-lock"] : []), repoURL: repo)
     }
 
     /// `restic -r <repo> list snapshots`: every snapshot id in storage, one
@@ -313,17 +316,17 @@ public struct ResticCommand: Equatable, Sendable {
         return ResticCommand(argv: argv, repoURL: repo)
     }
 
-    /// Most ids one `forget` by id may name: 65 bytes each, so about 520 KB.
+    /// Most ids one `forget` or `copy` may name: 65 bytes each, so about 520 KB.
     /// macOS allows 1 MB for the arguments and the environment together.
-    static let maximumForgetSnapshotIDs = 8_000
+    static let maximumSnapshotIDs = 8_000
 
     /// Why `snapshotIDs` may not be given to `forget`, or `nil`. An empty
     /// list is refused because restic would then look for a policy; a short
     /// id because restic treats it as a selector, not an identity.
     static func forgetSnapshotsProblem(_ snapshotIDs: [String]) -> String? {
         if snapshotIDs.isEmpty { return "no snapshot is named" }
-        if snapshotIDs.count > maximumForgetSnapshotIDs {
-            return "\(snapshotIDs.count) snapshots are more than the \(maximumForgetSnapshotIDs) one request may remove"
+        if snapshotIDs.count > maximumSnapshotIDs {
+            return "\(snapshotIDs.count) snapshots are more than the \(maximumSnapshotIDs) one request may remove"
         }
         if !snapshotIDs.allSatisfy(BackupEngine.isCompleteSnapshotID) { return "a snapshot id is not complete" }
         if Set(snapshotIDs).count != snapshotIDs.count { return "a snapshot is named twice" }
