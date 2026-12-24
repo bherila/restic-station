@@ -43,6 +43,23 @@ written only to SSH stdin and remote restic reads it with `-p /dev/stdin`. If
 SSH or remote restic is unavailable, prune fails; it never falls back to a
 local network prune. Rewrite remains local.
 
+`sshTarget` and `remoteRepoPath` are settings of their own, separate from the
+destination's URL, so they can reach a different repository: a typo, or an old
+copy that opens with the same password. A **mirror** is pruned only after it was
+compared with its primary (§Matching a mirror's snapshots to its primary's), and
+that comparison reads the destination's URL. Before both the preview and the
+real prune, the helper therefore runs, with the same SSH options and the
+password on stdin:
+```
+<remote restic> -r <remote path> -p /dev/stdin cat config
+```
+The id must equal the one just compared; a different id, or no readable answer
+within 30 seconds, refuses. The read and the prune are two SSH sessions, so a
+repository replaced on the host between them is not detected. A **primary**
+claims nothing about another repository and needs only its password, so its
+remote path is not checked: a wrong one reclaims space in the wrong repository,
+where it can still remove only data that no snapshot references.
+
 SSH options, and why each is there:
 
 | Option | Reason |
@@ -164,6 +181,8 @@ restic -r <repo> list snapshots
 ```
 One complete id per line, no JSON. Any difference between the two refuses.
 
+`snapshots` also takes a default `--host` filter from `RESTIC_HOST`, which `list snapshots` ignores. A destination may set that variable, so reads that need every snapshot run without it. (An empty `--host` is no substitute: 0.17.0 then matches nothing.)
+
 ### Matching a mirror's snapshots to its primary's
 Restic Station prunes a mirror outside a backup run (`maintenance prune`) only when every primary snapshot has a counterpart on the mirror (#111). Checked against restic 0.19.1:
 
@@ -174,7 +193,7 @@ Restic Station prunes a mirror outside a backup run (`maintenance prune`) only w
 | `tag` | yes | kept if set, otherwise the old id | same | `tags` change |
 | `rewrite --exclude … --forget` | yes | the id it replaced, even if `original` was set | changes when a file was excluded | same |
 
-So `original` cannot be the test. A mirror that still holds the unpurged copy shares its `original` with the primary's rewritten snapshot while the contents differ, and a primary and mirror purged separately hold equal content under unrelated `original`s. (In that second case the next `copy` also adds a second snapshot with the same content to the mirror.)
+So `original` cannot be the test. A mirror that still holds the unpurged copy shares its `original` with the primary's rewritten snapshot while the contents differ, and a primary and mirror purged separately hold equal content under unrelated `original`s. (In that second case the next `copy` also adds a second snapshot with the same content to the mirror, because the `original`s differ. `forget --keep-last N` counts both, so the mirror then keeps fewer distinct snapshots than the primary, until enough new backups have pushed the duplicates out of its newest N. Seen with 0.17.0, 0.19.1 and 0.20.0.)
 
 Two snapshots are counterparts when all of `tree`, `time` (restic's exact string), `hostname`, `username`, `uid`, `gid`, `paths`, `excludes` and `tags` are equal. Those are the fields restic's own `copy` compares, `paths` and `tags` in any order. `tree` is a SHA-256 over the whole snapshot's names, attributes and content chunks; `copy` moves chunks verbatim and writes the snapshot last, so an equal `tree` means the mirror received that content. The mirror may hold more: older snapshots, or both forms of a rewritten one.
 
@@ -241,7 +260,8 @@ and with the same pinned executable, `cat config`, `list snapshots` and
 rule in §Matching a mirror's snapshots to its primary's. So reclaiming a mirror
 needs the **primary's** password and environment and a reachable primary. With
 remote maintenance enabled these reads still run on this machine, over the
-destination's own URL; only the prune runs on the remote host.
+destination's own URL; only the prune runs on the remote host, after a check
+that it is the same repository (§Remote maintenance).
 
 ### ls (lazy directory browsing)
 ```

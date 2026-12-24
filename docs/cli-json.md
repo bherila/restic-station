@@ -515,15 +515,19 @@ run record, or spends the binding:
 - **Shown not to be caught up:** `operation_not_allowed`, exit 1,
   `details.destinationId` is the mirror. The message says how many of the
   primary's snapshots are missing, or that the primary is empty, or that both
-  destinations are one repository. A mirror can be missing snapshots because it
-  missed a copy, or because a cleanup finished on the mirror and then failed
-  before the primary, which always goes last. A backup run that completes,
-  including its copy and cleanup, clears both.
+  destinations report the same repository id, or that the mirror's remote
+  maintenance settings reach a different repository. A mirror can be missing
+  snapshots because it missed a copy, or because a cleanup finished on the
+  mirror and then failed before the primary, which always goes last. The next
+  backup run that copies to it normally clears both. After a purge, with a
+  `keepLast` rule, it can take several successful runs (`restic-cli.md`
+  §Matching a mirror's snapshots to its primary's), so do not retry in a loop.
 - **Could not be established:** the code that failure has everywhere else, and
   `details.destinationId` names the destination that failed, **which can be the
-  primary** rather than the `--dest` you passed: `repository_offline` (exit 3),
-  `repository_locked`, `secret_not_configured`, `secret_store_unusable`,
-  `secret_unavailable`, `cloud_repository_not_hydrated`, `restic_failed`,
+  primary** rather than the `--dest` you passed. The message names it by label
+  too. The codes are `repository_offline` (exit 3), `repository_locked`,
+  `repository_not_initialized`, `secret_rejected`, `secret_not_configured`,
+  `secret_store_unusable`, `secret_unavailable`, `cloud_repository_not_hydrated`, `restic_failed`,
   `restic_not_found`, `operation_timed_out`, or `internal_error` when restic's
   answer is incomplete or unreadable, which includes a damaged snapshot in
   either repository.

@@ -175,6 +175,24 @@ struct MirrorEvidenceTests {
         ) == .behind(missing: 1, total: 1))
     }
 
+    @Test("every other field `restic copy` compares must agree too", arguments: [
+        ("\"hostname\":\"example-machine\"", "\"hostname\":\"other-machine\""),
+        ("\"username\":\"test\"", "\"username\":\"other\""),
+        ("\"username\":\"test\"", "\"username\":\"test\",\"uid\":501"),
+        ("\"username\":\"test\"", "\"username\":\"test\",\"gid\":20"),
+        ("\"paths\":[\"/Users/test/proj\"]", "\"paths\":[\"/Users/test/other\"]"),
+        ("\"username\":\"test\"", "\"username\":\"test\",\"excludes\":[\"*.tmp\"]"),
+    ])
+    func everyFieldMustAgree(field: String, changed: String) throws {
+        let same = Self.snapshot(id: 11, content: 1, original: 1)
+        let different = same.replacingOccurrences(of: field, with: changed)
+        #expect(different != same)
+        #expect(try Self.refusal(primary: [Self.snapshot(id: 1, content: 1)], mirror: [same]) == nil)
+        #expect(try Self.refusal(
+            primary: [Self.snapshot(id: 1, content: 1)], mirror: [different]
+        ) == .behind(missing: 1, total: 1))
+    }
+
     @Test("tag order does not matter, because `restic copy` would not copy the snapshot again")
     func tagOrderIsIgnored() throws {
         #expect(try Self.refusal(
@@ -553,43 +571,243 @@ struct MirrorEvidenceTests {
         Self.expectNothingPruned(env)
     }
 
-    // MARK: - Reclaim: remote maintenance
-
-    @Test("remote maintenance on a mirror passes the same check before ssh is started", arguments: [true, false])
-    func remoteMirrorIsChecked(caughtUp: Bool) async throws {
+    @Test("the evidence is read with the authorized executable, not the configured one")
+    func evidenceUsesTheAuthorizedPath() async throws {
+        let binary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("restic-station-mirror-evidence-\(UUID().uuidString)")
+        try Data("authorized restic".utf8).write(to: binary)
+        defer { try? FileManager.default.removeItem(at: binary) }
         let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
         defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        env.fake.script = try (Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        ) + T.resticCall(["-r", mirror.repoURL, "prune"], dest: mirror.id)).map {
+            FakeProcessRunner.Expectation(
+                argvPrefix: [binary.path] + $0.argvPrefix.dropFirst(), stdoutLines: $0.stdoutLines
+            )
+        }
+
+        let result = await env.engine.runPruneRepository(
+            set: env.set, destination: mirror, resticExecutablePath: binary.path
+        )
+
+        #expect(result == .completed(.success))
+        #expect(env.fake.script.isEmpty)
+    }
+
+    /// Two S3 repositories use the same variable names. Reading one side with
+    /// the other's credentials would at best fail and at worst read another
+    /// account's repository.
+    @Test("each repository is read with its own credentials, the mirror's as the caller supplied them")
+    func credentialsStayWithTheirRepository() async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let key = "AWS_SECRET_ACCESS_KEY"
+        env.secrets.store(secretEnv: [key: "primary"], for: T.primaryId)
+        env.secrets.store(secretEnv: [key: "mirror-now-in-the-store"], for: env.secondaries[0].id)
+        var set = env.set
+        set.destinations[0].nonSecretEnv = ["AWS_DEFAULT_REGION": "primary", "RESTIC_HOST": "one-machine"]
+        set.destinations[1].nonSecretEnv = ["AWS_DEFAULT_REGION": "mirror", "RESTIC_HOST": "one-machine"]
+        let mirror = set.destinations[1]
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        ) + T.resticCall(["-r", mirror.repoURL, "prune"], dest: mirror.id)
+
+        let result = await env.engine.runPruneRepository(
+            set: set, destination: mirror, destinationSecretEnv: [key: "mirror-authorized"]
+        )
+
+        #expect(result == .completed(.success))
+        let environments = env.fake.invocations.map { $0.env ?? [:] }
+        #expect(environments.map { $0[key] }
+            == Array(repeating: "primary", count: 3) + Array(repeating: "mirror-authorized", count: 4))
+        #expect(environments.map { $0["AWS_DEFAULT_REGION"] }
+            == Array(repeating: "primary", count: 3) + Array(repeating: "mirror", count: 4))
+        // restic would list only that machine's snapshots.
+        #expect(environments.prefix(6).allSatisfy { $0["RESTIC_HOST"] == nil })
+    }
+
+    @Test("a repository id that is not a complete hash refuses", arguments: [true, false])
+    func incompleteRepositoryIdRefuses(inPrimary: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        env.fake.script = try Self.reads(
+            env.primary, repositoryId: inPrimary ? "abc" : T.repositoryId, listing: Self.two
+        ) + Self.reads(
+            env.secondaries[0], repositoryId: inPrimary ? Self.mirrorRepositoryId : "abc", listing: Self.mirrorOfTwo
+        )
+
+        let result = await env.engine.runPruneRepository(set: env.set, destination: env.secondaries[0])
+
+        guard case .skipped(.mirrorUnverified(.unreadableOutput(let destinationId, _))) = result else {
+            Issue.record("expected an unreadable id, got \(result)")
+            return
+        }
+        #expect(destinationId == (inPrimary ? T.primaryId : env.secondaries[0].id))
+        Self.expectNothingPruned(env)
+    }
+
+    // MARK: - Reclaim: remote maintenance
+
+    /// A mirror pruned over ssh, at `remoteRepoPath` when that is set.
+    private static func remoteMirror(_ env: T.Env, remoteRepoPath: String? = nil) -> (set: BackupSet, mirror: Destination) {
         var mirror = env.secondaries[0]
         mirror.repoURL = "sftp:backup@example:/srv/repo"
-        mirror.remoteMaintenance = RemoteMaintenance(enabled: true, remoteResticPath: "/opt/restic")
+        mirror.remoteMaintenance = RemoteMaintenance(
+            enabled: true, remoteRepoPath: remoteRepoPath, remoteResticPath: "/opt/restic"
+        )
         var set = env.set
         set.destinations[1] = mirror
+        return (set, mirror)
+    }
+
+    private static let remoteVersion = FakeProcessRunner.Expectation(
+        argvPrefix: RemoteResticCommand.version(sshTarget: "backup@example", resticPath: "/opt/restic").argv,
+        stdoutLines: ["{\"version\":\"0.19.1\"}"]
+    )
+
+    private static func remoteIdentity(
+        _ path: String = "/srv/repo",
+        stdoutLines: [String] = ["{\"version\":2,\"id\":\"\(mirrorRepositoryId)\",\"chunker_polynomial\":\"3e\"}"],
+        exitCode: Int32 = 0,
+        failure: ProcessRunnerError? = nil,
+        outputComplete: Bool = true
+    ) -> FakeProcessRunner.Expectation {
+        .init(
+            argvPrefix: RemoteResticCommand.catConfig(
+                sshTarget: "backup@example", resticPath: "/opt/restic", repoPath: path
+            ).passwordStdinArgv,
+            stdoutLines: stdoutLines, exitCode: exitCode, failure: failure, outputComplete: outputComplete
+        )
+    }
+
+    private static func remotePrune(dryRun: Bool) -> FakeProcessRunner.Expectation {
+        .init(argvPrefix: RemoteResticCommand(
+            sshTarget: "backup@example", resticPath: "/opt/restic", repoPath: "/srv/repo", dryRun: dryRun
+        ).passwordStdinArgv)
+    }
+
+    @Test("remote maintenance on a mirror passes the same check before ssh is started", arguments: [true, false])
+    func remoteMirrorIsChecked(dryRun: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let (set, mirror) = Self.remoteMirror(env)
+        func ssh() -> [(argv: [String], env: [String: String]?, stdin: Data?)] {
+            env.fake.invocations.filter { $0.argv.first == "/usr/bin/ssh" }
+        }
+
         env.fake.script = try Self.proof(
-            primary: env.primary, mirror: mirror,
-            primaryListing: Self.two, mirrorListing: caughtUp ? Self.mirrorOfTwo : Self.mirrorOfOne
-        ) + (caughtUp ? [
-            .init(
-                argvPrefix: RemoteResticCommand.version(sshTarget: "backup@example", resticPath: "/opt/restic").argv,
-                stdoutLines: ["{\"version\":\"0.19.1\"}"]
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfOne
+        )
+        #expect(await env.engine.runPruneRepository(set: set, destination: mirror, dryRun: dryRun)
+            == .skipped(.staleMirror(.behind(missing: 1, total: 2))))
+        #expect(ssh().isEmpty)
+        Self.expectNothingPruned(env)
+
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        ) + [Self.remoteVersion, Self.remoteIdentity(), Self.remotePrune(dryRun: dryRun)]
+        #expect(await env.engine.runPruneRepository(set: set, destination: mirror, dryRun: dryRun)
+            == .completed(.success))
+        #expect(env.fake.script.isEmpty)
+        #expect(ssh().map(\.stdin) == [nil, Data("repo-password\n".utf8), Data("repo-password\n".utf8)])
+        #expect(!env.fake.invocations.contains { $0.argv.contains { $0.contains("repo-password") } })
+        // The identity read holds the set lock, so it must be bounded; a
+        // prune must not be.
+        #expect(env.fake.timeouts.suffix(2) == [30, nil])
+        #expect(!env.resticArgvs.contains { $0.contains("prune") }, "no local fallback")
+    }
+
+    /// `remoteRepoPath` is its own setting. An old copy of the repository
+    /// opens with the same password, so only its id tells it apart.
+    @Test("remote maintenance that reaches another repository refuses", arguments: [true, false])
+    func remoteRepositoryMustBeTheOneCompared(dryRun: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let (set, mirror) = Self.remoteMirror(env, remoteRepoPath: "/srv/old-copy")
+        let other = String(repeating: "c", count: 64)
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        ) + [Self.remoteVersion, Self.remoteIdentity("/srv/old-copy", stdoutLines: ["{\"version\":2,\"id\":\"\(other)\"}"])]
+        let fingerprint = mirror.pruneConfirmationFingerprint(secretEnv: [:])
+        let token = try PreviewTokenStore(paths: env.paths).issueMaintenancePrune(
+            machineId: env.machineId, setId: set.id, destinationId: mirror.id,
+            effectiveDestinationFingerprint: fingerprint
+        )
+
+        let result = await env.engine.runPruneRepository(
+            set: set, destination: mirror,
+            authorization: dryRun ? nil : MaintenancePruneAuthorization(
+                token: token, machineId: env.machineId, effectiveDestinationFingerprint: fingerprint
             ),
-            .init(argvPrefix: RemoteResticCommand(
-                sshTarget: "backup@example", resticPath: "/opt/restic", repoPath: "/srv/repo", dryRun: false,
-                password: "repo-password"
-            ).argv),
-        ] : [])
+            dryRun: dryRun
+        )
+
+        #expect(result == .skipped(.staleMirror(.remoteRepositoryDiffers)))
+        #expect(env.fake.script.isEmpty)
+        #expect(!env.fake.invocations.contains { $0.argv.contains("'prune'") }, "not even the dry-run prune")
+        Self.expectNothingPruned(env)
+        #expect(try PreviewTokenStore(paths: env.paths).token(token).value == token, "the binding is not spent")
+    }
+
+    @Test("a remote repository that cannot be identified refuses", arguments: [
+        "wrong password", "no repository", "ssh failed", "locked", "garbage", "short id", "cut", "blank", "timeout",
+    ])
+    func unidentifiedRemoteRepositoryRefuses(fault: String) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let (set, mirror) = Self.remoteMirror(env)
+        let (identity, code): (FakeProcessRunner.Expectation, CLIErrorCode) = switch fault {
+        case "wrong password": (Self.remoteIdentity(stdoutLines: [], exitCode: 12), .resticFailed)
+        case "no repository": (Self.remoteIdentity(stdoutLines: [], exitCode: 10), .resticFailed)
+        case "ssh failed": (Self.remoteIdentity(stdoutLines: [], exitCode: 255), .resticFailed)
+        case "locked": (Self.remoteIdentity(stdoutLines: [], exitCode: 11), .repositoryLocked)
+        case "garbage": (Self.remoteIdentity(stdoutLines: ["Welcome to example"]), .internalError)
+        case "short id": (Self.remoteIdentity(stdoutLines: ["{\"version\":2,\"id\":\"bbbb\"}"]), .internalError)
+        case "cut": (Self.remoteIdentity(outputComplete: false), .resticFailed)
+        case "blank": (Self.remoteIdentity(stdoutLines: []), .internalError)
+        default: (Self.remoteIdentity(failure: .timeout), .operationTimedOut)
+        }
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        ) + [Self.remoteVersion, identity]
 
         let result = await env.engine.runPruneRepository(set: set, destination: mirror)
 
-        let ssh = env.fake.invocations.filter { $0.argv.first == "/usr/bin/ssh" }
-        if caughtUp {
-            #expect(result == .completed(.success))
-            #expect(ssh.count == 2)
-            #expect(!env.resticArgvs.contains { $0.contains("prune") }, "no local fallback")
-        } else {
-            #expect(result == .skipped(.staleMirror(.behind(missing: 1, total: 2))))
-            #expect(ssh.isEmpty)
-            Self.expectNothingPruned(env)
+        guard case .skipped(.mirrorUnverified(let error)) = result else {
+            Issue.record("\(fault): expected .mirrorUnverified, got \(result)")
+            return
         }
+        #expect(error.destinationId == mirror.id)
+        #expect(CLIFailure.classifyMirrorCheck(error, set: set, mirror: mirror).code == code)
+        #expect(env.fake.script.isEmpty)
+        Self.expectNothingPruned(env)
+    }
+
+    /// The local reads use the mirror's stored environment even though the
+    /// remote prune does not, so its failure is answered like any other
+    /// secret refusal: before the lock.
+    @Test("a remote mirror's unreadable secret environment refuses before the lock")
+    func remoteMirrorNeedsItsEnvironment() async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let (set, mirror) = Self.remoteMirror(env)
+        env.secrets.failSecretEnv(for: mirror.id, with: .storeUnusable("mode is 0644"))
+        try FileManager.default.createDirectory(at: env.paths.locksDir, withIntermediateDirectories: true)
+        let held = FileLock(path: env.paths.setLockFile(setId: T.setId))
+        #expect(held.acquire() == .acquired)
+        defer { held.release() }
+
+        let result = await env.engine.runPruneRepository(set: set, destination: mirror)
+
+        guard case .skipped(.secretRefused(let attention, _)) = result else {
+            Issue.record("expected the mirror's secret refusal, got \(result)")
+            return
+        }
+        #expect(attention == .secretStoreUnusable)
+        #expect(env.fake.invocations.isEmpty)
+        Self.expectNothingPruned(env)
     }
 
     // MARK: - Contained manual retention
@@ -647,6 +865,30 @@ struct MirrorEvidenceTests {
         Self.expectNothingPruned(env)
     }
 
+    @Test("retention: an empty or unreadable primary refuses with every mirror offline too", arguments: [true, false])
+    func retentionNeedsAReadablePrimaryWithoutMirrors(empty: Bool) async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [false, false])
+        defer { env.cleanUp() }
+        env.fake.script = empty
+            ? try Self.reads(env.primary, repositoryId: T.repositoryId, listing: "[]")
+            : T.resticCall(["-r", env.primary.repoURL, "cat", "config"], dest: T.primaryId, exitCode: 1)
+
+        let outcome = await env.engine.runPruneUnchecked(env.set)
+
+        guard case .operationNotAllowed = outcome else {
+            Issue.record("expected a refusal, got \(outcome)")
+            return
+        }
+        #expect(env.fake.script.isEmpty)
+        Self.expectNothingPruned(env)
+
+        // Readable and not empty: the primary's own retention still runs.
+        env.fake.script = try Self.reads(env.primary, repositoryId: T.repositoryId, listing: Self.one)
+            + Self.forget(env.primary)
+        #expect(await env.engine.runPruneUnchecked(env.set) == .completed(.success))
+        #expect(env.fake.script.isEmpty)
+    }
+
     @Test("retention: a mirror that falls behind after the check stops the request before the primary")
     func retentionReprovesAtThePointOfUse() async throws {
         let env = T.makeEnv(script: [])
@@ -699,7 +941,7 @@ struct MirrorEvidenceTests {
         #expect(refusal == .behind(missing: 1, total: 2))
         let message = refusal.message(mirrorLabel: mirror.label)
         #expect(message.contains("a cleanup may have finished on the mirror but not on the primary"))
-        #expect(message.contains("A backup run that completes, including its copy and cleanup, clears both."))
+        #expect(message.contains("The next backup run that copies to it normally clears this."))
 
         // The primary's own retention has now run as well.
         let primaryAfter = Self.listing([Self.snapshot(id: 2, content: 2)])
@@ -709,24 +951,63 @@ struct MirrorEvidenceTests {
         #expect(await env.engine.runPruneRepository(set: env.set, destination: mirror) == .completed(.success))
     }
 
+    /// Seen with restic 0.17, 0.19.1 and 0.20: after both repositories are
+    /// purged separately, `copy` adds a second copy of each purged snapshot
+    /// to the mirror, and `--keep-last 2` then keeps one snapshot twice.
+    /// Successful runs do not clear that until the duplicates age out, so
+    /// the refusal must not promise that one does.
+    @Test("a mirror whose keep-last counted duplicates reads as behind, and is told it can take several runs")
+    func duplicatesAfterAPurgeReadAsBehind() throws {
+        let refusal = try #require(try Self.refusal(
+            primary: [Self.snapshot(id: 1, content: 1, original: 21), Self.snapshot(id: 2, content: 2, original: 22)],
+            mirror: [Self.snapshot(id: 11, content: 2, original: 32), Self.snapshot(id: 12, content: 2, original: 22)]
+        ))
+
+        #expect(refusal == .behind(missing: 1, total: 2))
+        let message = refusal.message(mirrorLabel: "Shelf")
+        #expect(message.contains("After a purge, with a \"keep last\" rule, it can take several runs."))
+        #expect(CLIFailure.bounded(message) == message, "the advice must survive the message limit")
+    }
+
     // MARK: - Published errors
 
-    @Test("an unverified mirror keeps the failure's code and destination, and says what was refused")
-    func publishedFailure() {
+    /// "Wrong password" beside only the mirror's name would have the user
+    /// replace the mirror's correct one.
+    @Test("an unverified mirror keeps the failure's code, and names the destination at fault", arguments: [true, false])
+    func publishedFailure(primaryFailed: Bool) {
+        func destination(_ id: UUID, _ label: String, isPrimary: Bool) -> Destination {
+            Destination(id: id, label: label, repoURL: "/repos/\(label)", isPrimary: isPrimary)
+        }
+        let mirror = destination(T.secondaryAId, "Shelf", isPrimary: false)
+        let set = BackupSet(
+            id: T.setId, name: "Projects", sources: ["/src"], excludes: [], schedule: .hourly(minute: 0),
+            retention: nil, checkPolicy: nil,
+            destinations: [
+                destination(T.primaryId, "Vault", isPrimary: true), mirror,
+                destination(T.secondaryBId, "Attic", isPrimary: false),
+            ]
+        )
+        let failed = primaryFailed ? T.primaryId : mirror.id
         let cases: [(RepositoryQueryError, CLIErrorCode)] = [
-            (.offline(destinationId: T.primaryId, reason: "volume not mounted"), .repositoryOffline),
-            (.attention(.secretNotConfigured, destinationId: T.primaryId, message: "no password"), .secretNotConfigured),
-            (.secretUnavailable(destinationId: T.primaryId, message: "locked"), .secretUnavailable),
-            (.resticFailed(destinationId: T.primaryId, .repoLocked), .repositoryLocked),
-            (.resticFailed(destinationId: T.primaryId, .fatal(stderrSummary: "boom")), .resticFailed),
-            (.unreadableOutput(destinationId: T.primaryId, reason: "not JSON"), .internalError),
+            (.offline(destinationId: failed, reason: "volume not mounted"), .repositoryOffline),
+            (.attention(.secretNotConfigured, destinationId: failed, message: "no password"), .secretNotConfigured),
+            (.secretUnavailable(destinationId: failed, message: "locked"), .secretUnavailable),
+            (.probeFailed(destinationId: failed, .wrongPassword), .secretRejected),
+            (.resticFailed(destinationId: failed, .wrongPassword), .secretRejected),
+            (.resticFailed(destinationId: failed, .repoDoesNotExist), .repositoryNotInitialized),
+            (.resticFailed(destinationId: failed, .repoLocked), .repositoryLocked),
+            (.resticFailed(destinationId: failed, .fatal(stderrSummary: "boom")), .resticFailed),
+            (.unreadableOutput(destinationId: failed, reason: "not JSON"), .internalError),
         ]
         for (error, code) in cases {
-            let failure = CLIFailure.classifyMirrorCheck(error, setId: T.setId, mirrorLabel: "Shelf")
+            let failure = CLIFailure.classifyMirrorCheck(error, set: set, mirror: mirror)
             #expect(failure.code == code)
-            #expect(failure.details.destinationId == T.primaryId)
+            #expect(failure.details.destinationId == failed)
             #expect(failure.details.setId == T.setId)
             #expect(failure.message.hasPrefix("Could not confirm that mirror \"Shelf\" is caught up"))
+            #expect(failure.message.contains(
+                primaryFailed ? "The problem is with the primary, \"Vault\": " : "The problem is with \"Shelf\": "
+            ))
             #expect(!failure.message.contains("dry run"))
         }
     }

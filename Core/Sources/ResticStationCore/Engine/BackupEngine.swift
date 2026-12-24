@@ -1657,31 +1657,52 @@ public final class BackupEngine: Sendable {
     private func mirrorSkip(
         mirror: Destination,
         primary: Destination?,
+        executableIdentity: String?
+    ) async -> PruneRepositorySkipReason? {
+        switch await mirrorVerdict(mirror: mirror, primary: primary, executableIdentity: executableIdentity) {
+        case .refused(let skip): return skip
+        case .caughtUp: return nil
+        }
+    }
+
+    private enum MirrorVerdict {
+        case refused(PruneRepositorySkipReason)
+        /// The id of the mirror repository that was compared, for a caller
+        /// that prunes it at another address (``remoteRepositorySkip``).
+        case caughtUp(repositoryId: String)
+    }
+
+    /// ``mirrorSkip`` with the identity of what was proven.
+    private func mirrorVerdict(
+        mirror: Destination,
+        primary: Destination?,
         mirrorSecretEnv: [String: String]? = nil,
         executablePath: String? = nil,
         executableIdentity: String?
-    ) async -> PruneRepositorySkipReason? {
-        guard let primary else { return .staleMirror(.noPrimary) }
+    ) async -> MirrorVerdict {
+        guard let primary else { return .refused(.staleMirror(.noPrimary)) }
         do {
             let primaryInvocation = ResticInvocation(
                 destination: primary,
                 resticPathOverride: executablePath,
-                expectedExecutableIdentity: executableIdentity
+                expectedExecutableIdentity: executableIdentity,
+                ignoresHostFilter: true
             )
             let mirrorInvocation = ResticInvocation(
                 destination: mirror,
                 destinationSecretEnv: mirrorSecretEnv,
                 resticPathOverride: executablePath,
-                expectedExecutableIdentity: executableIdentity
+                expectedExecutableIdentity: executableIdentity,
+                ignoresHostFilter: true
             )
             try await readOnlyProbe(primary, expectedExecutableIdentity: executableIdentity)
-            let refusal = RepositoryEvidence.refusal(
-                primary: try await repositoryEvidence(primaryInvocation),
-                mirror: try await repositoryEvidence(mirrorInvocation)
-            )
-            guard let refusal else { return nil }
+            let primaryEvidence = try await repositoryEvidence(primaryInvocation)
+            let mirrorEvidence = try await repositoryEvidence(mirrorInvocation)
+            guard let refusal = RepositoryEvidence.refusal(primary: primaryEvidence, mirror: mirrorEvidence) else {
+                return .caughtUp(repositoryId: mirrorEvidence.repositoryId)
+            }
             logWarning("BackupEngine: \(refusal.message(mirrorLabel: mirror.label))")
-            return .staleMirror(refusal)
+            return .refused(.staleMirror(refusal))
         } catch {
             let queryError = error as? RepositoryQueryError
                 ?? .unreadableOutput(destinationId: primary.id, reason: "\(error)")
@@ -1689,8 +1710,81 @@ public final class BackupEngine: Sendable {
                 "BackupEngine: cannot tell whether mirror \"\(mirror.label)\" is caught up, "
                     + "so it will not be pruned: \(queryError)"
             )
-            return .mirrorUnverified(queryError)
+            return .refused(.mirrorUnverified(queryError))
         }
+    }
+
+    /// Why remote maintenance may not prune `mirror`, or `nil` when the
+    /// repository at the exact ssh target and path the prune will be given
+    /// reports `expectedRepositoryId`.
+    ///
+    /// The evidence was read through the destination's own URL, but
+    /// `sshTarget` and `remoteRepoPath` are separate settings: a typo, or an
+    /// old copy with the same password, would have the prune run on a
+    /// repository nothing was compared with. The id is what binds the two.
+    /// Bounded, because it runs while the set lock is held.
+    private func remoteRepositorySkip(
+        mirror: Destination,
+        operands: (sshTarget: String, repoPath: String, resticPath: String),
+        expectedRepositoryId: String
+    ) async -> PruneRepositorySkipReason? {
+        let failure: RepositoryQueryError
+        do {
+            let outcome = try await restic.runRemoteMaintenance(
+                .catConfig(sshTarget: operands.sshTarget, resticPath: operands.resticPath, repoPath: operands.repoPath),
+                destination: mirror,
+                timeout: Self.remoteIdentityTimeout
+            )
+            guard outcome.status == .success else {
+                if outcome.status == .repoLocked {
+                    return .mirrorUnverified(.resticFailed(destinationId: mirror.id, .repoLocked))
+                }
+                // Not `secret_rejected` or `repository_not_initialized`: the
+                // mirror's own address has just accepted this password, so
+                // the setting to repair is the remote path.
+                return .mirrorUnverified(.resticFailed(destinationId: mirror.id, .fatal(
+                    stderrSummary: "The repository in its remote maintenance settings could not be read over SSH "
+                        + "(exit code \(outcome.exitCode)). Check the SSH target and the remote repository path."
+                )))
+            }
+            guard try Self.repositoryId(outcome) == expectedRepositoryId else {
+                logWarning(
+                    "BackupEngine: remote maintenance for \"\(mirror.label)\" reaches a different repository — "
+                        + "refusing to prune it"
+                )
+                return .staleMirror(.remoteRepositoryDiffers)
+            }
+            return nil
+        } catch let error as RepositoryIdentityError {
+            failure = .unreadableOutput(
+                destinationId: mirror.id, reason: "on the maintenance host, \(error.reason)"
+            )
+        } catch {
+            failure = readOnlyQueryError(error, destination: mirror)
+        }
+        return .mirrorUnverified(failure)
+    }
+
+    /// Longer than ``Reachability/probeTimeout``: ssh alone may take
+    /// `ConnectTimeout`'s 15 seconds.
+    private static let remoteIdentityTimeout: TimeInterval = 30
+
+    private struct RepositoryIdentityError: Error {
+        let reason: String
+    }
+
+    /// The complete repository id in `restic cat config`'s output.
+    private static func repositoryId(_ outcome: ResticOutcome) throws -> String {
+        let id: String
+        do {
+            id = try parseRepositoryConfig(Data(unstructuredStdout(outcome).joined(separator: "\n").utf8)).id
+        } catch {
+            throw RepositoryIdentityError(reason: "could not read the repository's id: \(error)")
+        }
+        guard isCompleteSnapshotID(id) else {
+            throw RepositoryIdentityError(reason: "the repository's id is not a complete restic hash")
+        }
+        return id
     }
 
     /// One repository's id and complete snapshot listing.
@@ -1713,13 +1807,9 @@ public final class BackupEngine: Sendable {
         )
         let repositoryId: String
         do {
-            let document = Self.unstructuredStdout(identity).joined(separator: "\n")
-            repositoryId = try parseRepositoryConfig(Data(document.utf8)).id
-        } catch {
-            throw unreadable("could not read the repository's id: \(error)")
-        }
-        guard Self.isCompleteSnapshotID(repositoryId) else {
-            throw unreadable("the repository's id is not a complete restic hash")
+            repositoryId = try Self.repositoryId(identity)
+        } catch let error as RepositoryIdentityError {
+            throw unreadable(error.reason)
         }
 
         let stored = try await readOnlyQuery(.listSnapshotIDs(repo: repo), invocation: invocation)
@@ -1745,8 +1835,8 @@ public final class BackupEngine: Sendable {
         let unread = storedIDs.subtracting(readIDs).count
         guard unread == 0 else {
             throw unreadable(
-                "restic could not read \(unread) of the repository's \(storedIDs.count) snapshots; "
-                    + "check that repository"
+                "restic could not read \(unread) of the repository's \(storedIDs.count) snapshots. Another "
+                    + "machine may have removed them meanwhile, so try again; if this repeats, check that repository"
             )
         }
         guard readIDs == storedIDs else {
@@ -1886,6 +1976,7 @@ public final class BackupEngine: Sendable {
 
         // Phase 1: judge every mirror before changing any repository.
         var eligible: [Destination] = []
+        var primaryWasRead = false
         for secondary in set.destinations where !secondary.isPrimary {
             do {
                 try await readOnlyProbe(secondary, expectedExecutableIdentity: expectedExecutableIdentity)
@@ -1899,7 +1990,16 @@ public final class BackupEngine: Sendable {
             if let refusal = Self.primaryRefusal(skip, primary: primary, mirror: secondary) {
                 return refusal
             }
+            primaryWasRead = true
             if skip == nil { eligible.append(secondary) }
+        }
+        // With every mirror offline nothing above has read the primary, and
+        // an empty or unreadable one is no less wrong for it.
+        if !primaryWasRead, let mirror = set.destinations.first(where: { !$0.isPrimary }) {
+            let skip = await primarySkip(primary, executableIdentity: expectedExecutableIdentity)
+            if let refusal = Self.primaryRefusal(skip, primary: primary, mirror: mirror) {
+                return refusal
+            }
         }
 
         // Phase 2: the mirrors, each proven again at the point of use.
@@ -1954,6 +2054,25 @@ public final class BackupEngine: Sendable {
         return .completed(Self.worstStatus(statuses))
     }
 
+    /// ``mirrorSkip``'s findings about the primary alone.
+    private func primarySkip(
+        _ primary: Destination,
+        executableIdentity: String?
+    ) async -> PruneRepositorySkipReason? {
+        do {
+            try await readOnlyProbe(primary, expectedExecutableIdentity: executableIdentity)
+            let evidence = try await repositoryEvidence(ResticInvocation(
+                destination: primary, expectedExecutableIdentity: executableIdentity, ignoresHostFilter: true
+            ))
+            return evidence.snapshots.isEmpty ? .staleMirror(.primaryHasNoSnapshots) : nil
+        } catch {
+            return .mirrorUnverified(
+                error as? RepositoryQueryError
+                    ?? .unreadableOutput(destinationId: primary.id, reason: "\(error)")
+            )
+        }
+    }
+
     /// The refusal of the *whole* retention request, when what stopped a
     /// mirror's check is about the primary and so decides every mirror at
     /// once; `nil` when only that mirror is affected.
@@ -1966,6 +2085,9 @@ public final class BackupEngine: Sendable {
         case .staleMirror(let refusal):
             switch refusal {
             case .behind, .sameRepository:
+                return nil
+            // `.remoteRepositoryDiffers` is reclaim's: retention runs locally.
+            case .remoteRepositoryDiffers:
                 return nil
             case .primaryHasNoSnapshots, .noPrimary:
                 return .operationNotAllowed(reason: refusal.message(mirrorLabel: mirror.label))
@@ -2085,9 +2207,10 @@ public final class BackupEngine: Sendable {
 
         // Read only while the set lock is held: a backup on this machine can
         // advance the primary and leave a mirror behind.
-        func mirrorRefusal() async -> PruneRepositorySkipReason? {
+        // `nil` for a primary, which is compared with nothing.
+        func provenMirror() async -> MirrorVerdict? {
             guard isMirror else { return nil }
-            return await mirrorSkip(
+            return await mirrorVerdict(
                 mirror: destination,
                 primary: primary,
                 mirrorSecretEnv: destinationSecretEnv,
@@ -2137,8 +2260,10 @@ public final class BackupEngine: Sendable {
             }
             // The evidence comes from this machine's restic over the
             // destination's own URL, the one `copy` uses. Only the prune
-            // itself runs on the remote host.
-            if let skip = await mirrorRefusal() {
+            // itself runs on the remote host, and only once the repository
+            // there is shown to be the one that was compared.
+            let verdict = await provenMirror()
+            if case .refused(let skip) = verdict {
                 return .skipped(skip)
             }
             let remote = RemoteResticCommand(
@@ -2151,6 +2276,12 @@ public final class BackupEngine: Sendable {
                 _ = try await restic.verifyRemoteMaintenance(.version(sshTarget: operands.sshTarget, resticPath: operands.resticPath))
             } catch {
                 return .failed(.didNotRun)
+            }
+            if case .caughtUp(let repositoryId) = verdict,
+               let skip = await remoteRepositorySkip(
+                   mirror: destination, operands: operands, expectedRepositoryId: repositoryId
+               ) {
+                return .skipped(skip)
             }
             if dryRun {
                 do {
@@ -2243,7 +2374,7 @@ public final class BackupEngine: Sendable {
 
         // After the mirror's own probe, so an unplugged mirror still reads
         // as offline rather than as a missing repository.
-        if let skip = await mirrorRefusal() {
+        if case .refused(let skip) = await provenMirror() {
             return .skipped(skip)
         }
 

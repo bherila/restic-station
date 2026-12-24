@@ -45,6 +45,26 @@ import Testing
         #expect(!pending.passwordStdinArgv.contains("secret"))
     }
 
+    /// The identity read must reach the same repository as the prune, so
+    /// everything up to the subcommand has to be the same argv.
+    @Test("remote cat config differs from the prune only in the subcommand", arguments: ["/repo; nope", "prune"])
+    func catConfigAddressesThePrunedRepository(repoPath: String) {
+        let identity = RemoteResticCommand.catConfig(
+            sshTarget: "backup@example", resticPath: "/usr/local/bin/restic", repoPath: repoPath
+        ).withPassword("secret")
+        let prune = RemoteResticCommand(
+            sshTarget: "backup@example", resticPath: "/usr/local/bin/restic", repoPath: repoPath, dryRun: false
+        ).withPassword("secret")
+
+        #expect(identity.argv.suffix(7) == [
+            "'/usr/local/bin/restic'", "'-r'", ShellQuote.singleQuote(repoPath), "'-p'", "'/dev/stdin'",
+            "'cat'", "'config'",
+        ])
+        #expect(identity.argv.dropLast(2) == prune.argv.dropLast(1))
+        #expect(identity.password == Data("secret\n".utf8))
+        #expect(!identity.argv.contains { $0.contains("secret") })
+    }
+
     @Test("remote version has no repository or password operands")
     func versionIsRemoteOnly() throws {
         let command = RemoteResticCommand.version(sshTarget: "user@host", resticPath: "/opt/restic")
@@ -63,6 +83,7 @@ import Testing
         for argv in [
             RemoteResticCommand(sshTarget: "backup@example", resticPath: "restic", repoPath: "/repo", dryRun: false).argv,
             RemoteResticCommand.version(sshTarget: "backup@example", resticPath: "restic").argv,
+            RemoteResticCommand.catConfig(sshTarget: "backup@example", resticPath: "restic", repoPath: "/repo").argv,
         ] {
             #expect(argv.contains("ServerAliveInterval=15"))
             #expect(argv.contains("ServerAliveCountMax=3"))

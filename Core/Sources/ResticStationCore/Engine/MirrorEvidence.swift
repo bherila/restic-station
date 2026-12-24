@@ -12,8 +12,14 @@ public enum MirrorRefusal: Equatable, Sendable {
     /// that applied retention to the mirror and then failed, or was stopped,
     /// before the primary: retention always runs on mirrors first, so the
     /// primary still holds what the mirror has already dropped. The two look
-    /// the same from here and have one remedy. The next backup run copies
-    /// the missing snapshots back, and its cleanup then reaches the primary.
+    /// the same from here, and the next backup run that copies to the mirror
+    /// normally clears both.
+    ///
+    /// Not always at once. After a purge, `copy` adds a second copy of every
+    /// snapshot that was purged separately on the mirror, and
+    /// `forget --keep-last N` counts both, so the mirror keeps fewer
+    /// distinct snapshots than the primary until enough new backups have
+    /// pushed the duplicates out of the newest N.
     case behind(missing: Int, total: Int)
     /// The primary listed no snapshots. "Every primary snapshot is on the
     /// mirror" is then true of any mirror at all, so it proves nothing.
@@ -21,6 +27,10 @@ public enum MirrorRefusal: Equatable, Sendable {
     /// Both destinations report one repository id. A repository always
     /// contains its own snapshots, so the comparison would be vacuous.
     case sameRepository
+    /// The mirror's remote maintenance settings reach a repository with a
+    /// different id from the one that was compared, so a prune there would
+    /// change a repository nothing has been shown about.
+    case remoteRepositoryDiffers
     /// The set has no primary to compare with (`AppConfig.validate()`
     /// rejects such a set; checked anyway).
     case noPrimary
@@ -32,13 +42,19 @@ public enum MirrorRefusal: Equatable, Sendable {
             return "Mirror \"\(mirrorLabel)\" is behind its primary: \(missing) of the primary's \(total) "
                 + "snapshot\(total == 1 ? " is" : "s are") not on it. "
                 + "It may have missed a copy, or a cleanup may have finished on the mirror but not on the primary. "
-                + "A backup run that completes, including its copy and cleanup, clears both."
+                + "The next backup run that copies to it normally clears this. After a purge, "
+                + "with a \"keep last\" rule, it can take several runs."
         case .primaryHasNoSnapshots:
             return "The primary holds no snapshots, so nothing shows that mirror \"\(mirrorLabel)\" is caught up. "
                 + "Check the primary before pruning the mirror."
         case .sameRepository:
-            return "Mirror \"\(mirrorLabel)\" and its primary are the same repository, so it is not a second copy. "
-                + "Check both destinations' paths."
+            return "Mirror \"\(mirrorLabel)\" and its primary report the same repository id, so nothing here shows "
+                + "that they are separate copies. Check both destinations' paths. A mirror made by copying the "
+                + "primary's files also reports the primary's id, and cannot be reclaimed here."
+        case .remoteRepositoryDiffers:
+            return "Remote maintenance for mirror \"\(mirrorLabel)\" points at a different repository than the "
+                + "mirror's own address, so it was not pruned. Check the SSH target and the remote repository "
+                + "path in its remote maintenance settings."
         case .noPrimary:
             return "The backup set has no primary destination to compare mirror \"\(mirrorLabel)\" with."
         }

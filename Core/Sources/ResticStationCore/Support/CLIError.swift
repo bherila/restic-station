@@ -742,17 +742,26 @@ extension CLIFailure {
         }
     }
 
-    /// A reclaim that could not establish whether mirror `mirrorLabel` is
-    /// caught up (#111). Same code, exit code and `details` as the same
-    /// failure in `snapshots list`; `details.destinationId` names the
-    /// destination that failed, which is often the primary rather than the
-    /// mirror the caller addressed, so the message says what was being done.
+    /// A reclaim that could not establish whether `mirror` is caught up
+    /// (#111). Same code, exit code and `details` as the same failure in
+    /// `snapshots list`; `details.destinationId` names the destination that
+    /// failed, which is often the primary rather than the mirror the caller
+    /// addressed. The message names it too: "wrong password" beside the
+    /// mirror's name alone would have the mirror's correct one replaced.
     public static func classifyMirrorCheck(
         _ error: RepositoryQueryError,
-        setId: UUID,
-        mirrorLabel: String
+        set: BackupSet,
+        mirror: Destination
     ) -> CLIFailure {
-        let failure = classifyRepositoryQuery(error, setId: setId)
+        let failure = classifyRepositoryQuery(error, setId: set.id)
+        let culprit: String
+        if let failed = set.destinations.first(where: { $0.id == error.destinationId }) {
+            culprit = failed.isPrimary
+                ? "The problem is with the primary, \"\(failed.label)\": "
+                : "The problem is with \"\(failed.label)\": "
+        } else {
+            culprit = ""
+        }
         let detail: String
         switch error {
         case .probeFailed(_, .fatal(let stderrSummary)), .resticFailed(_, .fatal(let stderrSummary)):
@@ -767,8 +776,8 @@ extension CLIFailure {
         return CLIFailure(
             code: failure.code,
             message: bounded(
-                "Could not confirm that mirror \"\(mirrorLabel)\" is caught up with its primary, "
-                    + "so it was not pruned. \(detail)"
+                "Could not confirm that mirror \"\(mirror.label)\" is caught up with its primary, "
+                    + "so it was not pruned. \(culprit)\(detail)"
             ),
             details: failure.details
         )

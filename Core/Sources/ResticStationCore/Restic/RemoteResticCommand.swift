@@ -36,14 +36,33 @@ public struct RemoteResticCommand: Equatable, Sendable {
 
     public let argv: [String]
     public let password: Data?
+    /// Where `-p /dev/stdin` goes in ``argv``: just before the restic
+    /// subcommand. `nil` when it is already there, or when the command
+    /// opens no repository.
+    private let passwordIndex: Int?
 
     public init(sshTarget: String, resticPath: String, repoPath: String, dryRun: Bool, password: String? = nil) {
-        var remote = [resticPath, "-r", repoPath]
-        if password != nil { remote += ["-p", "/dev/stdin"] }
-        remote.append("prune")
-        if dryRun { remote.append("--dry-run") }
-        self.argv = Self.sshPrefix + ["--", sshTarget] + remote.map(ShellQuote.singleQuote)
-        self.password = password.map { Data(($0 + "\n").utf8) }
+        let command = Self.repositoryCommand(
+            sshTarget: sshTarget, resticPath: resticPath, repoPath: repoPath,
+            ["prune"] + (dryRun ? ["--dry-run"] : [])
+        )
+        self = password.map(command.withPassword) ?? command
+    }
+
+    /// `restic cat config` on the maintenance host: which repository is at
+    /// the exact path a prune would be given. Same ssh options, and the
+    /// password on stdin, as the prune itself.
+    public static func catConfig(sshTarget: String, resticPath: String, repoPath: String) -> RemoteResticCommand {
+        repositoryCommand(sshTarget: sshTarget, resticPath: resticPath, repoPath: repoPath, ["cat", "config"])
+    }
+
+    private static func repositoryCommand(
+        sshTarget: String, resticPath: String, repoPath: String, _ subcommand: [String]
+    ) -> RemoteResticCommand {
+        let head = sshPrefix + ["--", sshTarget] + [resticPath, "-r", repoPath].map(ShellQuote.singleQuote)
+        return RemoteResticCommand(
+            argv: head + subcommand.map(ShellQuote.singleQuote), password: nil, passwordIndex: head.count
+        )
     }
 
     public static func version(sshTarget: String, resticPath: String) -> RemoteResticCommand {
@@ -51,27 +70,32 @@ public struct RemoteResticCommand: Equatable, Sendable {
             argv: Self.sshPrefix + [
                 "--", sshTarget, ShellQuote.singleQuote(resticPath), "'version'", "'--json'"
             ],
-            password: nil
+            password: nil,
+            passwordIndex: nil
         )
     }
 
-    private init(argv: [String], password: Data?) { self.argv = argv; self.password = password }
+    private init(argv: [String], password: Data?, passwordIndex: Int?) {
+        self.argv = argv
+        self.password = password
+        self.passwordIndex = passwordIndex
+    }
 
     /// Exact passwordless argv handed to ssh when the repository password is
     /// supplied on stdin. This is also the redacted destructive audit argv;
     /// constructing it does not require loading the secret.
     public var passwordStdinArgv: [String] {
-        guard !argv.contains("'/dev/stdin'"),
-              let pruneIndex = argv.lastIndex(of: "'prune'") else { return argv }
+        guard let passwordIndex else { return argv }
         var updated = argv
-        updated.insert(contentsOf: ["'-p'", "'/dev/stdin'"], at: pruneIndex)
+        updated.insert(contentsOf: ["'-p'", "'/dev/stdin'"], at: passwordIndex)
         return updated
     }
 
     public func withPassword(_ password: String) -> RemoteResticCommand {
         RemoteResticCommand(
             argv: passwordStdinArgv,
-            password: Data((password + "\n").utf8)
+            password: Data((password + "\n").utf8),
+            passwordIndex: nil
         )
     }
 }
