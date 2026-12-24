@@ -467,6 +467,8 @@ struct RetentionEditorSection: View {
                             + "or switch retention off.",
                         level: .warning
                     )
+                } else {
+                    InlineMessage(SetsCopy.sharedRepositoryRetentionWarning, level: .warning)
                 }
             }
         } header: {

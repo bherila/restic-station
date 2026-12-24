@@ -31,6 +31,13 @@ enum SetsCopy {
     static let retentionFootnote =
         "Applied to the primary after each backup, and mirrored to each secondary after it syncs."
 
+    /// Shown whenever retention would remove something. `forget` selects by
+    /// policy alone, with no host filter, so it covers every machine's
+    /// snapshots in the repository (`docs/restic-cli.md` §forget).
+    static let sharedRepositoryRetentionWarning =
+        "These rules apply to the whole repository. If other machines or backup sets use the same "
+        + "repository, their old snapshots are deleted too, even if they are set to keep more."
+
     /// Integrity-check footnote.
     static let checkFootnote =
         "Weekly `restic check`; over 20 weeks the entire repository's data is read and verified."
