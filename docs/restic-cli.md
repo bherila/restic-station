@@ -158,7 +158,7 @@ restic -r <repo> snapshots --json
 ```
 Single JSON **array** (not NDJSON) — fixture `snapshots.json`. Key fields per element: `id`, `short_id`, `time`, `parent?`, `paths`, `hostname`, `username`, `program_version`, `summary{files_new,files_changed,data_added,total_bytes_processed,backup_start,backup_end,…}`. Copied, tagged and rewritten snapshots additionally carry `original` (see the next section for what it does and does not mean).
 
-`snapshots --json` **leaves out a snapshot file it cannot read, prints one `Ignoring "<id>": …` line on stderr, and exits 0** (0.17.0 and 0.19.1, unless a good copy is still in the local cache). Before a listing decides whether something may be destroyed, compare its ids with the names in storage, which does not read the files:
+`snapshots --json` **leaves out a snapshot file it cannot read, prints one `Ignoring "<id>": …` line on stderr, and exits 0** (0.17.0 and 0.19.1, unless a good copy is still in the local cache). From 0.20.0 it exits 1 instead, and so does `forget --dry-run`, but older versions are supported, so the exit code is not enough. Before a listing decides whether something may be destroyed, compare its ids with the names in storage, which does not read the files:
 ```
 restic -r <repo> list snapshots
 ```

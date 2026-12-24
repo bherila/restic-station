@@ -884,10 +884,11 @@ STATUS
     restore_repos
 
     # ── a primary snapshot nobody can read ───────────────────────────────
-    # `restic snapshots --json` drops it and exits 0, so without the
-    # cross-check this mirror, which lacks it, would pass.
+    # Before 0.20, `restic snapshots --json` drops it and exits 0, so without
+    # the cross-check this mirror, which lacks it, would pass. From 0.20 the
+    # listing itself fails. Both must refuse, each with its own reason.
     stash_repos
-    local ids_before damaged
+    local ids_before damaged want_code want_message
     ids_before="$(restic_primary list snapshots --no-cache)"
     mutate_source
     restic_primary backup --no-cache "$SOURCE_DIR" >/dev/null
@@ -895,8 +896,13 @@ STATUS
     [[ "$damaged" =~ ^[0-9a-f]{64}$ ]] || fail "$step" "could not identify the new primary snapshot: '$damaged'"
     chmod u+w "$PRIMARY_REPO/snapshots/$damaged"
     echo "damaged" > "$PRIMARY_REPO/snapshots/$damaged"
-    expect_reclaim_refused "$step" "unreadable primary snapshot" 1 internal_error "$PRIMARY_DEST_ID" \
-        "could not read 1 of the repository's"
+    if restic_primary snapshots --json --no-cache >/dev/null 2>&1; then
+        want_code=internal_error want_message="could not read 1 of the repository's"
+    else
+        want_code=restic_failed want_message="failed to load snapshot"
+    fi
+    expect_reclaim_refused "$step" "unreadable primary snapshot" 1 "$want_code" "$PRIMARY_DEST_ID" \
+        "$want_message"
     restore_repos
 
     # ── the primary is unplugged ─────────────────────────────────────────

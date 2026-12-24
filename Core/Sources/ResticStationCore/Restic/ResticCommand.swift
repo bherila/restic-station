@@ -185,8 +185,8 @@ public struct ResticCommand: Equatable, Sendable {
     /// complete id per line, without reading the snapshots themselves.
     ///
     /// `snapshots --json` leaves out a snapshot file it cannot read, says so
-    /// only on stderr, and still exits 0. Comparing the two is how a caller
-    /// that needs *all* of them can tell.
+    /// only on stderr, and still exits 0 (before 0.20, which fails instead).
+    /// Comparing the two is how a caller that needs *all* of them can tell.
     public static func listSnapshotIDs(repo: String) -> ResticCommand {
         ResticCommand(argv: ["-r", repo, "list", "snapshots"], repoURL: repo)
     }

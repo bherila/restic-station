@@ -1696,8 +1696,8 @@ public final class BackupEngine: Sendable {
     /// One repository's id and complete snapshot listing.
     ///
     /// The snapshot files are also listed by name, and any difference
-    /// between the two lists refuses. restic leaves a snapshot it cannot
-    /// read out of `snapshots --json` and still exits 0, and a primary
+    /// between the two lists refuses. Before 0.20, restic leaves a snapshot
+    /// it cannot read out of `snapshots --json` and exits 0, and a primary
     /// listing with a gap would prove a mirror current that lacks exactly
     /// that snapshot. A snapshot that was only in the second list arrived
     /// while the lists were being read, so they describe no single state.
