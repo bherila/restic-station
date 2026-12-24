@@ -196,10 +196,15 @@ build 2 and a release-identity build 2 each installed a release-identity
 build 3, whose signature then verified.
 
 **Config schema gate.** Each appcast item carries
-`<resticstation:configSchemaVersion>` — the `config.json` schema the release
-writes, read by `scripts/make-appcast.sh` from the built helper's
-`version --json`, never from source. The running app compares it with its own
-`AppConfig.currentVersion` before Sparkle may offer the update. The element is
+`<resticstation:configSchemaVersion>`: the running app may be writing
+`config.json` at this schema and install the release without anything changing
+for the other hosts that share the file. That is the schema the release writes
+every config at (`AppConfig.baselineVersion`), read by
+`scripts/make-appcast.sh` from the built helper's `version --json`, never from
+source. The running app compares it with its own `AppConfig.baselineVersion`
+before Sparkle may offer the update. A release that adds a feature with a newer
+schema keeps declaring the baseline, because installing it changes no file
+(`docs/data-model.md` §Versioning & migration). The element is
 evidence only because the feed is signed: it and the archive's signature sit in
 the same signed document, so the claim is bound to that archive.
 
@@ -207,16 +212,42 @@ the same signed document, so the claim is bound to that archive.
 |---|---|
 | any, from a feed whose signature did not verify | refused (Sparkle normally stops before this point; the gate re-checks `SUAppcastItem.signingValidationStatus` so it never trusts an unverified claim) |
 | equal | offered normally |
-| higher | an alert explains that installing migrates the shared config and that every host sharing it must upgrade together; "Not Now" cancels, "Continue to Update…" proceeds to Sparkle's window and is remembered for that build |
+| higher, except the retired 6 | an alert explains that installing migrates the shared config and that every host sharing it must upgrade together; "Not Now" cancels, "Continue to Update…" proceeds to Sparkle's window and is remembered for that build |
+| 6, when the app writes a lower one | offered normally: 6 is retired and no release writes it (see below) |
 | missing or malformed | treated as an unknown change: same alert |
-| lower | refused — that release could not read the config this one wrote |
+| lower | refused — that release may not read the config this one wrote |
+
+**Builds from `main` that wrote schema 6.** v0.1.4 writes and reads up to 5,
+so it takes an entry that declares 5 without an alert. Builds from `main` made
+while schema 6 was current have the same gate with 6 as their own schema, so
+they refuse that entry as `lower`, even though this release reads what they
+wrote. No release ever declared 6, and declaring it for everyone would show
+v0.1.4 users a warning that is not true. So `make-appcast.sh` writes two
+entries for the same archive:
+
+1. declares 6, with `<sparkle:minimumUpdateVersion>6</sparkle:minimumUpdateVersion>`;
+2. declares the release's own schema, for everyone.
+
+Sparkle 2.10.0 (v0.1.4) and 2.10.1 both drop an entry whose
+`minimumUpdateVersion` is above the running build, and take the first of two
+entries with the same version. v0.1.4 is build 5, so it sees only the second.
+A `main` build numbered 6 takes the first. Later releases take it too, and
+their gate offers it normally. Two limits:
+
+- The release must have a build number of at least **7**. Sparkle does not
+  offer build 6 to a build that is already 6.
+- A `main` build made after schema 6 arrived but before the version was set to
+  0.1.5 is numbered **5**. Sparkle cannot tell it from v0.1.4, so it refuses
+  the update and has to be replaced by hand once.
+
+Remove the first entry when no such build is left.
 
 The element prefix must stay exactly `resticstation:` — Sparkle keys
 non-Sparkle elements by their qualified name as written.
 
 **`scripts/make-appcast.sh`** takes the final signed `.app`, zips it, signs the
 zip, verifies the signature against the app's own `SUPublicEDKey` with
-OpenSSL 3, and writes a one-item `appcast.xml`, which it then signs with
+OpenSSL 3, and writes `appcast.xml`, which it then signs with
 `sign_update` and verifies the same way — over the bytes before the trailing
 `<!-- sparkle-signatures:` block, the only bytes Sparkle parses — including
 that the signed feed still declares the helper's schema. The published feed it

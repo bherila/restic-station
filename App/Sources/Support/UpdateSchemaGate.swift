@@ -1,15 +1,19 @@
 import Foundation
+import ResticStationCore
 
 /// Decides whether an offered app update may go straight to Sparkle's update
-/// window, or must first be confirmed because it changes the shared
+/// window, or must first be confirmed because installing it changes the shared
 /// `config.json` schema (`docs/release.md` §Updates).
 ///
-/// A schema bump is a fleet event (`docs/data-model.md` §Versioning): the
-/// first host to run the new release migrates `config.json`, and every other
+/// An update normally changes nothing: a config is written at the lowest
+/// version that covers its contents (`docs/data-model.md` §Versioning). A
+/// release that raises the version *every* config is written at is a fleet
+/// event: the first host to run it migrates `config.json`, and every other
 /// host sharing it stops backing up until it reads the new schema too. An
 /// update must never be able to do that without the user having been told.
 ///
-/// Every appcast item states the schema it writes in
+/// Every appcast item states the schema it writes a config at, before any
+/// feature that needs a newer one, in
 /// `<resticstation:configSchemaVersion>`. The value is read fail-closed: an
 /// item without it, or with one that is not a positive integer, is treated
 /// as an unknown schema change and asks, rather than reading as "unchanged".
@@ -27,7 +31,8 @@ enum UpdateSchemaGate {
     static let appcastElement = "resticstation:configSchemaVersion"
 
     enum Decision: Equatable {
-        /// Same schema as the running app: no fleet impact.
+        /// Installing it does not change the version of the shared config: no
+        /// fleet impact.
         case proceed
         /// The update migrates the shared config to `to`, or does not say.
         case confirm(SchemaChange)
@@ -36,9 +41,9 @@ enum UpdateSchemaGate {
     }
 
     enum Refusal: Equatable {
-        /// The update declares an *older* schema than this app writes. It
-        /// could not read the config this app has already written — the
-        /// exact failure that makes every backup set vanish from the UI.
+        /// The update declares an *older* schema than this app writes, so it
+        /// may not read the config this app has already written — the exact
+        /// failure that makes every backup set vanish from the UI.
         case olderSchema(declared: Int)
         /// The appcast's own signature did not verify (or was not checked),
         /// so nothing it says about the update can be trusted.
@@ -65,6 +70,12 @@ enum UpdateSchemaGate {
         }
         if declared < running {
             return .refuse(.olderSchema(declared: declared))
+        }
+        // No release writes a retired version. An entry declares one only so
+        // that builds from `main` that did write it accept the update
+        // (`docs/release.md` §Updates); this app sees it too.
+        if AppConfig.retiredVersions.contains(declared) {
+            return .proceed
         }
         return .confirm(.upgrade(from: running, to: declared))
     }
@@ -108,7 +119,7 @@ enum UpdateSchemaGate {
         switch refusal {
         case .olderSchema(let declared):
             return "Restic Station \(version) uses config schema v\(declared), older than the v\(running) this "
-                + "version already writes, so it couldn't read your backup sets. The update was not "
+                + "version already writes, so it might not read your backup sets. The update was not "
                 + "offered. Report this — it is a release mistake."
         case .unverifiedFeed:
             return "The update feed offering Restic Station \(version) is not signed with this app's update "
