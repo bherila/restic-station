@@ -159,7 +159,7 @@ public enum CLIErrorCode: String, Sendable, Codable, CaseIterable, Equatable {
 
     /// The operation is understood and was refused by a safety invariant —
     /// `forget` with an empty retention policy, `prune` on a mirror that is
-    /// behind its primary (`docs/architecture.md` §Invariants).
+    /// behind its primary (`docs/cli-json.md` §Confirmation capabilities).
     case operationNotAllowed = "operation_not_allowed"
 
     /// A destructive argv crossed its audited launch boundary, but complete
@@ -695,7 +695,7 @@ extension CLIFailure {
             return classifyBackupDryRun(BackupDryRunError.lockUnusable(detail), setId: setId)
         case .noRetentionPolicy:
             // The invariant that `forget` never runs without a keep rule,
-            // previewed or not (`architecture.md` §Invariants).
+            // previewed or not (`cli-json.md` §Confirmation capabilities).
             return CLIFailure(
                 code: .operationNotAllowed,
                 message: "This backup set has no retention policy with a keep rule, so there is nothing to preview.",
