@@ -122,6 +122,10 @@ restic_unsupported|no|1|env
 restic_failed|no|1|live
 operation_timed_out|yes|1|unit:needs a restic that stalls past ResticRunner timeouts — not stageable in a bounded shell test
 preview_expired|no|1|live
+preview_required|no|1|unit:retention apply is contained in this build, so it refuses before it reads a token (ManualRetentionTests, CLIErrorTests)
+preview_stale|no|1|unit:as preview_required
+preview_already_used|no|1|unit:as preview_required
+retention_partially_applied|no|1|unit:as preview_required
 operation_not_allowed|no|1|live
 operation_completed_audit_failed|no|1|unit:needs a destructive launch whose audit trail is corrupted mid-flight (#128 pins it in Swift)
 internal_error|no|1|live'
@@ -141,6 +145,8 @@ probe-repo|json|live
 backup dry-run|json|live
 snapshots list|json|live
 retention preview|json|live
+retention plan|json|live
+retention apply|json|live
 secret list|json|live
 cli status|json|live
 fda-check|json|live
@@ -941,6 +947,60 @@ jq -e --arg a "$A64" --arg b "$B64" '.data | .keepCount == 1 and .removeCount ==
 fake_mode 0
 mark_cmd "retention preview"
 
+# retention plan (#82): every answer it needs comes from a different restic
+# command, so it gets a restic that tells them apart. That one fails, and
+# records, any command that is not one of the three reads.
+: > "$FAKE_DIR/calls"
+RESTIC_STATION_DATA_DIR="$FIXTURE" run_helper_split retention plan --set "$SET_ID" --json
+assert_error_envelope operation_not_allowed
+[[ ! -s "$FAKE_DIR/calls" ]] || fail "retention plan with no policy launched restic: $(cat "$FAKE_DIR/calls")"
+PLAN_FIXTURE="$WORK/retention-plan-data"
+PLAN_FAKE="$WORK/plan-fake"
+mkdir -p "$PLAN_FAKE"
+cp -Rp "$RETENTION_FIXTURE" "$PLAN_FIXTURE"
+# restic always prints a snapshot's tree, and a plan depends on it.
+PLAN_A="${SNAP_A%\}},\"tree\":\"$A64\"}"
+PLAN_B="${SNAP_B%\}},\"tree\":\"$B64\"}"
+cat > "$PLAN_FAKE/restic" <<SH
+#!/bin/sh
+if [ "\$1" = "version" ]; then
+  echo '{"version":"0.19.1","go_version":"go1.22.0","go_os":"any","go_arch":"any"}'
+  exit 0
+fi
+printf '%s\n' "\$*" >> "$PLAN_FAKE/calls"
+case "\$*" in
+  "-r $REPO_DIR "*"cat config"*) echo '{"version":2,"id":"$A64","chunker_polynomial":"1"}' ;;
+  "-r $REPO_DIR list snapshots"*) printf '%s\n' "$A64" "$B64" ;;
+  "-r $REPO_DIR forget --json --keep-last 2 --dry-run --no-cache")
+    echo '[{"tags":null,"host":"ci-host","paths":["/tmp/src"],"keep":[$PLAN_B],"remove":[$PLAN_A],"reasons":[]}]' ;;
+  *) printf '%s\n' "\$*" >> "$PLAN_FAKE/unexpected"; exit 1 ;;
+esac
+SH
+chmod +x "$PLAN_FAKE/restic"
+jq --arg restic "$PLAN_FAKE/restic" '.resticPath = $restic' "$PLAN_FIXTURE/config.json" > "$WORK/plan-config.json"
+mv "$WORK/plan-config.json" "$PLAN_FIXTURE/config.json"
+PLAN_INDEX_BEFORE="$(cat "$PLAN_FIXTURE/runs/index.jsonl")"
+RESTIC_STATION_DATA_DIR="$PLAN_FIXTURE" run_helper_split retention plan --set "$SET_ID" --json
+[[ ! -e "$PLAN_FAKE/unexpected" ]] \
+    || fail "retention plan ran something other than its reads: $(cat "$PLAN_FAKE/unexpected")"
+expect_rc 0
+assert_success_envelope "retention plan --json"
+[[ "$(jq -r '.data | keys | join(",")' "$OUT_FILE")" == "destinations,excluded,expiresAt,pathsIncluded,policy,previewToken,removeCount,setId" ]] \
+    || fail "retention plan --json payload keys drifted: $(jq -r '.data | keys | join(",")' "$OUT_FILE")"
+jq -e --arg a "$A64" --arg b "$B64" '.data | .removeCount == 1 and .excluded == [] and (.destinations | length) == 1
+    and (.destinations[0] | .destination.role == "primary" and .keepCount == 1 and .removeCount == 1
+        and .groups[0].keep[0].id == $b and .groups[0].remove[0].id == $a and .groups[0].paths == null)' \
+    "$OUT_FILE" >/dev/null || fail "retention plan --json payload is wrong: $(jq -c '.data' "$OUT_FILE")"
+# Contained: something to remove, and still no token to remove it with.
+jq -e '.data | .previewToken == null and .expiresAt == null' "$OUT_FILE" >/dev/null \
+    || fail "retention plan issued a token while manual retention is contained"
+if [[ -e "$PLAN_FIXTURE/state/preview-tokens.json" ]] && ! cmp -s \
+    "$PLAN_FIXTURE/state/preview-tokens.json" "$RETENTION_FIXTURE/state/preview-tokens.json"; then
+    fail "retention plan stored a token while manual retention is contained"
+fi
+[[ "$(cat "$PLAN_FIXTURE/runs/index.jsonl")" == "$PLAN_INDEX_BEFORE" ]] || fail "retention plan wrote a run record"
+mark_cmd "retention plan"
+
 # capabilities (#83): works with no data directory at all and with an
 # unreadable config, creates nothing (filter-free listing), and its command
 # inventory agrees with this script's own table, which the drift check has
@@ -1212,6 +1272,25 @@ jq -e '.data | length == 0' "$OUT_FILE" >/dev/null \
     || fail "the containment refusal left a run record of some status: $(jq -c '.data' "$OUT_FILE")"
 run_helper_split run-set --set not-a-uuid --kind prune
 expect_rc 64
+grep -q "retention plan" "$ERR_FILE" && fail "a malformed run-set reached the containment refusal"
+
+# retention apply is contained the same way, with or without a token on
+# stdin, and no environment variable opens it.
+for args in "" "--preview-token-stdin"; do
+    # shellcheck disable=SC2086 # one word or none
+    RESTIC_STATION_DATA_DIR="$CONTAIN" RESTIC_STATION_MANUAL_RETENTION=1 \
+        run_helper_stdin "synthetic-token" retention apply --set "$SET_ID" $args --json
+    assert_error_envelope operation_not_allowed
+    jq -e --arg set "$SET_ID" '.error | (.message | contains("unavailable in this build"))
+        and (.details.setId | ascii_downcase) == ($set | ascii_downcase)' "$OUT_FILE" >/dev/null \
+        || fail "retention apply did not refuse as contained: $(cat "$OUT_FILE")"
+    grep -q "synthetic-token" "$OUT_FILE" "$ERR_FILE" && fail "retention apply echoed its token"
+done
+RESTIC_STATION_DATA_DIR="$CONTAIN" run_helper_split retention apply --set "$SET_ID" --preview-token synthetic-token --json
+expect_rc 64
+[[ -z "$(find "$CONTAIN" -name 'preview-tokens*')" ]] \
+    || fail "retention apply touched the token store"
+mark_cmd "retention apply"
 ok "run-set --kind prune: successfully parsed → refusal at exit 1 touching nothing; malformed UUID stays the exit-64 usage error"
 
 # internal_error: a structurally unusable confirmation store — a

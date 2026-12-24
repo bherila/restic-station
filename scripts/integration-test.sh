@@ -1003,6 +1003,31 @@ assert_retention() {
         and (.data.warnings | map(test("not evidence")) | any)' \
         >/dev/null || fail "$step" "the mirror's preview did not carry its sync state and warning: $out"
 
+    # `retention plan` (#82) judges both repositories at once: the mirror
+    # first, the primary last, each with exactly its own snapshots. It must
+    # issue no token, and `retention apply` must refuse one anyway.
+    set +e
+    out="$("$HELPER" retention plan --set "$SET_ID" --json 2>/dev/null)"
+    rc=$?
+    set -e
+    [[ $rc -eq 0 ]] || fail "$step" "retention plan exited $rc: $out"
+    echo "$out" | jq -e --argjson p "$pcount_before" --argjson s "$scount_before" \
+        '.data | .excluded == [] and [.destinations[].destination.role] == ["secondary", "primary"]
+            and [.destinations[].removeCount] == [$s - 2, $p - 2] and [.destinations[].keepCount] == [2, 2]
+            and .removeCount == ($p + $s - 4) and .removeCount > 0
+            and ([.destinations[].groups[] | (.keep + .remove)[].id | test("^[0-9a-f]{64}$")] | all)
+            and .previewToken == null and .expiresAt == null' \
+        >/dev/null || fail "$step" "retention plan is wrong for $pcount_before + $scount_before snapshots: $out"
+    [[ "$out" != *"$SOURCE_DIR"* ]] || fail "$step" "retention plan published the source path: $out"
+
+    set +e
+    out="$(printf 'synthetic-token' | "$HELPER" retention apply --set "$SET_ID" --preview-token-stdin --json 2>/dev/null)"
+    rc=$?
+    set -e
+    [[ $rc -eq 1 ]] || fail "$step" "retention apply exited $rc; it must refuse: $out"
+    echo "$out" | jq -e '.error.code == "operation_not_allowed" and (.error.message | test("unavailable in this build"))' \
+        >/dev/null || fail "$step" "retention apply did not refuse as contained: $out"
+
     [[ "$(primary_snapshot_count)" -eq "$pcount_before" ]] || fail "$step" "a preview removed primary snapshots"
     [[ "$(secondary_snapshot_count_at "$SECONDARY_REPO")" -eq "$scount_before" ]] \
         || fail "$step" "a preview removed secondary snapshots"
