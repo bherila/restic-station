@@ -200,9 +200,8 @@ enum MirrorCopySelection: Equatable, Sendable {
     /// Nothing would be duplicated: copy as asked.
     case asRequested
     /// Name exactly these, because the mirror listed the other `held`. That
-    /// is true only of the moment it was read. `considered` is what the
-    /// choice was made about, for ``afterCopy(considered:primary:mirror:)``.
-    case only([String], held: Int, considered: Set<SnapshotRecord.Content>)
+    /// is true only of the moment it was read.
+    case only([String], held: Int)
     /// The mirror holds everything, and `copy` would recognise none of it,
     /// so there is no id that could be named without duplicating it.
     case nothingToName
@@ -243,11 +242,10 @@ enum MirrorCopySelection: Equatable, Sendable {
         // copy it is given one that it will skip.
         let named = missing + unlisted
         let held = candidates.count - missing.count
-        let considered = Set(candidates.map(\.content))
         if named.isEmpty {
-            self = recognised.last.map { .only([$0], held: held, considered: considered) } ?? .nothingToName
+            self = recognised.last.map { .only([$0], held: held) } ?? .nothingToName
         } else {
-            self = .only(named, held: held, considered: considered)
+            self = .only(named, held: held)
         }
     }
 
@@ -269,7 +267,8 @@ enum MirrorCopySelection: Equatable, Sendable {
     }
 
     /// Whether the mirror, read again after the copy, has every snapshot of
-    /// either reading of the primary. One that the later reading lacks still
+    /// any reading of the primary, `considered` being the earlier ones. One
+    /// that the later reading lacks still
     /// counts: before 0.20 restic leaves out a snapshot it cannot read without
     /// an error, so its absence does not prove that it was removed.
     static func afterCopy(

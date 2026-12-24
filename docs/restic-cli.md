@@ -229,8 +229,8 @@ restic -r <secondaryRepo> snapshots --json --no-lock
 
   | Copy and second reading | Result |
   |---|---|
-  | The mirror has every snapshot that either reading showed on the primary | as after a plain copy |
-  | It lacks one that the first reading showed on the primary, or either repository cannot be read. This includes one that the second reading no longer shows, because before 0.20 `snapshots` leaves out an unreadable snapshot without an error | the copy is a warning; `lastSyncedAt` stays, and retention is withheld on that mirror and on the primary |
+  | The mirror has every snapshot that any reading in this run showed on the primary | as after a plain copy |
+  | It lacks one that an earlier reading in this run showed on the primary, or either repository cannot be read. This includes one that a later reading no longer shows, because before 0.20 `snapshots` leaves out an unreadable snapshot without an error | the copy is a warning; `lastSyncedAt` stays, and retention is withheld on that mirror and on the primary |
   | restic exited 0 but its output was cut short, so there is no second reading | the copy is a warning; the rest as in the row above |
   | It lacks only snapshots that reached the primary since the first reading | the copy is a success, and those are copied straight away, in up to three rounds per run, each with its own run record. If more keep arriving, or a later round fails: `lastSyncedAt` stays, and retention is withheld on that mirror and on the primary |
   | The first copy failed | as after any failed copy: that mirror's retention is withheld, the primary's is not |
