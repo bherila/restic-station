@@ -21,7 +21,7 @@ struct ConfigSchemaUpgradeTests {
 
     @Test("an older schema is read-only, and a plain reload does not rewrite it")
     func legacyIsReadOnlyUntilConfirmed() async throws {
-        let (paths, root) = try legacyPaths(version: AppConfig.currentVersion - 1)
+        let (paths, root) = try legacyPaths(version: AppConfig.baselineVersion - 1)
         defer { try? FileManager.default.removeItem(at: root) }
         let before = try Data(contentsOf: paths.configFile)
 
@@ -29,8 +29,8 @@ struct ConfigSchemaUpgradeTests {
         await model.reloadConfigFromDisk()
 
         let offer = try #require(model.pendingSchemaUpgrade)
-        #expect(offer.fromVersion == AppConfig.currentVersion - 1)
-        #expect(offer.toVersion == AppConfig.currentVersion)
+        #expect(offer.fromVersion == AppConfig.baselineVersion - 1)
+        #expect(offer.toVersion == AppConfig.baselineVersion)
         #expect(try Data(contentsOf: paths.configFile) == before)
         #expect(!model.configChangedOnDisk)
         do {
@@ -43,7 +43,7 @@ struct ConfigSchemaUpgradeTests {
 
     @Test("confirming upgrades the file, records it, and acknowledging clears the warning")
     func confirmRecordsAndAcknowledges() async throws {
-        let from = AppConfig.currentVersion - 1
+        let from = AppConfig.baselineVersion - 1
         let (paths, root) = try legacyPaths(version: from)
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -51,11 +51,11 @@ struct ConfigSchemaUpgradeTests {
         await model.upgradeConfigSchema()
 
         #expect(model.pendingSchemaUpgrade == nil)
-        #expect(try ConfigStore(paths: paths).reconciliationSnapshot().config.version == AppConfig.currentVersion)
+        #expect(try ConfigStore(paths: paths).reconciliationSnapshot().config.version == AppConfig.baselineVersion)
         #expect(FileManager.default.fileExists(atPath: paths.configBackupFile(fromVersion: from).path))
         let record = try #require(StateStore(paths: paths).readConfigMigration())
         #expect(record.fromVersion == from)
-        #expect(record.toVersion == AppConfig.currentVersion)
+        #expect(record.toVersion == AppConfig.baselineVersion)
         #expect(record.needsAcknowledgement)
 
         model.stateWatcher.reloadNow()
@@ -70,7 +70,7 @@ struct ConfigSchemaUpgradeTests {
 
     @Test("a migration written by another process on this host is picked up")
     func helperMigrationIsNoticed() async throws {
-        let (paths, root) = try legacyPaths(version: AppConfig.currentVersion - 1)
+        let (paths, root) = try legacyPaths(version: AppConfig.baselineVersion - 1)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(paths: paths)
         #expect(model.unacknowledgedConfigMigration == nil)
@@ -85,12 +85,12 @@ struct ConfigSchemaUpgradeTests {
 
         #expect(model.unacknowledgedConfigMigration != nil)
         #expect(model.pendingSchemaUpgrade == nil)
-        #expect(model.config.version == AppConfig.currentVersion)
+        #expect(model.config.version == AppConfig.baselineVersion)
     }
 
     @Test("a pending offer follows the file when the helper migrates it in the background")
     func pendingOfferFollowsBackgroundMigration() async throws {
-        let (paths, root) = try legacyPaths(version: AppConfig.currentVersion - 1)
+        let (paths, root) = try legacyPaths(version: AppConfig.baselineVersion - 1)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(paths: paths)
         model.start()
@@ -107,15 +107,54 @@ struct ConfigSchemaUpgradeTests {
         }
 
         #expect(model.pendingSchemaUpgrade == nil)
-        #expect(model.config.version == AppConfig.currentVersion)
+        #expect(model.config.version == AppConfig.baselineVersion)
         #expect(!model.configChangedOnDisk)
         #expect(model.unacknowledgedConfigMigration != nil)
     }
 
+    @Test("a v6 config is editable without an upgrade, and a save writes it as v5")
+    func retiredVersionIsEditable() async throws {
+        let (paths, root) = try legacyPaths(version: 6)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try Data(contentsOf: paths.configFile)
+
+        let model = AppModel(paths: paths)
+        await model.reloadConfigFromDisk()
+        #expect(model.pendingSchemaUpgrade == nil)
+        #expect(!model.configChangedOnDisk)
+        #expect(try Data(contentsOf: paths.configFile) == original)
+
+        try model.updateConfig { $0.showMenuBarIcon.toggle() }
+
+        #expect(model.config.version == 5)
+        let saved = try ConfigStore(paths: paths).reconciliationSnapshot()
+        #expect(saved.config == model.config)
+        #expect(saved.fingerprint == model.configFingerprint)
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 6)) == original)
+        #expect(StateStore(paths: paths).readConfigMigration() == nil)
+    }
+
+    @Test("a v6 migration warning ends once the file is written as v5")
+    func warningEndsWhenTheVersionIsLowered() async throws {
+        let (paths, root) = try legacyPaths(version: 6)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // What a build from `main` left on this Mac.
+        try StateStore(paths: paths).writeConfigMigration(ConfigMigrationRecord(
+            fromVersion: 5, toVersion: 6, migratedAt: Date(), process: "test", machineId: nil
+        ))
+
+        let model = AppModel(paths: paths)
+        #expect(model.unacknowledgedConfigMigration != nil)
+
+        try model.updateConfig { $0.showMenuBarIcon.toggle() }
+        model.refresh()
+        #expect(model.unacknowledgedConfigMigration == nil)
+    }
+
     @Test("the offer only exists for an older schema")
     func offerOnlyForOlderSchema() {
-        #expect(SchemaUpgradeOffer(fileVersion: AppConfig.currentVersion) == nil)
-        #expect(SchemaUpgradeOffer(fileVersion: AppConfig.currentVersion + 1) == nil)
+        #expect(SchemaUpgradeOffer(fileVersion: AppConfig.baselineVersion) == nil)
+        #expect(SchemaUpgradeOffer(fileVersion: AppConfig.newestReadableVersion) == nil)
         let offer = SchemaUpgradeOffer(fileVersion: 3, current: 4)
         #expect(offer?.confirmationMessage.contains("backups stop") == true)
         #expect(offer?.confirmationMessage.contains("config.v3.backup.json") == true)

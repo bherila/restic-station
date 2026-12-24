@@ -150,7 +150,7 @@ import Musl
     @Test func aBackupWhoseDirectoryDidNotSyncIsNotTrusted() throws {
         let (paths, root) = try makePaths()
         defer { try? FileManager.default.removeItem(at: root) }
-        let from = AppConfig.currentVersion - 1
+        let from = AppConfig.baselineVersion - 1
         let legacy = try ConfigStore.makeEncoder().encode(AppConfig(version: from))
         try legacy.write(to: paths.configFile)
         try MachineStore(paths: paths, environment: [:]).save(MachineConfig(machineId: "studio-mac"))
@@ -169,7 +169,7 @@ import Musl
     @Test func anExistingBackupIsConfirmedBeforeItIsTrusted() throws {
         let (paths, root) = try makePaths()
         defer { try? FileManager.default.removeItem(at: root) }
-        let from = AppConfig.currentVersion - 1
+        let from = AppConfig.baselineVersion - 1
         let legacy = try ConfigStore.makeEncoder().encode(AppConfig(version: from))
         try legacy.write(to: paths.configFile)
         try legacy.write(to: paths.configBackupFile(fromVersion: from))
@@ -182,7 +182,7 @@ import Musl
 
         let probe = SyncProbe()
         _ = try DurableFile.$sync.withValue(probe.hook) { try ConfigStore(paths: paths).load() }
-        #expect(try ConfigStore(paths: paths).reconciliationSnapshot().config.version == AppConfig.currentVersion)
+        #expect(try ConfigStore(paths: paths).reconciliationSnapshot().config.version == AppConfig.baselineVersion)
         #expect(probe.calls >= 3, "existing backup's directory, then the config temp and its directory")
     }
 
@@ -205,7 +205,7 @@ import Musl
     @Test func anUnsyncedMigrationBackupLeavesTheSourceAlone() throws {
         let (paths, root) = try makePaths()
         defer { try? FileManager.default.removeItem(at: root) }
-        let legacy = try ConfigStore.makeEncoder().encode(AppConfig(version: AppConfig.currentVersion - 1))
+        let legacy = try ConfigStore.makeEncoder().encode(AppConfig(version: AppConfig.baselineVersion - 1))
         try legacy.write(to: paths.configFile)
         try MachineStore(paths: paths, environment: [:]).save(MachineConfig(machineId: "studio-mac"))
 
@@ -213,16 +213,16 @@ import Musl
             try ConfigStore(paths: paths).load()
         }
 
-        #expect(migrated.version == AppConfig.currentVersion)   // in memory, as before
+        #expect(migrated.version == AppConfig.baselineVersion)   // in memory, as before
         #expect(try Data(contentsOf: paths.configFile) == legacy)
-        let backup = paths.configBackupFile(fromVersion: AppConfig.currentVersion - 1)
+        let backup = paths.configBackupFile(fromVersion: AppConfig.baselineVersion - 1)
         #expect(!FileManager.default.fileExists(atPath: backup.path))
     }
 
     @Test func aMigrationSyncsItsBackupBeforeTheConfig() throws {
         let (paths, root) = try makePaths()
         defer { try? FileManager.default.removeItem(at: root) }
-        try ConfigStore.makeEncoder().encode(AppConfig(version: AppConfig.currentVersion - 1))
+        try ConfigStore.makeEncoder().encode(AppConfig(version: AppConfig.baselineVersion - 1))
             .write(to: paths.configFile)
         try MachineStore(paths: paths, environment: [:]).save(MachineConfig(machineId: "studio-mac"))
         let probe = SyncProbe()
@@ -233,7 +233,7 @@ import Musl
         // (the migration record in state/ has its own durable writer).
         #expect(probe.calls >= 4)
         #expect(FileManager.default.fileExists(
-            atPath: paths.configBackupFile(fromVersion: AppConfig.currentVersion - 1).path
+            atPath: paths.configBackupFile(fromVersion: AppConfig.baselineVersion - 1).path
         ))
     }
 
@@ -265,7 +265,7 @@ import Musl
     @Test func aMigrationWithUnconfirmedDurabilityIsStillRecorded() throws {
         let (paths, root) = try makePaths()
         defer { try? FileManager.default.removeItem(at: root) }
-        let from = AppConfig.currentVersion - 1
+        let from = AppConfig.baselineVersion - 1
         try ConfigStore.makeEncoder().encode(AppConfig(version: from)).write(to: paths.configFile)
         try MachineStore(paths: paths, environment: [:]).save(MachineConfig(machineId: "studio-mac"))
 
@@ -274,7 +274,7 @@ import Musl
             try ConfigStore(paths: paths).load()
         }
 
-        #expect(try ConfigStore(paths: paths).reconciliationSnapshot().config.version == AppConfig.currentVersion)
+        #expect(try ConfigStore(paths: paths).reconciliationSnapshot().config.version == AppConfig.baselineVersion)
         let record = try #require(StateStore(paths: paths).readConfigMigration())
         #expect(record.fromVersion == from)
     }

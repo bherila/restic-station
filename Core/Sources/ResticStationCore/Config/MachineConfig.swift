@@ -27,7 +27,7 @@ import Musl
 /// See `docs/data-model.md` §machine.json.
 public struct MachineConfig: Codable, Equatable, Sendable {
     /// Current `machine.json` schema version. Independent of
-    /// `AppConfig.currentVersion` — the two files version separately.
+    /// `AppConfig`'s version — the two files version separately.
     public static let currentVersion = 1
 
     public var version: Int

@@ -58,7 +58,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let record = try #require(state.readConfigMigration())
         #expect(record.fromVersion == 1)
-        #expect(record.toVersion == AppConfig.currentVersion)
+        #expect(record.toVersion == AppConfig.baselineVersion)
         #expect(record.machineId == "studio-mac")
         #expect(record.needsAcknowledgement)
 
@@ -93,7 +93,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let migrated = try store.load()
 
-        #expect(migrated.version == AppConfig.currentVersion)
+        #expect(migrated.version == AppConfig.baselineVersion)
         #expect(try Data(contentsOf: paths.configFile) == original)
         #expect(StateStore(paths: paths).readConfigMigration() == nil)
     }
@@ -108,7 +108,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let migrated = try store.load()
 
-        #expect(migrated.version == AppConfig.currentVersion)
+        #expect(migrated.version == AppConfig.baselineVersion)
         // Moved, not copied: the deprecated field is cleared once the value
         // is safely recorded host-locally.
         #expect(migrated.resticPath == nil)
@@ -116,7 +116,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         // …and it was persisted, so the next load is a plain v2 read.
         let onDisk = try ConfigStore.makeDecoder().decode(AppConfig.self, from: Data(contentsOf: paths.configFile))
-        #expect(onDisk.version == AppConfig.currentVersion)
+        #expect(onDisk.version == AppConfig.baselineVersion)
         #expect(onDisk.resticPath == nil)
     }
 
@@ -211,7 +211,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         #expect(try Data(contentsOf: paths.configV1BackupFile) == sentinel)
         // The migration still happened.
         let onDisk = try ConfigStore.makeDecoder().decode(AppConfig.self, from: Data(contentsOf: paths.configFile))
-        #expect(onDisk.version == AppConfig.currentVersion)
+        #expect(onDisk.version == AppConfig.baselineVersion)
     }
 
     /// A v1 config that is *invalid* is a hard error at its own version — it
@@ -265,7 +265,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let migrated = try store.load()
 
-        #expect(migrated.version == AppConfig.currentVersion)
+        #expect(migrated.version == AppConfig.baselineVersion)
         #expect(migrated.resticPath == nil)
         #expect(try MachineStore(paths: paths, environment: [:]).load().resticPath == nil)
     }
@@ -309,7 +309,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let loaded = try store.load()
 
-        #expect(loaded.version == AppConfig.currentVersion)
+        #expect(loaded.version == AppConfig.baselineVersion)
         // Nothing else about the config changed — every set's purgeExcludes
         // decoded to [] and every other field is untouched.
         for set in loaded.sets {
@@ -329,7 +329,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         // ...and config.json itself now holds the migrated (v3) content.
         let onDisk = try ConfigStore.makeDecoder().decode(AppConfig.self, from: Data(contentsOf: paths.configFile))
-        #expect(onDisk.version == AppConfig.currentVersion)
+        #expect(onDisk.version == AppConfig.baselineVersion)
     }
 
     /// v3 → current: a pure version bump whose absent `onlineOnlyFiles`
@@ -354,7 +354,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let loaded = try store.load()
 
-        #expect(loaded.version == AppConfig.currentVersion)
+        #expect(loaded.version == AppConfig.baselineVersion)
         #expect(!loaded.sets.isEmpty)
         for set in loaded.sets {
             #expect(set.onlineOnlyFiles == .skip)
@@ -364,7 +364,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         #expect(v3Backup.lastPathComponent == "config.v3.backup.json")
         #expect(try Data(contentsOf: v3Backup) == original)
         let onDisk = try JSONSerialization.jsonObject(with: Data(contentsOf: paths.configFile)) as? [String: Any]
-        #expect(onDisk?["version"] as? Int == AppConfig.currentVersion)
+        #expect(onDisk?["version"] as? Int == AppConfig.baselineVersion)
         let onDiskSets = onDisk?["sets"] as? [[String: Any]] ?? []
         #expect(!onDiskSets.isEmpty && onDiskSets.allSatisfy { $0["onlineOnlyFiles"] as? String == "skip" })
     }
@@ -387,7 +387,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let loaded = try store.load()
 
-        #expect(loaded.version == AppConfig.currentVersion)
+        #expect(loaded.version == AppConfig.baselineVersion)
         // The v1 backup is untouched...
         #expect(try Data(contentsOf: paths.configV1BackupFile) == preexistingV1Backup)
         // ...and a *separate*, correct v2 backup was written alongside it,
@@ -458,7 +458,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         try Data(#"{"version":999,"resticPath":null,"showMenuBarIcon":true,"sets":[]}"#.utf8)
             .write(to: paths.configFile)
 
-        #expect(throws: ConfigError.newerVersion(found: 999, supported: AppConfig.currentVersion)) {
+        #expect(throws: ConfigError.newerVersion(found: 999, supported: AppConfig.newestReadableVersion)) {
             _ = try store.load()
         }
         #expect(!FileManager.default.fileExists(atPath: paths.configV1BackupFile.path))
@@ -479,7 +479,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         let result = store.migrateToCurrentVersion(decoded, originalBytes: original)
 
         #expect(result.backupWritten)
-        #expect(result.config.version == AppConfig.currentVersion)
+        #expect(result.config.version == AppConfig.baselineVersion)
         #expect(result.config.resticPath == nil)
         // Side effects (v1 backup, machine.json adoption) happened...
         #expect(FileManager.default.fileExists(atPath: paths.configV1BackupFile.path))
@@ -534,7 +534,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let loaded = try store.load()
 
-        #expect(loaded.version == AppConfig.currentVersion)
+        #expect(loaded.version == AppConfig.baselineVersion)
         #expect(!loaded.sets.isEmpty)
         for set in loaded.sets {
             #expect(set.usesGlobalExcludes)
@@ -543,35 +543,13 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         #expect(v4Backup.lastPathComponent == "config.v4.backup.json")
         #expect(try Data(contentsOf: v4Backup) == original)
         let onDisk = try JSONSerialization.jsonObject(with: Data(contentsOf: paths.configFile)) as? [String: Any]
-        #expect(onDisk?["version"] as? Int == AppConfig.currentVersion)
+        #expect(onDisk?["version"] as? Int == AppConfig.baselineVersion)
         let onDiskSets = onDisk?["sets"] as? [[String: Any]] ?? []
         #expect(!onDiskSets.isEmpty && onDiskSets.allSatisfy { $0["usesGlobalExcludes"] as? Bool == true })
     }
 
-    /// v5 → v6: nothing but the number changes, and the v5 bytes are kept.
-    @Test func aV5ConfigIsMigratedToV6WithItsSetsUnchanged() throws {
-        let (store, paths, cleanup) = try makeStore()
-        defer { cleanup() }
-        let set = BackupSet(
-            id: UUID(), name: "Projects", sources: ["/workspace"], schedule: .daily(hour: 2, minute: 0),
-            destinations: [Destination(id: UUID(), label: "Archive", repoURL: "/archive", isPrimary: true)]
-        )
-        let original = try ConfigStore.makeEncoder().encode(AppConfig(version: 5, sets: [set]))
-        try original.write(to: paths.configFile)
-
-        #expect(try store.load(.inspecting).sets == [set])
-        #expect(try Data(contentsOf: paths.configFile) == original, "inspecting never migrates")
-
-        let migrated = try store.load(.migrating)
-
-        #expect(migrated.version == 6)
-        #expect(migrated.sets == [set])
-        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 5)) == original)
-    }
-
     /// Builds from `main` migrated configs to v6 before any release did, so
-    /// a file already at 6 (a literal, not `currentVersion`) must load as it
-    /// is and back up.
+    /// a file already at 6 must load as it is and back up.
     @Test func aV6ConfigLoadsUnchangedAndBacksUp() async throws {
         let env = BackupEngineTests.makeEnv(script: [], retention: nil, reachableSecondaries: [])
         defer { env.cleanUp() }
@@ -609,7 +587,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let preview = ConfigStore.previewMigration(decoded)
 
-        #expect(preview.version == AppConfig.currentVersion)
+        #expect(preview.version == AppConfig.baselineVersion)
         // resticPath is left exactly as decoded — previewMigration does not
         // simulate the relocation.
         #expect(preview.resticPath == decoded.resticPath)
@@ -644,13 +622,13 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         let inspection = try store.inspect()
 
         #expect(try dataDirectoryContents(paths) == before)
-        #expect(inspection.config.version == AppConfig.currentVersion)
+        #expect(inspection.config.version == AppConfig.baselineVersion)
         #expect(inspection.onDiskVersion == 1)
         #expect(inspection.migrationPending)
         // Not relocated: it stays the fallback `machine.json` does not override.
         #expect(inspection.config.resticPath == "/opt/homebrew/bin/restic")
         let warning = try #require(inspection.pendingMigrationWarning)
-        #expect(warning.contains("schema v1") && warning.contains("v\(AppConfig.currentVersion)"))
+        #expect(warning.contains("schema v1") && warning.contains("v\(AppConfig.baselineVersion)"))
         // Every kind of trigger, including the repository commands that are
         // not backups (Codex on #193).
         for trigger in ["backups", "restore", "unlock", "purge apply", "configuration", "scheduled run"] {
@@ -694,7 +672,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         #expect(inspected.config == migrated)
         // Now current on disk: nothing is pending.
         let after = try store.inspect()
-        #expect(after.onDiskVersion == AppConfig.currentVersion)
+        #expect(after.onDiskVersion == AppConfig.baselineVersion)
         #expect(!after.migrationPending)
         #expect(after.pendingMigrationWarning == nil)
     }
@@ -711,7 +689,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         try Data(#"{"version":999,"resticPath":null,"showMenuBarIcon":true,"sets":[]}"#.utf8)
             .write(to: paths.configFile)
         let before = try dataDirectoryContents(paths)
-        #expect(throws: ConfigError.newerVersion(found: 999, supported: AppConfig.currentVersion)) {
+        #expect(throws: ConfigError.newerVersion(found: 999, supported: AppConfig.newestReadableVersion)) {
             _ = try store.inspect()
         }
         #expect(try dataDirectoryContents(paths) == before)

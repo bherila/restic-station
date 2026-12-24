@@ -285,7 +285,7 @@ final class AppModel: ObservableObject {
             let snapshot = try configStore.reconciliationSnapshot()
             loadedConfig = snapshot.config
             loadedConfigFingerprint = snapshot.fingerprint
-            configReloadRequired = snapshot.config.version < AppConfig.currentVersion
+            configReloadRequired = snapshot.config.version < AppConfig.baselineVersion
         } catch {
             // A default, empty config keeps the UI alive and explainable;
             // `configLoadError` blocks writes so nothing is clobbered.
@@ -430,6 +430,8 @@ final class AppModel: ObservableObject {
                 "Settings are still being migrated. Wait for Reload Settings to finish before saving."
             )
         }
+        // The model has to hold what the save writes: a v6 file is saved as v5.
+        let newConfig = configStore.asWritten(newConfig)
         let editFingerprint = expectedFingerprint ?? configFingerprint
         let installedFingerprint: String
         do {
@@ -521,7 +523,7 @@ final class AppModel: ObservableObject {
             let snapshot: ConfigSnapshot
             if !schemaUpgradeConfirmed,
                let unmigrated = try? configStore.reconciliationSnapshot(),
-               unmigrated.config.version < AppConfig.currentVersion {
+               unmigrated.config.version < AppConfig.baselineVersion {
                 snapshot = unmigrated
             } else {
                 snapshot = try await configSnapshotLoader()
@@ -562,7 +564,7 @@ final class AppModel: ObservableObject {
             // when config.lock is structurally unavailable. Keep writes
             // blocked until a later reload can actually install the current
             // schema; repairing the lock alone need not change the file hash.
-            configReloadRequired = snapshot.config.version < AppConfig.currentVersion
+            configReloadRequired = snapshot.config.version < AppConfig.baselineVersion
             pendingSchemaUpgrade = schemaUpgradeConfirmed
                 ? nil
                 : SchemaUpgradeOffer(fileVersion: snapshot.config.version)
@@ -716,7 +718,14 @@ final class AppModel: ObservableObject {
     }
 
     private func recomputeDerivedState() {
-        let migration = stateWatcher.configMigration.flatMap { $0.needsAcknowledgement ? $0 : nil }
+        // The file's version is known only while the loaded config is what is
+        // on disk; otherwise the warning stays.
+        let onDiskVersion = configFileProblem == nil && stateWatcher.configFileFingerprint == configFingerprint
+            ? config.version
+            : nil
+        let migration = stateWatcher.configMigration.flatMap {
+            $0.needsAcknowledgement && $0.applies(toFileAt: onDiskVersion) ? $0 : nil
+        }
         if unacknowledgedConfigMigration != migration {
             unacknowledgedConfigMigration = migration
         }
@@ -1016,13 +1025,16 @@ enum AppModelError: LocalizedError {
 
 // MARK: - SchemaUpgradeOffer
 
-/// `config.json` is at `fromVersion`, older than this build's schema.
+/// `config.json` is at `fromVersion`, older than any version this build
+/// writes, so opening it for editing means migrating it. A retired version is
+/// newer, not older: it stays editable and the next save writes it at the
+/// version its contents require.
 struct SchemaUpgradeOffer: Equatable {
     let fromVersion: Int
     let toVersion: Int
 
     /// `nil` unless `fileVersion` is older than this build's schema.
-    init?(fileVersion: Int, current: Int = AppConfig.currentVersion) {
+    init?(fileVersion: Int, current: Int = AppConfig.baselineVersion) {
         guard fileVersion < current else { return nil }
         fromVersion = fileVersion
         toVersion = current

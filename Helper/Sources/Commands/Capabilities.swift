@@ -47,7 +47,7 @@ struct Capabilities: AsyncParsableCommand, JSONRenderable {
         var lines = [
             "\(document.application.name) \(document.application.version) on \(document.platform.rawValue)",
             "  \(restic) (minimum \(document.restic.minimumVersion))",
-            "  config.json schema: \(document.configSchema.current)",
+            "  config.json schema: writes \(document.configSchema.current), reads up to \(document.configSchema.newestReadable)",
             "  scheduler: \(document.scheduler.kind), managed by the \(document.scheduler.managedBy)",
             "  secret backend: \(document.secretBackend.kind ?? "invalid — \(document.secretBackend.reason ?? "")")",
             "  backup dry-run: \(describe(document.features.backupDryRun))",

@@ -440,6 +440,14 @@ public struct ConfigMigrationRecord: Codable, Equatable, Sendable {
 
     public var needsAcknowledgement: Bool { acknowledgedAt == nil }
 
+    /// Whether the fleet warning still holds for a `config.json` that is at
+    /// `version` now. A file written at a lower version since (v6 back to v5)
+    /// no longer stops the hosts the warning is about. `nil`, for a file
+    /// whose version is not known, keeps the warning.
+    public func applies(toFileAt version: Int?) -> Bool {
+        version.map { $0 >= toVersion } ?? true
+    }
+
     /// The one sentence every surface uses for the fleet consequence.
     public static func fleetWarning(from: Int, to: Int) -> String {
         "config.json was upgraded from schema v\(from) to v\(to). Every machine that shares it, "

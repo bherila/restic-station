@@ -191,8 +191,11 @@ struct Status: AsyncParsableCommand, JSONRenderable {
             LockingHealthFailure(scope: .machine, failure: $0)
         }
         // Only an unacknowledged record is a warning; an acknowledged one is
-        // still reported, so the last migration stays discoverable.
+        // still reported, so the last migration stays discoverable. One the
+        // file has since moved back below is neither: its message would tell
+        // the operator to upgrade hosts that are working.
         let configMigration = stateStore.readConfigMigration()
+            .flatMap { $0.applies(toFileAt: inspection.onDiskVersion) ? $0 : nil }
         let migrationUnacknowledged = configMigration?.needsAcknowledgement == true
         let health = HealthDerivation.appHealth(
             setHealths: setHealths,
@@ -800,7 +803,8 @@ struct StatusReport: Encodable {
     let sets: [SetStatus]
     var auditFailures: [AuditFailure] = []
     /// The last schema migration this host wrote to the shared config
-    /// (`state/config-migration.json`), or `null` if there has been none.
+    /// (`state/config-migration.json`), or `null` if there has been none or
+    /// the file has since been written at a lower version.
     var configMigration: ConfigMigration?
     /// `config.json` is an older schema that this command read without
     /// rewriting (#191), or `null` when it is current or absent.
@@ -856,7 +860,7 @@ struct StatusReport: Encodable {
                 return nil
             }
             fromVersion = from
-            toVersion = AppConfig.currentVersion
+            toVersion = inspection.config.version
             self.message = message
         }
     }

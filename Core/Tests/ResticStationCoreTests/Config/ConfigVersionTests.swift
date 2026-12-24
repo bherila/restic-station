@@ -1,0 +1,300 @@
+import Foundation
+import Testing
+@testable import ResticStationCore
+
+/// A config is written at the lowest schema version that covers what is in
+/// it, whatever version it was read at (`docs/data-model.md` §Versioning &
+/// migration). Literal version numbers on purpose: 5 is what every released
+/// host reads, and 6 is retired.
+@Suite struct ConfigVersionTests {
+    private func makeStore(
+        _ versions: ConfigStore.VersionPolicy = .current
+    ) throws -> (store: ConfigStore, paths: AppPaths, cleanup: () -> Void) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("restic-station-version-\(UUID().uuidString)", isDirectory: true)
+        let paths = AppPaths(root: root)
+        try paths.ensureDirectories()
+        try MachineStore(paths: paths, environment: [:]).save(MachineConfig(machineId: "studio-mac"))
+        return (ConfigStore(paths: paths, versions: versions), paths, {
+            try? FileManager.default.removeItem(at: root)
+        })
+    }
+
+    private func config(version: Int, named name: String = "Projects") -> AppConfig {
+        AppConfig(version: version, sets: [
+            BackupSet(
+                id: UUID(), name: name, sources: ["/src"], schedule: .daily(hour: 3, minute: 0),
+                destinations: [Destination(id: UUID(), label: "Primary", repoURL: "/repo", isPrimary: true)]
+            ),
+        ])
+    }
+
+    /// A v6 file as a build from `main` wrote it, with a `syncFolders` key
+    /// that no `AppConfig` field reads any more.
+    private func v6Bytes(_ config: AppConfig, marker: String = "photos") throws -> Data {
+        let encoded = try ConfigStore.makeEncoder().encode(config)
+        var object = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var sets = try #require(object["sets"] as? [[String: Any]])
+        sets[0]["syncFolders"] = [["localPath": "/src/\(marker)"]]
+        object["sets"] = sets
+        object["version"] = 6
+        return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .prettyPrinted])
+    }
+
+    private func onDiskVersion(_ paths: AppPaths) throws -> Int {
+        try ConfigStore.makeDecoder().decode(AppConfig.self, from: Data(contentsOf: paths.configFile)).version
+    }
+
+    private func versionBackups(_ paths: AppPaths) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: paths.root.path)
+            .filter { $0.hasPrefix("config.v") }.sorted()
+    }
+
+    // MARK: - What is written
+
+    @Test func everyConfigIsWrittenAsV5AndTheRetiredVersionNever() throws {
+        #expect(AppConfig().version == 5)
+        #expect(AppConfig.newestReadableVersion == 6)
+        #expect(AppConfig.retiredVersions == [6])
+
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        for version in 1...6 {
+            try store.save(config(version: version))
+            #expect(try onDiskVersion(paths) == 5)
+        }
+        #expect(try versionBackups(paths) == [], "no save changed the version of the file")
+    }
+
+    // MARK: - Retired v6
+
+    @Test func noLoadRewritesAV6File() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let original = try v6Bytes(config(version: 6))
+        try original.write(to: paths.configFile)
+
+        #expect(try store.load(.migrating).version == 6)
+        #expect(try store.load(.inspecting).version == 6)
+        #expect(try store.snapshot().fingerprint == SHA256Digest.hex(original))
+        let inspection = try store.inspect()
+        #expect(!inspection.migrationPending)
+        #expect(inspection.pendingMigrationWarning == nil)
+
+        #expect(try Data(contentsOf: paths.configFile) == original)
+        #expect(try versionBackups(paths) == [])
+        #expect(StateStore(paths: paths).readConfigMigration() == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func theNextSaveWritesV5AndKeepsTheV6Bytes(comparingRevision: Bool) throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let original = try v6Bytes(config(version: 6))
+        try original.write(to: paths.configFile)
+
+        var edited = try store.load()
+        edited.showMenuBarIcon.toggle()
+        if comparingRevision {
+            let installed = try store.save(edited, ifUnchangedFrom: SHA256Digest.hex(original))
+            #expect(installed == (try store.currentFileFingerprint()))
+        } else {
+            try store.save(edited)
+        }
+
+        #expect(try onDiskVersion(paths) == 5)
+        #expect(try store.load() == store.asWritten(edited))
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 6)) == original)
+        #expect(try versionBackups(paths) == ["config.v6.backup.json"])
+        #expect(StateStore(paths: paths).readConfigMigration() == nil, "no other host has to change")
+
+        // The file is v5 now, so a later save leaves the backup as it is.
+        edited.showMenuBarIcon.toggle()
+        try store.save(edited)
+        #expect(try versionBackups(paths) == ["config.v6.backup.json"])
+    }
+
+    @Test func rewritingAtTheRequiredVersionIsTheSameSaveWithoutAnEdit() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        #expect(try store.rewriteAtRequiredVersion() == nil, "an absent file is not created")
+        #expect(!FileManager.default.fileExists(atPath: paths.configFile.path))
+
+        let source = config(version: 6)
+        let original = try v6Bytes(source)
+        try original.write(to: paths.configFile)
+
+        let backup = try store.rewriteAtRequiredVersion()
+
+        #expect(backup == paths.configBackupFile(fromVersion: 6))
+        #expect(try store.load() == store.asWritten(source))
+        #expect(try onDiskVersion(paths) == 5)
+        #expect(try store.rewriteAtRequiredVersion() == nil)
+    }
+
+    /// A build from `main` sharing the file turns v5 back into v6, so a
+    /// second change of version can meet the first one's backup.
+    @Test func anExistingBackupIsNeverOverwrittenNorTakenForOtherBytes() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let source = config(version: 6)
+        let first = try v6Bytes(source, marker: "first")
+        let second = try v6Bytes(source, marker: "second")
+
+        for original in [first, second, first, second] {
+            try original.write(to: paths.configFile)
+            try store.save(source)
+            #expect(try onDiskVersion(paths) == 5)
+        }
+
+        #expect(try versionBackups(paths) == ["config.v6.backup-2.json", "config.v6.backup.json"])
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 6)) == first)
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 6, copy: 2)) == second)
+    }
+
+    /// Every sync of the v6 → v5 save in turn: backup, its directory, the
+    /// temp file, the config's directory. What is on disk after a failure is
+    /// what a crash there leaves.
+    @Test(arguments: 1...4)
+    func aFailureAtAnyStepLosesNothing(failingSync: Int) throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let source = config(version: 6)
+        let original = try v6Bytes(source)
+        try original.write(to: paths.configFile)
+        let probe = DurableFileTests.SyncProbe(failing: [failingSync])
+
+        let save = { try DurableFile.$sync.withValue(probe.hook) { try store.save(source) } }
+        if failingSync < 4 {
+            #expect(throws: LockFailure.self) { try save() }
+            #expect(try Data(contentsOf: paths.configFile) == original)
+        } else {
+            // After the rename nothing throws (`DurableFile`).
+            try save()
+            #expect(try onDiskVersion(paths) == 5)
+        }
+        #expect(probe.calls == failingSync, "the save has exactly the four steps")
+
+        try store.save(source)
+        #expect(try onDiskVersion(paths) == 5)
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 6)) == original)
+        #expect(try versionBackups(paths) == ["config.v6.backup.json"])
+    }
+
+    /// A crash while the backup itself was being written leaves part of it
+    /// under the final name.
+    @Test func aBackupCutShortByACrashIsNotTrusted() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let source = config(version: 6)
+        let original = try v6Bytes(source)
+        try original.write(to: paths.configFile)
+        try original.prefix(20).write(to: paths.configBackupFile(fromVersion: 6))
+
+        try store.save(source)
+
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 6)) == original.prefix(20))
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 6, copy: 2)) == original)
+    }
+
+    @Test func aStaleEditIsRefusedAndBacksUpNothing() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let source = config(version: 6)
+        try v6Bytes(source, marker: "reviewed").write(to: paths.configFile)
+        let reviewed = try store.currentFileFingerprint()
+        let replacement = try v6Bytes(source, marker: "replacement")
+        try replacement.write(to: paths.configFile)
+
+        #expect(throws: ConfigStoreError.changedOnDisk) {
+            try store.save(source, ifUnchangedFrom: reviewed)
+        }
+
+        #expect(try Data(contentsOf: paths.configFile) == replacement)
+        #expect(try versionBackups(paths) == [])
+    }
+
+    /// A confirmation binds the version along with everything else, so one
+    /// given for the v6 file is refused, not reused, once it is written as v5.
+    @Test func aPurgeConfirmationDoesNotOutliveTheChangeOfVersion() throws {
+        let (store, _, cleanup) = try makeStore()
+        defer { cleanup() }
+        let reviewed = config(version: 6)
+        #expect(
+            try PreviewTokenStore.purgeFingerprint(reviewed, executableIdentity: "restic")
+                != PreviewTokenStore.purgeFingerprint(store.asWritten(reviewed), executableIdentity: "restic")
+        )
+    }
+
+    // MARK: - Newer than this build reads
+
+    @Test func aNewerFileIsRefusedAndKept() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let newer = try ConfigStore.makeEncoder().encode(config(version: 7))
+        try newer.write(to: paths.configFile)
+        let refusal = ConfigError.newerVersion(found: 7, supported: 6)
+
+        #expect(throws: refusal) { try store.load(.migrating) }
+        #expect(throws: refusal) { try store.load(.inspecting) }
+        #expect(throws: refusal) { try store.snapshot() }
+        #expect(throws: refusal) { try store.reconciliationSnapshot() }
+        #expect(throws: refusal) { try store.rewriteAtRequiredVersion() }
+
+        #expect(try Data(contentsOf: paths.configFile) == newer)
+        #expect(try versionBackups(paths) == [])
+    }
+
+    // MARK: - A future version, through the test seam
+
+    /// A build in which a set named "needs 7" uses a feature v6 readers lack.
+    private static let future = ConfigStore.VersionPolicy(
+        newestReadable: 7,
+        required: { $0.sets.contains { $0.name == "needs 7" } ? 7 : $0.requiredVersion }
+    )
+
+    @Test func onlyAConfigThatUsesTheFeatureIsWrittenAtItsVersion() throws {
+        let (store, paths, cleanup) = try makeStore(Self.future)
+        defer { cleanup() }
+        let today = ConfigStore(paths: paths)
+        let without = config(version: 5)
+
+        try store.save(without)
+        _ = try store.load()
+        #expect(try onDiskVersion(paths) == 5)
+        #expect(try today.load() == without, "updating changes nothing for hosts on today's build")
+        #expect(StateStore(paths: paths).readConfigMigration() == nil)
+
+        let v5Bytes = try Data(contentsOf: paths.configFile)
+        let using = config(version: 5, named: "needs 7")
+        let fingerprint = try store.save(using, ifUnchangedFrom: SHA256Digest.hex(v5Bytes))
+
+        #expect(try onDiskVersion(paths) == 7)
+        #expect(try store.load() == store.asWritten(using))
+        #expect(try store.currentFileFingerprint() == fingerprint, "loading it rewrites nothing")
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 5)) == v5Bytes)
+        #expect(throws: ConfigError.newerVersion(found: 7, supported: 6)) { try today.load() }
+        // Now, and only now, every host has to be upgraded.
+        let record = try #require(StateStore(paths: paths).readConfigMigration())
+        #expect(record.fromVersion == 5)
+        #expect(record.toVersion == 7)
+        #expect(record.needsAcknowledgement)
+        #expect(record.applies(toFileAt: 7))
+
+        // Removing the feature lets those hosts back in, and ends the warning.
+        try store.save(without)
+        #expect(try today.load() == without)
+        #expect(!record.applies(toFileAt: try onDiskVersion(paths)))
+        #expect(StateStore(paths: paths).readConfigMigration() == record, "lowering records nothing")
+    }
+
+    @Test func theMigrationWarningHoldsUntilTheFileIsLowered() {
+        let record = ConfigMigrationRecord(
+            fromVersion: 5, toVersion: 6, migratedAt: Date(), process: "test", machineId: nil
+        )
+        #expect(record.applies(toFileAt: 6))
+        #expect(record.applies(toFileAt: 7))
+        #expect(record.applies(toFileAt: nil))
+        #expect(!record.applies(toFileAt: 5))
+    }
+}

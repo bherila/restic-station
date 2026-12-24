@@ -27,9 +27,43 @@ public struct ConfigStore: Sendable {
     /// `resticPath`; the id it round-trips must be the one already on disk.
     private let machineStore: MachineStore
 
+    /// Which versions this store reads, and which one it writes a config at.
+    /// Only tests pass anything but `.current`, to prove that a feature that
+    /// needs a newer version works before there is one.
+    struct VersionPolicy: Sendable {
+        var newestReadable: Int
+        var required: @Sendable (AppConfig) -> Int
+
+        static let current = VersionPolicy(
+            newestReadable: AppConfig.newestReadableVersion,
+            required: { $0.requiredVersion }
+        )
+    }
+
+    private let versions: VersionPolicy
+
     public init(paths: AppPaths) {
+        self.init(paths: paths, versions: .current)
+    }
+
+    init(paths: AppPaths, versions: VersionPolicy) {
         self.paths = paths
         self.machineStore = MachineStore.persistentIdentity(paths: paths)
+        self.versions = versions
+    }
+
+    /// `config` with the version a save writes it at, whatever version it was
+    /// read with.
+    public func asWritten(_ config: AppConfig) -> AppConfig {
+        var written = config
+        written.version = versions.required(config)
+        return written
+    }
+
+    private func requireReadable(_ config: AppConfig) throws {
+        guard config.version <= versions.newestReadable else {
+            throw ConfigError.newerVersion(found: config.version, supported: versions.newestReadable)
+        }
     }
 
     /// The temp file `save(_:)` writes before `rename(2)`-ing it over
@@ -88,11 +122,9 @@ public struct ConfigStore: Sendable {
             return ConfigSnapshot(bytes: Data(), fingerprint: "absent", config: AppConfig())
         }
         let decoded = try Self.makeDecoder().decode(AppConfig.self, from: bytes)
-        if decoded.version > AppConfig.currentVersion {
-            throw ConfigError.newerVersion(found: decoded.version, supported: AppConfig.currentVersion)
-        }
+        try requireReadable(decoded)
         try decoded.validate()
-        guard decoded.version == AppConfig.currentVersion else {
+        guard decoded.version >= AppConfig.baselineVersion else {
             guard migrationAllowed else {
                 return ConfigSnapshot(
                     bytes: bytes,
@@ -150,8 +182,8 @@ public struct ConfigStore: Sendable {
 
     /// Missing file → default empty config. Version newer than this build
     /// supports → `ConfigError.newerVersion`. Otherwise decodes, validates
-    /// (`AppConfig.validate()` is called on every load) and, for an older
-    /// schema version, migrates — see ``migrateToCurrentVersion(_:original:)``.
+    /// (`AppConfig.validate()` is called on every load) and, for a file below
+    /// the baseline version, migrates — see ``migrateToCurrentVersion(_:original:)``.
     ///
     /// The returned config still carries every `machines` override key: it
     /// is the *shared*, machine-agnostic view. Call
@@ -190,8 +222,8 @@ public struct ConfigStore: Sendable {
     ///
     /// The same checks as ``load()``: a newer schema is
     /// `ConfigError.newerVersion`, and the file is validated at its own
-    /// version. An older schema is then converted with
-    /// ``previewMigration(_:)``. That is the whole in-memory effect of every
+    /// version. A file below the baseline version is then converted with
+    /// ``asWritten(_:)``. That is the whole in-memory effect of every
     /// migration step so far, since each is a pure version bump. The one
     /// value a real migration moves, a deprecated top-level `resticPath`, is
     /// left in place, where it is still read as the fallback when
@@ -205,14 +237,12 @@ public struct ConfigStore: Sendable {
                 return ConfigInspection(config: AppConfig(), onDiskVersion: nil)
             }
             let decoded = try Self.makeDecoder().decode(AppConfig.self, from: bytes)
-            if decoded.version > AppConfig.currentVersion {
-                throw ConfigError.newerVersion(found: decoded.version, supported: AppConfig.currentVersion)
-            }
+            try requireReadable(decoded)
             try decoded.validate()
-            guard decoded.version < AppConfig.currentVersion else {
+            guard decoded.version < AppConfig.baselineVersion else {
                 return ConfigInspection(config: decoded, onDiskVersion: decoded.version)
             }
-            return ConfigInspection(config: Self.previewMigration(decoded), onDiskVersion: decoded.version)
+            return ConfigInspection(config: asWritten(decoded), onDiskVersion: decoded.version)
         }
     }
 
@@ -230,16 +260,17 @@ public struct ConfigStore: Sendable {
         let data = try Data(contentsOf: paths.configFile)
         let config = try Self.makeDecoder().decode(AppConfig.self, from: data)
 
-        if config.version > AppConfig.currentVersion {
-            throw ConfigError.newerVersion(found: config.version, supported: AppConfig.currentVersion)
-        }
+        try requireReadable(config)
 
         // Validate the file as it was written, before migrating: a config
         // that is not valid at its own version is a hard error, and must not
         // cause a backup file or a rewritten config.json to be produced.
         try config.validate()
 
-        guard config.version < AppConfig.currentVersion else {
+        // A file at or above the baseline version is never rewritten by a
+        // load, a retired version included; the next save writes it at the
+        // version it requires.
+        guard config.version < AppConfig.baselineVersion else {
             return config
         }
         guard migrationAllowed else { return config }
@@ -263,8 +294,8 @@ public struct ConfigStore: Sendable {
 
     // MARK: - Migration
 
-    /// Any older version → current (`docs/data-model.md` §Versioning &
-    /// migration).
+    /// Any version below the baseline → the version its contents require
+    /// (`docs/data-model.md` §Versioning & migration).
     ///
     /// Neither step so far needs a data change, because both new keys have a
     /// meaning when absent:
@@ -288,7 +319,6 @@ public struct ConfigStore: Sendable {
     ///   exists precisely so a cache directory does not have to be named in
     ///   every set on every machine (`docs/data-model.md` §v4 → v5). Still a
     ///   pure version bump; no value is written.
-    /// - **v5 → v6.** No field changed (`docs/data-model.md` §v5 → v6).
     ///
     /// The pre-migration bytes are copied to `config.v<from>.backup.json`,
     /// keyed by the version being migrated *from*, so each step of the chain
@@ -332,8 +362,7 @@ public struct ConfigStore: Sendable {
         _ loaded: AppConfig,
         originalBytes: Data
     ) -> (config: AppConfig, backupWritten: Bool) {
-        var migrated = loaded
-        migrated.version = AppConfig.currentVersion
+        var migrated = asWritten(loaded)
 
         if let configResticPath = loaded.resticPath, !configResticPath.isEmpty {
             do {
@@ -384,7 +413,7 @@ public struct ConfigStore: Sendable {
     /// exact `resticPath` handling is only guaranteed by actually installing.
     public static func previewMigration(_ loaded: AppConfig) -> AppConfig {
         var migrated = loaded
-        migrated.version = AppConfig.currentVersion
+        migrated.version = loaded.requiredVersion
         return migrated
     }
 
@@ -437,14 +466,74 @@ public struct ConfigStore: Sendable {
     /// fractional seconds), writes to a temp file in the same directory,
     /// then `rename(2)`s it over `configFile` — atomic even if a previous
     /// write crashed and left a stale temp file behind.
+    ///
+    /// Written at the version ``asWritten(_:)`` gives it. When that is not
+    /// the version on disk, the replaced bytes are backed up first.
     public func save(_ config: AppConfig) throws {
-        try config.validate()
+        let written = asWritten(config)
+        try written.validate()
         try paths.ensureDirectories()
 
-        let data = try Self.makeEncoder().encode(config)
+        let data = try Self.makeEncoder().encode(written)
         try withConfigWriteLock {
+            let replaced = try backUpIfVersionChanges(try readConfigBytes(), to: written.version)
             try persist(data)
+            recordIfRaised(from: replaced?.version, to: written.version)
         }
+    }
+
+    /// Writes a readable file at the version its contents require, as the
+    /// next save would: a retired v6 file becomes v5. For `config upgrade`,
+    /// after a migrating load.
+    ///
+    /// - Returns: the backup of the replaced bytes, or `nil` when the file
+    ///   already has that version and nothing was written.
+    public func rewriteAtRequiredVersion() throws -> URL? {
+        let onDisk = try reconciliationSnapshot()
+        guard onDisk.config.version != asWritten(onDisk.config).version else { return nil }
+        return try saveIfUnchanged(onDisk.config, from: onDisk.fingerprint).backup
+    }
+
+    /// A save that changes the file's version keeps the replaced bytes, for
+    /// the same reason a migration does: they are the only copy of anything
+    /// this build does not read, such as the `syncFolders` of a v6 file.
+    /// Throws, with `config.json` untouched, when they cannot be kept.
+    ///
+    /// Bytes with no readable version have no versioned backup. The only
+    /// caller that replaces such a file is `config import`, which has already
+    /// copied it.
+    private func backUpIfVersionChanges(_ bytes: Data?, to version: Int) throws -> (version: Int, backup: URL)? {
+        struct Versioned: Decodable { let version: Int }
+        guard let bytes,
+              let onDisk = try? Self.makeDecoder().decode(Versioned.self, from: bytes).version,
+              onDisk != version
+        else { return nil }
+        return (onDisk, try preserve(bytes, version: onDisk))
+    }
+
+    /// Copies `bytes` to `config.v<version>.backup.json`, or to the first free
+    /// `config.v<version>.backup-<n>.json` when that name holds something
+    /// else. Never overwrites: the existing backup may be from an earlier
+    /// change of version (a `main` build sharing the file writes v6 again), or
+    /// be one that a crash cut short.
+    private func preserve(_ bytes: Data, version: Int) throws -> URL {
+        var copy = 1
+        while true {
+            let backup = paths.configBackupFile(fromVersion: version, copy: copy)
+            if try DurableFile.createExclusive(bytes, at: backup) { return backup }
+            if (try? Data(contentsOf: backup)) == bytes {
+                try DurableFile.syncDirectory(of: backup)
+                return backup
+            }
+            copy += 1
+        }
+    }
+
+    /// Only a raised version needs anything of the other hosts sharing the
+    /// file. What reads the replaced version also reads a lower one.
+    private func recordIfRaised(from replaced: Int?, to version: Int) {
+        guard let replaced, replaced < version else { return }
+        recordMigration(from: replaced, to: version)
     }
 
     /// Saves only when `config.json` is still the exact byte revision the
@@ -455,14 +544,31 @@ public struct ConfigStore: Sendable {
     /// the old check-to-rename window. Other platforms rely on the shared
     /// lock used by the helper's supported config writers.
     ///
+    /// The version is handled as in ``save(_:)``. The backup is taken only of
+    /// bytes that match `expectedFingerprint`, so it is of the revision this
+    /// save replaces.
+    ///
     /// - Returns: the fingerprint of the bytes installed by this save.
     @discardableResult
     public func save(_ config: AppConfig, ifUnchangedFrom expectedFingerprint: String) throws -> String {
-        try config.validate()
+        try saveIfUnchanged(config, from: expectedFingerprint).fingerprint
+    }
+
+    private func saveIfUnchanged(
+        _ config: AppConfig,
+        from expectedFingerprint: String
+    ) throws -> (fingerprint: String, backup: URL?) {
+        let written = asWritten(config)
+        try written.validate()
         try paths.ensureDirectories()
 
-        let data = try Self.makeEncoder().encode(config)
+        let data = try Self.makeEncoder().encode(written)
         return try withConfigWriteLock {
+            let current = try readConfigBytes()
+            guard (current.map { SHA256Digest.hex($0) } ?? "absent") == expectedFingerprint else {
+                throw ConfigStoreError.changedOnDisk
+            }
+            let replaced = try backUpIfVersionChanges(current, to: written.version)
             // The candidate's bytes reach the disk before it can become
             // visible, and the directory after, as in `persist` (#159).
             try DurableFile.writeSynced(data, to: tempConfigFile, exclusive: false)
@@ -481,7 +587,8 @@ public struct ConfigStore: Sendable {
                 throw ConfigStoreError.changedOnDisk
             }
             DurableFile.syncDirectoryAfterInstall(of: paths.configFile)
-            return SHA256Digest.hex(data)
+            recordIfRaised(from: replaced?.version, to: written.version)
+            return (SHA256Digest.hex(data), replaced?.backup)
         }
     }
 
@@ -940,8 +1047,8 @@ public enum ConfigStoreError: Error, Equatable, Sendable, CustomStringConvertibl
 /// `config.json`'s bytes, their fingerprint, and the configuration decoded
 /// from exactly those bytes — so a caller cannot bind a hash of one revision
 /// while acting on another.
-/// What ``ConfigStore/inspect()`` read: the configuration at the current
-/// schema, and the version of the file it came from.
+/// What ``ConfigStore/inspect()`` read: the configuration as a migrating load
+/// would return it, and the version of the file it came from.
 public struct ConfigInspection: Sendable {
     public let config: AppConfig
     /// The `version` written in `config.json`; `nil` when there is no file.
@@ -953,8 +1060,9 @@ public struct ConfigInspection: Sendable {
     }
 
     /// The file is an older schema that this helper read without rewriting.
+    /// A retired version is not pending: nothing rewrites it until a save.
     public var migrationPending: Bool {
-        onDiskVersion.map { $0 < AppConfig.currentVersion } ?? false
+        onDiskVersion.map { $0 < AppConfig.baselineVersion } ?? false
     }
 
     /// What `config validate` and `status` say about a pending migration, or
@@ -964,7 +1072,7 @@ public struct ConfigInspection: Sendable {
     /// by accident.
     public var pendingMigrationWarning: String? {
         guard migrationPending, let from = onDiskVersion else { return nil }
-        let to = AppConfig.currentVersion
+        let to = config.version
         return "config.json is schema v\(from). It was read as v\(to) and not rewritten. "
             + "Any command above localStateWrite in `capabilities` (backups, restore, unlock, "
             + "purge apply, configuration and secret changes), and the next scheduled run, upgrades "

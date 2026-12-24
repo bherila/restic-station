@@ -16,11 +16,11 @@ Every Restic Station writer serializes `config.json` through `locks/config.lock`
 
 ## config.json — `AppConfig`
 
-The example below is a schema-v6 config with **no** `machines` keys — the shape most installs have, and the one the compatibility guarantee is about: absent `machines` means inherit and run everywhere. `resticPath` is shown for completeness; it is deprecated (see §machine.json) and migration clears it.
+The example below is a schema-v5 config with **no** `machines` keys — the shape most installs have, and the one the compatibility guarantee is about: absent `machines` means inherit and run everywhere. `resticPath` is shown for completeness; it is deprecated (see §machine.json) and migration clears it.
 
 ```json
 {
-  "version": 6,
+  "version": 5,
   "resticPath": "/opt/homebrew/bin/restic",
   "showMenuBarIcon": true,
   "sets": [
@@ -71,7 +71,7 @@ The example below is a schema-v6 config with **no** `machines` keys — the shap
 
 ```swift
 public struct AppConfig: Codable, Equatable {
-    public var version: Int            // = 6; bump on breaking schema change
+    public var version: Int            // the schema it was read at; a save writes the lowest that fits (§Versioning)
     public var resticPath: String?     // DEPRECATED — see machine.json; nil = not set
     public var showMenuBarIcon: Bool   // default true
     public var sets: [BackupSet]
@@ -841,11 +841,35 @@ The tick clears it: `recoverInterrupted()` returns the `setId` alongside the
 
 ## state/config-migration.json
 
-The last schema migration **this host** wrote to `config.json` (#161): `{ fromVersion, toVersion, migratedAt, process, machineId, acknowledgedAt }`. Written best-effort by `ConfigStore` right after it persists a migrated file, by whichever process did it (a scheduled tick, a CLI command, `config upgrade`, or the app after its confirmation). While `acknowledgedAt` is `null` it is a warning in `HealthDerivation` — app health, the menu bar, and `status` (exit 1, `configMigration`) — because the hosts left behind stop backing up and cannot report it themselves. `config acknowledge-migration`, or **They're Upgraded** in the app, sets `acknowledgedAt`. It is a notice, not an input to any decision: a missing or undecodable file reads as no record. A later migration replaces it.
+The last schema migration **this host** wrote to `config.json` (#161): `{ fromVersion, toVersion, migratedAt, process, machineId, acknowledgedAt }`. Written best-effort by `ConfigStore` right after it persists a migrated file, by whichever process did it (a scheduled tick, a CLI command, `config upgrade`, or the app after its confirmation). While `acknowledgedAt` is `null` it is a warning in `HealthDerivation` — app health, the menu bar, and `status` (exit 1, `configMigration`) — because the hosts left behind stop backing up and cannot report it themselves. `config acknowledge-migration`, or **They're Upgraded** in the app, sets `acknowledgedAt`. It is a notice, not an input to any decision: a missing or undecodable file reads as no record. A later migration replaces it. A save that raises the version writes it too. Once the file is back below `toVersion` (v6 written as v5), the record no longer describes anything true, so it is neither a warning nor reported by `status`.
 
 ## Versioning & migration
 
-`AppConfig.currentVersion` is **5**. Loader behavior: version > current → refuse with a clear error ("config written by a newer Restic Station"); version < current → run the in-code migration chain, then persist (a migrating load), or convert in memory without persisting (an inspecting load, #191; see §Who migrates). Regenerable state/run caches carry no version field and tolerate decode failure. The exception is `state/schedule-state.json`, whose current envelope version is **1** and whose checksum protects destructive purge bookkeeping. Legacy unversioned schedule state is accepted only before `state/schedule-state.version-1` is durably published and is upgraded on mutation; malformed, downgraded, tampered, or newer-version state is preserved and makes schedule mutations, `status`, and the app fail unhealthy until explicit recovery. `machine.json` versions independently (`MachineConfig.currentVersion`, currently 1).
+**A config is written at the lowest schema version that covers what is in it.** Installing an update therefore never changes the shared file, and a host on an older release keeps working until someone uses a feature that release cannot read. `AppConfig.requiredVersion` is the one place that computes the version, and every save stamps it (`ConfigStore.asWritten`). The version a build reads and the version it writes are separate:
+
+| | Now | Meaning |
+|---|---|---|
+| `AppConfig.baselineVersion` | **5** | What every config is written at unless its contents need a newer version. |
+| `AppConfig.newestReadableVersion` | **6** | The newest version this build reads. |
+| `AppConfig.retiredVersions` | **6** | Read, never written, never reused (§Version 6 is retired). |
+
+Loader behavior:
+
+- **Above the newest readable version:** refuse with a clear error ("config written by a newer Restic Station"). The file is not touched.
+- **Below the baseline version:** run the in-code migration chain, then persist (a migrating load), or convert in memory without persisting (an inspecting load, #191; see §Who migrates).
+- **In between:** use it as it is. Loading rewrites nothing, whether by a tick, a command or the app.
+
+A **save** that changes the version of the file on disk first copies the replaced bytes to `config.v<N>.backup.json`, as a migration does, and is refused with the file untouched if it cannot. If that name already holds other bytes, the copy goes to `config.v<N>.backup-2.json` and so on; nothing is overwritten. The copy matters because a save drops keys this build does not know (§Unknown keys). When the version goes **up**, the save also records the fleet warning (§state/config-migration.json). When it goes down, no other host needs anything: a build that reads a version reads the ones below it.
+
+**Adding a version for a feature.** The next one is **7**. Raise `newestReadableVersion`, return 7 from `requiredVersion` only for a config that uses the feature, and make `validate()` refuse the feature's keys in a file below 7. Turning the feature on is then the moment older hosts stop, so its UI and CLI must say so before saving. `ConfigVersionTests` covers this path with a made-up feature.
+
+### Unknown keys
+
+Decoding ignores a key this build does not know, at any readable version, and the next save drops it. In a v5 file that is an ordinary edit with no backup, as in every release so far. Anything an older host must not drop therefore needs a newer version, which that host refuses to load. A v6 file from a `main` build can carry `syncFolders`: it is ignored, and the save that writes the file as v5 keeps the original in `config.v6.backup.json`.
+
+### Other versioned files
+
+Regenerable state/run caches carry no version field and tolerate decode failure. The exception is `state/schedule-state.json`, whose current envelope version is **1** and whose checksum protects destructive purge bookkeeping. Legacy unversioned schedule state is accepted only before `state/schedule-state.version-1` is durably published and is upgraded on mutation; malformed, downgraded, tampered, or newer-version state is preserved and makes schedule mutations, `status`, and the app fail unhealthy until explicit recovery. `machine.json` versions independently (`MachineConfig.currentVersion`, currently 1).
 
 ### v1 → v2
 
@@ -867,14 +891,21 @@ This is the first step that does **not** preserve the older behavior: a v3 build
 
 Like v3 → v4 and unlike the steps before it, that does **not** preserve the older behavior: a v4 build had no global exclusion list at all, so every set gains one at migration. It is deliberate — the list exists precisely so a cache directory does not have to be named in every set on every machine — and a set that must keep archiving build output sets `"usesGlobalExcludes": false`. What actually changes on a given host is visible before it runs: `excludes show` prints the resolved pattern list, and every backup log records how many patterns applied. As with v3 and v4, a v4 build refuses a v5 config (§Loader behavior), so hosts sharing a config upgrade together.
 
-### v5 → v6
+### Version 6 is retired
 
-Changes nothing but the version number: v6 has exactly the v5 fields. It was
-introduced for a feature that was removed before any release, and stays the
-current version because builds from `main` had already migrated configs to it.
-The pre-upgrade bytes are preserved in `config.v5.backup.json` as for other
-schema upgrades. Older helpers refuse v6 (§Loader behavior), so hosts sharing
-a config upgrade together.
+Version 6 existed only for folder sync, which was removed before any release.
+It has exactly the v5 fields. Builds from `main` made in the meantime wrote it,
+so it stays readable, but no build writes it again and the number is never
+reused.
+
+- Loading a v6 file rewrites nothing, and backups run as normal.
+- The next save writes it as v5 and keeps the v6 bytes in
+  `config.v6.backup.json`. `config upgrade` does the same without an edit, and
+  `config export` and `config import` write v5.
+- Until then hosts on v0.1.4 or older still refuse the file and do not back
+  up. Run `config upgrade` once on any updated host to let them back in.
+- A `main` build that still runs somewhere turns v5 back into v6 on its next
+  tick. Update or stop those first.
 
 ### How `config.json` and `machine.json` are written
 
@@ -884,21 +915,21 @@ Every write is atomic for readers **and** crash-durable (#159, `DurableFile`): t
 
 A migration is a fleet event, so it is never silent, but who performs it differs by process:
 
-- **The helper's writing commands** (scheduled ticks, `run-set`, `restore`, CLI edits, and every other command classed above `localStateWrite` in `capabilities`) keep migrating and persisting on load, as described below. Every persisted migration prints the fleet warning to stderr (the terminal for a CLI command, the log for a tick) and writes `state/config-migration.json`.
-- **The helper's inspecting commands** (`readOnly` and `localStateWrite`: `status`, `config validate`/`show`/`export`, `sets list`, `secret list`, `timer status`, `probe-repo`, the previews and the repository views) never write the migration (#191). `ConfigStore.inspect()` validates the file at its own version, then converts it with `previewMigration` in memory. Each step so far is a pure version bump, so the result is what a migrating load would return, except that a deprecated top-level `resticPath` stays where it is and is still read as the fallback. Nothing is written: no `config.json`, migration backup, `machine.json` or migration record. `config validate` adds a warning, and `status` reports `pendingConfigMigration`. `config export` refuses an older file and names `config upgrade`: a portable export needs the migration's `resticPath` move, which inspecting cannot make. Looking at a shared config is never the fleet event. Any command above `localStateWrite` is, `restore` and `unlock` included, and so is the next scheduled tick.
-- **`config upgrade`** is the explicit form: migrate now, report `fromVersion`/`toVersion`/`backupFile`, print the warning. A no-op on a current file; a migration that could not be written is an error, not a success.
+- **The helper's writing commands** (scheduled ticks, `run-set`, `restore`, CLI edits, and every other command classed above `localStateWrite` in `capabilities`) keep migrating and persisting on load, as described below. Every persisted migration prints the fleet warning to stderr (the terminal for a CLI command, the log for a tick) and writes `state/config-migration.json`. "Older" here and below means below the baseline version; a retired v6 file is not migrated by any of them.
+- **The helper's inspecting commands** (`readOnly` and `localStateWrite`: `status`, `config validate`/`show`/`export`, `sets list`, `secret list`, `timer status`, `probe-repo`, the previews and the repository views) never write the migration (#191). `ConfigStore.inspect()` validates the file at its own version, then converts it to the version a migration would write, in memory. Each step so far is a pure version bump, so the result is what a migrating load would return, except that a deprecated top-level `resticPath` stays where it is and is still read as the fallback. Nothing is written: no `config.json`, migration backup, `machine.json` or migration record. `config validate` adds a warning, and `status` reports `pendingConfigMigration`. `config export` refuses an older file and names `config upgrade`: a portable export needs the migration's `resticPath` move, which inspecting cannot make. Looking at a shared config is never the fleet event. Any command above `localStateWrite` is, `restore` and `unlock` included, and so is the next scheduled tick.
+- **`config upgrade`** is the explicit form: migrate now, report `fromVersion`/`toVersion`/`backupFile`, print the warning. It also writes a retired v6 file as v5, with no warning because no other host has to change. A no-op on a file already at the version its contents require; a rewrite that could not be written is an error, not a success.
 - **The app** never rewrites an older-schema file without asking. It reads it as it is (no lock, no migration), keeps settings read-only, and shows **Upgrade…**; only the confirmed upgrade runs the migrating load. Because the helper still migrates on its own, the app may find the file already upgraded — the migration record is what then tells the user.
 
 ### Persistence and backups
 
-`ConfigStore` performs a **single jump** from the file's source version to the current version; it does not write one intermediate config or backup per version crossed. A v1 file loaded by a v5 build therefore produces only `config.v1.backup.json`, because no v2 file ever existed on that host.
+`ConfigStore` performs a **single jump** from the file's source version to the version its contents require; it does not write one intermediate config or backup per version crossed. A v1 file loaded by a v5 build therefore produces only `config.v1.backup.json`, because no v2 file ever existed on that host.
 
-For a file below the current version, `ConfigStore.load()`:
+For a file below the baseline version, `ConfigStore.load()`:
 
 1. Adds **no** `machines` keys.
 2. If `config.json` has a `resticPath` and `machine.json` has none, moves it into `machine.json` and clears the deprecated field. If `machine.json` already has one, that one wins and the deprecated field is still cleared. If the write fails, `resticPath` is left in `config.json`, where it still works as the documented fallback.
 3. Copies the untouched source bytes to **`config.v<source-version>.backup.json`**, beside `config.json`, with `O_EXCL` — **never** overwriting an existing backup, so a second migration cannot clobber the source's copy (or a copy the user put there by hand). The backup and its directory are `fsync`ed before step 4; a backup that cannot be synced counts as not written.
-4. Only if that backup exists, writes the current-version config atomically and durably.
+4. Only if that backup exists, writes the migrated config atomically and durably.
 5. Sets `version: 5` and returns.
 
 Migration is **idempotent**: the second load sees `version: 5` and does nothing. Every persistence step is best-effort — a data directory that cannot be written must not stop the helper from running backups, and the migration is a pure function of the file, so an unwritten migration simply reruns next load. What is *not* best-effort is the ordering: **the source file is never overwritten unless a backup of it exists.**
@@ -930,7 +961,7 @@ Both commands build the identical report (`EffectiveConfigReport`, `Helper/Sourc
 ```json
 {
   "machineId": "studio-mac",
-  "version": 6,
+  "version": 5,
   "resticPath": null,
   "sets": [
     {
