@@ -34,6 +34,9 @@ struct ManualRetentionContainmentCLITests {
     static let routes: [[String]] = [
         ["run-set", "--set", set, "--kind", "prune"],
         ["run-set", "--set", set, "--kind", "prune", "--expected-config=abc"],
+        ["retention", "apply", "--set", set],
+        ["retention", "apply", "--set", set, "--preview-token-stdin"],
+        ["retention", "apply", "--set", set, "--preview-token-stdin", "--json"],
     ]
 
     @Test("every manual route refuses before any context is built", arguments: routes)

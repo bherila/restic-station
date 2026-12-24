@@ -88,7 +88,10 @@ import Testing
         #expect(!document.features.excludeCloudFiles.available)
         #expect(!document.features.onlineOnlyFilesRefusedAtKernel.available)
         #expect(!document.features.cloudRepositoryDatalessPreflight.available)
-        #expect(document.commands.allSatisfy { command in command.available })
+        // Contained on every platform, and it says why (#82).
+        #expect(document.commands.filter { command in !command.available }.map(\.name) == ["retention apply"])
+        #expect(document.commands.first { $0.name == "retention apply" }?.reason?.isEmpty == false)
+        #expect(!document.features.manualRetentionApply.available)
     }
 
     @Test("restic missing, too old, or unusable: unavailable with a reason, and features follow")
@@ -153,6 +156,8 @@ import Testing
         #expect(table["backup dry-run"]?.safetyClass == .localStateWrite)
         #expect(table["snapshots list"]?.safetyClass == .localStateWrite)
         #expect(table["retention preview"]?.safetyClass == .localStateWrite)
+        #expect(table["retention plan"]?.safetyClass == .localStateWrite)
+        #expect(table["retention apply"]?.safetyClass == .destructive)
         #expect(table["status"]?.safetyClass == .readOnly)
         #expect(table["probe-repo"]?.safetyClass == .localStateWrite)
         #expect(table["secret rm"]?.safetyClass == .configurationWrite)

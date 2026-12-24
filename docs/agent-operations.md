@@ -135,11 +135,14 @@ reading the files yourself.
    what the configured policy would keep and remove, from
    `forget --dry-run`. Nothing is removed. Its `fingerprint` identifies the
    plan for comparison; it is not an authorization.
+   `restic-station retention plan --set <uuid> --json` answers the same for
+   every destination at once, and says why a mirror would be left out.
 2. Summarize keep and remove counts per destination. For a mirror, report
    `mirror.behindPrimary` and the warning: a preview is not evidence that a
    mirror is safe to prune.
 3. Check `capabilities.features.manualRetentionApply`. It is unavailable in
-   current releases (`run-set --kind prune` always refuses). Tell the user
+   current releases: `retention apply` and `run-set --kind prune` always
+   refuse, and `retention plan` returns no token. Tell the user
    the policy is applied by scheduled backups, which prune a mirror only
    after that run's copy to it succeeded. Do not try another route: no raw
    `restic forget`, no `--force`, no scripting around the refusal.

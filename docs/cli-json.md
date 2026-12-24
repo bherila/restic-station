@@ -58,6 +58,8 @@ itself, unwrapped, because its output is meant to be fed straight back into
 | `probe-repo` | ✅ | `{ setId, destinationId, label, outcome, reachable, reason }` |
 | `snapshots list` | ✅ | `{ setId, destination, totalCount, limit, pathsIncluded, snapshots }` — see §`snapshots list` below |
 | `retention preview` | ✅ | `{ setId, destination, previewedAt, policy, keepCount, removeCount, pathsIncluded, groups, mirror, fingerprint, warnings }` — see §`retention preview` below |
+| `retention plan` | ✅ | `{ setId, policy, previewToken, expiresAt, removeCount, pathsIncluded, destinations, excluded }` — see §Manual retention |
+| `retention apply` | ✅ | `{ setId, groupId, destinations }` — **contained: always refuses in this build**; see §Manual retention |
 | `backup dry-run` | ✅ | `{ operation, setId, setName, primary, outcome, resticExitCode, cloudFilesExcluded, excludeCaches, excludePatternCount, summary, warnings }` — see §`backup dry-run` below |
 | `secret list` | ✅ | array of `{ destId, label, setName, hasPassword, secretEnvCount }` — only destinations that have something stored, the same set human mode prints |
 | `cli status` | ✅ | `CLIInstaller.Status` |
@@ -130,14 +132,12 @@ Two payload notes that are easy to get wrong:
   `fingerprint` is `sha256:` over the set, destination, configured
   repository URL, policy and the exact keep and remove ids — not the time,
   and never a secret — so two previews of an unchanged plan match. It
-  identifies a plan for comparison; **it is not authorization**. A future
-  retention apply (#82) binds to the executable, the resolved repository,
-  the addressing environment and a secret snapshot through an opaque,
-  single-use token kept helper-side, the way `purge preview` does. For a mirror, `mirror` is
+  identifies a plan for comparison; **it is not authorization**, which only
+  `retention plan` can give (§Manual retention). For a mirror, `mirror` is
   `{ lastSyncedAt, primaryLastSyncedAt, behindPrimary }` from repo-status
   and `warnings` says that a preview is not evidence the mirror is safe to
   prune (scheduled retention prunes a mirror only after that run's copy to
-  it succeeds, and manual apply stays contained — #82); it is `null`
+  it succeeds, and manual retention checks for itself); it is `null`
   for the primary. Both commands are read-only: no run record, no
   repo-status write for their probe.
 - **`fda-check` has three states, not two.** Off macOS, `applicable` is
@@ -189,7 +189,7 @@ not read, because reading it would mean loading configuration).
   reason }`, from a table in code (`CapabilityDocument.build`):
   `excludeCloudFiles` needs macOS and restic 0.19+ (restic on Linux rejects
   the flag, #186); the two online-only protections exist only on macOS;
-  `manualRetentionApply` is `false` while #82 keeps it contained.
+  `manualRetentionApply` is `false` while it is contained (§Manual retention).
 - **`restic.version`** is reduced to a dotted triple, like `versionFound`
   (§Redaction). `restic.available: false` comes with a `reason`: none found,
   too old, or found but unusable.
@@ -199,7 +199,8 @@ not read, because reading it would mean loading configuration).
   helper refuses there; nothing is read from the store.
 - **`commands`** is every command in the binary except the hidden
   `print-password`, from `CommandRegistry`. A command built only for the
-  other platform (`timer …` on macOS) is listed with `available: false`.
+  other platform (`timer …` on macOS), or one this build always refuses
+  (`retention apply`), is listed with `available: false` and a `reason`.
   The helper's tests fail if a command is registered without an entry, so
   this list cannot fall behind `--help`.
 
@@ -217,10 +218,10 @@ runs each inspecting command against an older config and fails if the file,
 | Class | Means | Commands |
 |---|---|---|
 | `readOnly` | Changes nothing. | `version`, `capabilities`, `status`, `sets list`, `runs list`/`show`, `config show`/`validate`, `excludes show`, `secret list`, `cli status`, `timer status` |
-| `localStateWrite` | Writes local files only: observations or bookkeeping, or an output file the caller named. Never configuration, secrets or a repository. | `probe-repo` (repo-status), `fda-check`, `purge preview` (mints a token), `config acknowledge-migration`, `config export` (`--out` writes the named file), and the repository previews `backup dry-run`, `snapshots list`, `retention preview`: no repository changes, but their secret pre-flight creates, updates or clears `secret-attention-<destId>.json` |
+| `localStateWrite` | Writes local files only: observations or bookkeeping, or an output file the caller named. Never configuration, secrets or a repository. | `probe-repo` (repo-status), `fda-check`, `purge preview` (mints a token), `config acknowledge-migration`, `config export` (`--out` writes the named file), and the repository previews `backup dry-run`, `snapshots list`, `retention preview`, `retention plan`: no repository changes, but their secret pre-flight creates, updates or clears `secret-attention-<destId>.json` |
 | `configurationWrite` | Changes configuration, stored secrets, the exclusion list, or host integration. | `config import`/`upgrade`, `secret set`/`set-env`/`rm`, `excludes enable`/`disable`/`add`/`remove`/`set`/`reset`, `cli install`/`uninstall`, `timer install`/`uninstall` |
 | `repositoryWrite` | Writes to a repository or restores from one. | `init-secondary`, `restore`, `unlock` |
-| `destructive` | Can remove repository data. | `tick`, `run-set` (scheduled retention runs inside a backup), `purge apply`, `maintenance prune` |
+| `destructive` | Can remove repository data. | `tick`, `run-set` (scheduled retention runs inside a backup), `purge apply`, `maintenance prune`, `retention apply` |
 
 #83 proposed four classes; `configurationWrite` is the fifth, split from
 `localStateWrite` because `secret rm` or `config import` changes every later
@@ -234,7 +235,7 @@ backup and must not read as "updates a cache".
 3. `status --json` — health, schedule and destinations.
 4. Then the read or guarded write the task needs, lowest class first: the
    repository previews (`backup dry-run`, `snapshots list`,
-   `retention preview`) change no repository and only keep attention
+   `retention preview`, `retention plan`) change no repository and only keep attention
    bookkeeping true, so prefer them before anything above `localStateWrite`.
 
 ## The error branch
@@ -417,21 +418,23 @@ code alone.
 
 The JSON-capable commands are listed in the matrix above. The mutating commands remain
 human-only and still write prose to stderr — the boundary is stated in the
-matrix rather than papered over. `purge apply` and `maintenance prune` are the
-exception: they mutate, and they carry `--json` because the app drives them.
+matrix rather than papered over. `purge apply`, `maintenance prune` and
+`retention apply` are the exception: they mutate, and they carry `--json`
+because the app drives them.
 
-Every defined code now has a producer. `repository_offline` was wired by #79
-and is also emitted by `purge preview`, `backup dry-run`, `snapshots list` and `retention preview` (exit 3); `operation_not_allowed` is
+Every defined code has a producer, except the four of a contained
+`retention apply` (§Manual retention). `repository_offline` was wired by #79
+and is also emitted by `purge preview`, `backup dry-run`, `snapshots list`, `retention preview` and `retention plan` (exit 3); `operation_not_allowed` is
 emitted by `purge apply` and `maintenance prune` when a confirmation does not
-match the current plan, and by `retention preview` for a set with no keep
-rule; it is also the classification behind
+match the current plan, by `retention preview` and `retention plan` for a set
+with no keep rule, and by `retention apply` always while it is contained; it is also the classification behind
 `run-set --kind prune`'s unconditional refusal — but `run-set` is
 **human-only** (it has no `--json` mode), so that refusal reaches callers as
 prose on stderr with exit 1, never as a JSON envelope. Automation should
 treat **exit 1 from a successfully parsed** `run-set --kind prune`
-invocation as the containment refusal; exit 64 remains ArgumentParser's
+invocation as that refusal; exit 64 remains ArgumentParser's
 usage error (malformed UUID, unknown option — see the exit-code section
-above) and must not be mistaken for it. See the containment note below. `preview_expired` is emitted by both when a binding
+above) and must not be mistaken for it. `preview_expired` is emitted by `purge apply` and `maintenance prune` when a binding
 outlives `PreviewTokenStore.defaultLifetime`.
 
 ## Confirmation capabilities use bounded stdin, never argv
@@ -466,37 +469,13 @@ value, and do not appear in `--help`. This cannot erase a capability that an
 old caller already put in its own argv; the guarantee is that new and
 app-originated flows never do so.
 
-`run-set --kind prune` (the app's **Apply retention now**) is **contained in
-this build and always refuses**, with `operation_not_allowed` and exit 1,
-*before* it validates `--expected-config`, loads configuration, resolves or
-hashes restic, reads a secret, takes a lock, or writes a run record. Automation
-must not treat this as retryable: nothing about the invocation can make it
-succeed. The flag is still accepted and still parses; it is simply never
-reached.
-
-The reason is that this path forwards no exact keep/remove plan to the helper
-(#82), so it can apply a policy to repository state the operator never
-reviewed. Its other defect, judging a mirror by recorded times, is fixed
-(#111). Re-enabling it is #82's acceptance criterion.
-
-**Retention itself still runs.** `run-set --kind backup` (and every scheduled
-tick) applies the policy through `runSet`, which prunes a mirror only after
-*that run's* copy to it succeeded and prunes the primary last. Headless callers
-that previously drove `--kind prune` should drive `--kind backup` instead, or
-wait for the schedule. `maintenance prune` — reclaim space, which does not
-change retention — is unaffected.
-
-When it is re-enabled, `--expected-config` resumes its role — which since
-#109 is **not** a bare SHA-256 of `config.json`: it is
-`MaintenanceBinding.effectiveSetFingerprint`, binding the machine id, the
-resolved scheduling-view set, the byte fingerprints of both `config.json`
-and `machine.json`, and the restic executable identity. It is computed by
-the app and recomputed helper-side against the exact set handed to the
-engine; an integrator cannot derive it from `config.json` alone. Retention's
-preview runs in the app rather than through the helper, so there is no
-helper-issued token to mint; the shared fingerprint is what both processes
-can compute identically, and the helper refuses if any input moved between
-the preview the operator read and the run they authorised.
+`run-set --kind prune` **always refuses**, with `operation_not_allowed` and
+exit 1, before it loads configuration, resolves or hashes restic, reads a
+secret, takes a lock, or writes a run record. It names no reviewed plan, so it
+could apply a policy to repository state the operator never saw (#82). It
+stays as a refusal so that an old script gets a clear answer; use the two
+commands below instead. `--expected-config`, which an older app sends with it,
+is accepted and ignored.
 
 `maintenance prune` is deliberately different. `--expected-destination-stdin`
 selects an optional helper-issued binding on stdin; omitting the selector on a
@@ -540,6 +519,111 @@ run record, or spends the binding:
   either repository.
 
 Pruning the primary itself needs no such check and reads no other destination.
+
+## Manual retention
+
+`retention plan` and `retention apply` (#82) are the reviewed way to apply a
+set's retention policy by hand.
+
+> **`retention apply` is contained in this build.** It refuses as its first
+> statement, before it reads stdin or anything else: `operation_not_allowed`,
+> exit 1, not retryable. `retention plan` works, but its `previewToken` and
+> `expiresAt` are always `null`. `capabilities` reports
+> `features.manualRetentionApply` and the `retention apply` command as
+> unavailable. No environment variable, option or configuration changes that.
+> The rest of this section describes the mechanism that is in place behind it.
+> The codes `preview_required`, `preview_stale`, `preview_already_used` and
+> `retention_partially_applied` are defined and not yet emitted.
+
+**Retention itself still runs.** `run-set --kind backup` and every scheduled
+tick apply the policy: to a mirror only after *that run's* copy to it
+succeeded, and to the primary last. Headless callers that used
+`run-set --kind prune` can use `--kind backup`, or wait for the schedule.
+`maintenance prune` reclaims space without changing retention.
+
+### `retention plan`
+
+```
+retention plan --set <uuid> [--include-paths] [--json]
+```
+
+Works out what the policy would remove from **every** repository of the set,
+under the set lock. It changes no repository and records no run. It reads the
+scheduling view, as `run-set` does: a set switched off on this machine is
+`set_disabled_here`, and a destination switched off here is not in the plan.
+**The policy applies to every machine's snapshots** in a shared repository,
+as scheduled retention does.
+
+```json
+{ "setId": "…", "policy": { "keepLast": 3, "keepHourly": null, "…": null },
+  "previewToken": null, "expiresAt": null, "removeCount": 6, "pathsIncluded": false,
+  "destinations": [
+    { "destination": { "id": "…", "label": "NAS", "role": "secondary" },
+      "keepCount": 3, "removeCount": 3, "groups": [] } ],
+  "excluded": [
+    { "destination": { "id": "…", "label": "USB", "role": "secondary" },
+      "reason": "offline", "message": "…" } ] }
+```
+
+- `destinations` is in the order an apply works: mirrors in config order, then
+  the primary. `groups` has the shape of `retention preview`.
+- A mirror that cannot be judged now is listed in `excluded` and an apply does
+  not touch it. `reason` is `offline`, `behind_primary` (it lacks a snapshot
+  the primary has), `same_repository`, `unreadable`, `secret_unavailable` or
+  `too_many_removals` (over 8,000).
+- **A problem with the primary refuses the whole plan**, because every mirror
+  is judged by it. So does a repository whose policy preview leaves out a
+  snapshot that `restic list snapshots` shows (`restic-cli.md` §forget by id):
+  `operation_not_allowed` for the primary, `unreadable` for a mirror.
+- `previewToken` is `null` when nothing would be removed.
+
+### `retention apply`
+
+```
+retention apply --set <uuid> --preview-token-stdin [--json]
+```
+
+Takes one token for the whole set on stdin (§Confirmation capabilities), valid
+for 15 minutes and one attempt. It never decides what to remove: it removes
+the snapshot ids the plan listed, or nothing.
+
+1. It takes the set lock and the machine-wide destructive-operation lock.
+2. It reads **every** destination of the plan again. The machine, set,
+   configuration, policy, restic binary, `HOME` and `USER`, and each
+   destination's address, environment, repository id and complete list of
+   snapshots must be what the plan saw.
+3. It spends the token. Nothing restores it.
+4. It works through the mirrors, then the primary. Just before each deletion
+   it checks that repository once more, and for a mirror the primary too.
+5. It lists the repository to see what happened. Anything but complete success
+   stops the rest.
+
+A definite mismatch in step 2 is `preview_stale`, and **also spends the
+token**, so a plan that has stopped matching cannot match again later. A
+repository that is offline, locked or unreadable gives that failure's usual
+code and leaves the token usable. Until step 3 nothing has been removed.
+
+Success is `{ setId, groupId, destinations }`, each destination
+`{ destinationId, role, outcome, plannedRemoveCount, removedCount, runId }`.
+`groupId` is the first run's id and `null` when none was recorded. `outcome`:
+
+| `outcome` | Means |
+|---|---|
+| `applied` | Every planned snapshot is gone and restic exited 0 |
+| `removedNotPruned` | Every planned snapshot is gone; the space was not reclaimed. Use `maintenance prune`; another plan will not do it |
+| `partiallyRemoved` | Some are gone |
+| `nothingRemoved` | None is gone |
+| `unknown` | The repository could not be listed afterwards, or a snapshot to be kept is missing. Treat it as changed |
+| `notAttempted` | An earlier destination stopped the request |
+| `unchanged` | The plan had nothing to remove here |
+
+Success contains only `applied` and `unchanged`. Anything else is an error
+envelope: `operation_completed_audit_failed` when a run record is incomplete,
+whatever else happened; otherwise `retention_partially_applied` when any
+destination changed or may have; otherwise the reason, with nothing removed.
+`details.destinationId` is the destination that stopped the request and
+`details.runId` its record. None of these is retryable. **Make a new plan and
+have it reviewed; never apply again automatically.**
 
 ## Migrating from the unwrapped shape
 
