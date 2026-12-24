@@ -255,12 +255,14 @@ struct MaintenancePrune: AsyncParsableCommand, JSONRenderable {
                 message: CLIFailure.bounded("The prune was refused: \(detail)"),
                 details: CLIErrorDetails(setId: setId, destinationId: destination.id)
             )
-        case .skipped(.staleMirror):
+        case .skipped(.staleMirror(let refusal)):
             throw CLIFailure(
                 code: .operationNotAllowed,
-                message: "Mirror \"\(destination.label)\" is behind its primary; sync it before pruning.",
+                message: CLIFailure.bounded(refusal.message(mirrorLabel: destination.label)),
                 details: CLIErrorDetails(setId: setId, destinationId: destination.id)
             )
+        case .skipped(.mirrorUnverified(let error)):
+            throw CLIFailure.classifyMirrorCheck(error, setId: setId, mirrorLabel: destination.label)
         case .skipped(.previewChanged):
             throw previewChangedFailure(setId: setId, destinationId: destination.id)
         case .skipped(.previewExpired):

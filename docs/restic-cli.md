@@ -133,7 +133,7 @@ Exit codes: 0 when restic finished (exit 3, some files unreadable, is still 0 wi
 ```
 restic -r <secondaryRepo> copy --from-repo <primaryRepo> [<snapshotID>...]
 ```
-Direction: **`-r` is the DESTINATION, `--from-repo` is the SOURCE.** Env: destination password via `RESTIC_PASSWORD_COMMAND`, source via `RESTIC_FROM_PASSWORD_COMMAND`. With active `purgeExcludes`, scheduled mirroring always supplies the exact resulting snapshot ids from the primary purge's complete launch-generation mapping. A snapshot created after that purge process starts is therefore not copied under stale purge authority. With no purge rules, no snapshot IDs means copy all snapshots not yet present (dedup via the `original` field restic stamps on copied snapshots). `copy` has **no `--json`** in 0.18 — output is human text (`copy.txt`):
+Direction: **`-r` is the DESTINATION, `--from-repo` is the SOURCE.** Env: destination password via `RESTIC_PASSWORD_COMMAND`, source via `RESTIC_FROM_PASSWORD_COMMAND`. With active `purgeExcludes`, scheduled mirroring always supplies the exact resulting snapshot ids from the primary purge's complete launch-generation mapping. A snapshot created after that purge process starts is therefore not copied under stale purge authority. With no purge rules, no snapshot IDs means copy all snapshots not yet present (restic matches on `original` *and* on content; see §Matching a mirror's snapshots to its primary's). `copy` has **no `--json`** in 0.18 — output is human text (`copy.txt`):
 ```
 snapshot e9ffc5cb of [/Users/user/example/src] at 2026-07-26 16:57:04…
   copy started, this may take a while...
@@ -156,7 +156,29 @@ primary.
 ```
 restic -r <repo> snapshots --json
 ```
-Single JSON **array** (not NDJSON) — fixture `snapshots.json`. Key fields per element: `id`, `short_id`, `time`, `parent?`, `paths`, `hostname`, `username`, `program_version`, `summary{files_new,files_changed,data_added,total_bytes_processed,backup_start,backup_end,…}`. Copied snapshots additionally carry `original` (id in the source repo).
+Single JSON **array** (not NDJSON) — fixture `snapshots.json`. Key fields per element: `id`, `short_id`, `time`, `parent?`, `paths`, `hostname`, `username`, `program_version`, `summary{files_new,files_changed,data_added,total_bytes_processed,backup_start,backup_end,…}`. Copied, tagged and rewritten snapshots additionally carry `original` (see the next section for what it does and does not mean).
+
+`snapshots --json` **leaves out a snapshot file it cannot read, prints one `Ignoring "<id>": …` line on stderr, and exits 0** (0.19.1). Before a listing decides whether something may be destroyed, compare its ids with the names in storage, which does not read the files:
+```
+restic -r <repo> list snapshots
+```
+One complete id per line, no JSON. Any difference between the two refuses.
+
+### Matching a mirror's snapshots to its primary's
+Restic Station prunes a mirror outside a backup run (`maintenance prune`) only when every primary snapshot has a counterpart on the mirror (#111). Checked against restic 0.19.1:
+
+| Command | New id | `original` | `tree` | Everything else |
+|---|---|---|---|---|
+| `copy` of a snapshot without `original` | yes | the source's id | same | same, except `parent` is dropped |
+| `copy` of a snapshot with `original` | yes | the source's **`original`**, not its id | same | same, except `parent` is dropped |
+| `tag` | yes | kept if set, otherwise the old id | same | `tags` change |
+| `rewrite --exclude … --forget` | yes | the id it replaced, even if `original` was set | changes when a file was excluded | same |
+
+So `original` cannot be the test. A mirror that still holds the unpurged copy shares its `original` with the primary's rewritten snapshot while the contents differ, and a primary and mirror purged separately hold equal content under unrelated `original`s. (In that second case the next `copy` also adds a second snapshot with the same content to the mirror.)
+
+Two snapshots are counterparts when all of `tree`, `time` (restic's exact string), `hostname`, `username`, `uid`, `gid`, `paths`, `excludes` and `tags` are equal. Those are the fields restic's own `copy` compares, `paths` and `tags` in any order. `tree` is a SHA-256 over the whole snapshot's names, attributes and content chunks; `copy` moves chunks verbatim and writes the snapshot last, so an equal `tree` means the mirror received that content. The mirror may hold more: older snapshots, or both forms of a rewritten one.
+
+The comparison also requires two different repository ids (`cat config`) and at least one primary snapshot, because without them it is true of any mirror.
 
 ### rewrite
 ```
@@ -212,7 +234,14 @@ direct-operator path. The retired value-bearing selector is rejected with
 exit 64; see `cli-json.md` §Confirmation capabilities for the bounded
 43-character input and terminal flow.
 It may run with
-no retention policy, but refuses a mirror that is behind the primary.
+no retention policy, but refuses a mirror that is not shown to be caught up.
+For a mirror, both the dry run and the real run first read, under the set lock
+and with the same pinned executable, `cat config`, `list snapshots` and
+`snapshots --json` from the primary and then from the mirror, and apply the
+rule in §Matching a mirror's snapshots to its primary's. So reclaiming a mirror
+needs the **primary's** password and environment and a reachable primary. With
+remote maintenance enabled these reads still run on this machine, over the
+destination's own URL; only the prune runs on the remote host.
 
 ### ls (lazy directory browsing)
 ```

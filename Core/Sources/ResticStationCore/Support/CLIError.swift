@@ -742,6 +742,38 @@ extension CLIFailure {
         }
     }
 
+    /// A reclaim that could not establish whether mirror `mirrorLabel` is
+    /// caught up (#111). Same code, exit code and `details` as the same
+    /// failure in `snapshots list`; `details.destinationId` names the
+    /// destination that failed, which is often the primary rather than the
+    /// mirror the caller addressed, so the message says what was being done.
+    public static func classifyMirrorCheck(
+        _ error: RepositoryQueryError,
+        setId: UUID,
+        mirrorLabel: String
+    ) -> CLIFailure {
+        let failure = classifyRepositoryQuery(error, setId: setId)
+        let detail: String
+        switch error {
+        case .probeFailed(_, .fatal(let stderrSummary)), .resticFailed(_, .fatal(let stderrSummary)):
+            // Not the shared wording, which speaks of a dry run.
+            detail = stderrSummary.isEmpty ? "restic reported a fatal error" : stderrSummary
+        case .probeFailed(_, .other(let code)), .resticFailed(_, .other(let code)):
+            detail = "restic exited unexpectedly (code \(code))"
+        case .busy, .lockUnusable, .noRetentionPolicy, .attention, .secretUnavailable, .offline, .probeFailed,
+             .resticDidNotRun, .resticFailed, .unreadableOutput, .notAPreview:
+            detail = failure.message
+        }
+        return CLIFailure(
+            code: failure.code,
+            message: bounded(
+                "Could not confirm that mirror \"\(mirrorLabel)\" is caught up with its primary, "
+                    + "so it was not pruned. \(detail)"
+            ),
+            details: failure.details
+        )
+    }
+
     public static func invalidArguments(_ message: String) -> CLIFailure {
         CLIFailure(code: .invalidArguments, message: bounded(message))
     }

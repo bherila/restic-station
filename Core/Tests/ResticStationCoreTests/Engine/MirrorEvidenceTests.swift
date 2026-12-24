@@ -1,0 +1,728 @@
+import Foundation
+import Testing
+@testable import ResticStationCore
+
+/// #111: a mirror is pruned only on live evidence that it is caught up to its
+/// primary. Every refusal here asserts the *absence* of any destructive argv
+/// and of any prune record, whatever its status.
+@Suite("Mirror evidence: live proof that a mirror is caught up (#111)")
+struct MirrorEvidenceTests {
+
+    private typealias T = BackupEngineTests
+
+    private static let mirrorRepositoryId = String(repeating: "b", count: 64)
+
+    // MARK: - Fixtures
+
+    /// One `restic snapshots --json` element. `content` picks the tree, so
+    /// equal numbers mean equal content whatever the id says.
+    private static func snapshot(
+        id: Int,
+        content: Int,
+        time: String? = nil,
+        original: Int? = nil,
+        tags: [String]? = nil
+    ) -> String {
+        var fields = [
+            "\"time\":\"\(time ?? "2026-07-12T02:3\(content).000000001Z")\"",
+            "\"tree\":\"\(hash(content))\"",
+            "\"paths\":[\"/Users/test/proj\"]",
+            "\"hostname\":\"example-machine\"",
+            "\"username\":\"test\"",
+            "\"id\":\"\(hash(id))\"",
+            "\"short_id\":\"\(hash(id).prefix(8))\"",
+        ]
+        if let original { fields.append("\"original\":\"\(hash(original))\"") }
+        if let tags { fields.append("\"tags\":[" + tags.map { "\"\($0)\"" }.joined(separator: ",") + "]") }
+        return "{" + fields.joined(separator: ",") + "}"
+    }
+
+    private static func hash(_ number: Int) -> String {
+        let hex = String(number, radix: 16)
+        return String(repeating: "0", count: 64 - hex.count) + hex
+    }
+
+    private static func listing(_ snapshots: [String]) -> String {
+        "[" + snapshots.joined(separator: ",") + "]"
+    }
+
+    private static func ids(_ listing: String) throws -> [String] {
+        try JSONDecoder().decode([SnapshotRecord].self, from: Data(listing.utf8)).map(\.id)
+    }
+
+    /// The three reads of one repository, in order. `stored` overrides the
+    /// names in its storage, for a listing that disagrees with them.
+    private static func reads(
+        _ destination: Destination,
+        repositoryId: String,
+        listing: String,
+        stored: [String]? = nil
+    ) throws -> [FakeProcessRunner.Expectation] {
+        T.repositoryConfigCall(destination.repoURL, dest: destination.id, repositoryId: repositoryId)
+            + T.resticCall(
+                ["-r", destination.repoURL, "list", "snapshots"],
+                dest: destination.id,
+                stdoutLines: try stored ?? ids(listing)
+            )
+            + T.resticCall(
+                ["-r", destination.repoURL, "snapshots", "--json"], dest: destination.id, stdoutLines: [listing]
+            )
+    }
+
+    /// The six reads of one proof, primary first.
+    private static func proof(
+        primary: Destination,
+        mirror: Destination,
+        primaryListing: String,
+        mirrorListing: String,
+        primaryStored: [String]? = nil,
+        mirrorStored: [String]? = nil,
+        mirrorRepositoryId: String = mirrorRepositoryId
+    ) throws -> [FakeProcessRunner.Expectation] {
+        try reads(primary, repositoryId: T.repositoryId, listing: primaryListing, stored: primaryStored)
+            + reads(mirror, repositoryId: mirrorRepositoryId, listing: mirrorListing, stored: mirrorStored)
+    }
+
+    private static let one = listing([snapshot(id: 1, content: 1)])
+    private static let two = listing([snapshot(id: 1, content: 1), snapshot(id: 2, content: 2)])
+    private static let mirrorOfOne = listing([snapshot(id: 11, content: 1, original: 1)])
+    private static let mirrorOfTwo = listing([
+        snapshot(id: 11, content: 1, original: 1), snapshot(id: 12, content: 2, original: 2),
+    ])
+
+    private static func isDestructive(_ argv: [String]) -> Bool {
+        if argv.contains("--dry-run") { return false }
+        return argv.contains { $0 == "forget" || $0 == "rewrite" || $0.contains("prune") }
+    }
+
+    private static func expectNothingPruned(_ env: T.Env, _ where_: SourceLocation = #_sourceLocation) {
+        let destructive = env.fake.invocations.map(\.argv).filter(isDestructive)
+        #expect(destructive.isEmpty, "no destructive command may be launched", sourceLocation: where_)
+        #expect(env.entries(kind: .prune).isEmpty, "no prune record of any status", sourceLocation: where_)
+        #expect(env.stateStore.readCurrentRun(setId: T.setId) == nil, sourceLocation: where_)
+    }
+
+    // MARK: - The rule
+
+    private static func refusal(
+        primary: [String],
+        mirror: [String],
+        mirrorId: String = mirrorRepositoryId
+    ) throws -> MirrorRefusal? {
+        func evidence(_ id: String, _ snapshots: [String]) throws -> RepositoryEvidence {
+            RepositoryEvidence(
+                repositoryId: id,
+                snapshots: try JSONDecoder().decode([SnapshotRecord].self, from: Data(listing(snapshots).utf8))
+            )
+        }
+        return RepositoryEvidence.refusal(
+            primary: try evidence(T.repositoryId, primary), mirror: try evidence(mirrorId, mirror)
+        )
+    }
+
+    @Test("a mirror holding every primary snapshot is caught up, extras and duplicates included")
+    func supersetIsCurrent() throws {
+        #expect(try Self.refusal(
+            primary: [Self.snapshot(id: 2, content: 2)],
+            mirror: [
+                Self.snapshot(id: 9, content: 9),
+                Self.snapshot(id: 12, content: 2, original: 2),
+                Self.snapshot(id: 13, content: 2, original: 2),
+            ]
+        ) == nil)
+    }
+
+    @Test("a mirror lacking one primary snapshot is behind, however many it holds")
+    func missingSnapshotIsBehind() throws {
+        #expect(try Self.refusal(
+            primary: [Self.snapshot(id: 1, content: 1), Self.snapshot(id: 2, content: 2)],
+            mirror: [
+                Self.snapshot(id: 11, content: 1, original: 1),
+                Self.snapshot(id: 18, content: 8), Self.snapshot(id: 19, content: 9),
+            ]
+        ) == .behind(missing: 1, total: 2))
+    }
+
+    /// Real restic, after `rewrite --forget` on the primary only: both
+    /// snapshots carry `original` = the first id, and the contents differ.
+    @Test("sharing an `original` with a rewritten primary snapshot is not being caught up")
+    func sharedOriginalWithDifferentContentIsBehind() throws {
+        #expect(try Self.refusal(
+            primary: [Self.snapshot(id: 5, content: 2, time: "2026-07-12T02:30:00Z", original: 1)],
+            mirror: [Self.snapshot(id: 11, content: 1, time: "2026-07-12T02:30:00Z", original: 1)]
+        ) == .behind(missing: 1, total: 1))
+    }
+
+    /// Real restic, after the same purge on each repository separately: the
+    /// content agrees and the two `original`s have nothing in common.
+    @Test("separately purged repositories agree by content, not by `original`")
+    func separatelyRewrittenIsCurrent() throws {
+        #expect(try Self.refusal(
+            primary: [Self.snapshot(id: 5, content: 2, original: 1)],
+            mirror: [Self.snapshot(id: 15, content: 2, original: 11)]
+        ) == nil)
+    }
+
+    @Test("a tag or a nanosecond of difference is a different snapshot, as `restic copy` judges it")
+    func metadataMustAgree() throws {
+        #expect(try Self.refusal(
+            primary: [Self.snapshot(id: 1, content: 1, tags: ["keep"])],
+            mirror: [Self.snapshot(id: 11, content: 1, original: 1)]
+        ) == .behind(missing: 1, total: 1))
+        #expect(try Self.refusal(
+            primary: [Self.snapshot(id: 1, content: 1, time: "2026-07-12T02:30:00.000000001Z")],
+            mirror: [Self.snapshot(id: 11, content: 1, time: "2026-07-12T02:30:00.000000002Z")]
+        ) == .behind(missing: 1, total: 1))
+    }
+
+    @Test("tag order does not matter, because `restic copy` would not copy the snapshot again")
+    func tagOrderIsIgnored() throws {
+        #expect(try Self.refusal(
+            primary: [Self.snapshot(id: 1, content: 1, tags: ["a", "b"])],
+            mirror: [Self.snapshot(id: 11, content: 1, tags: ["b", "a"])]
+        ) == nil)
+    }
+
+    @Test("an empty primary, or one repository under two paths, proves nothing")
+    func vacuousComparisonsRefuse() throws {
+        #expect(try Self.refusal(primary: [], mirror: []) == .primaryHasNoSnapshots)
+        #expect(try Self.refusal(
+            primary: [], mirror: [Self.snapshot(id: 11, content: 1)]
+        ) == .primaryHasNoSnapshots)
+        #expect(try Self.refusal(
+            primary: [Self.snapshot(id: 1, content: 1)],
+            mirror: [Self.snapshot(id: 1, content: 1)],
+            mirrorId: T.repositoryId
+        ) == .sameRepository)
+    }
+
+    @Test("a snapshot without a complete id or tree fails the whole listing", arguments: ["id", "tree"])
+    func malformedSnapshotFailsTheListing(field: String) throws {
+        let good = Self.snapshot(id: 1, content: 2)
+        let value = field == "id" ? Self.hash(1) : Self.hash(2)
+        for bad in [
+            good.replacingOccurrences(of: "\"\(field)\":\"\(value)\"", with: "\"\(field)\":\"abc123\""),
+            good.replacingOccurrences(of: "\"\(field)\":\"\(value)\",", with: ""),
+        ] {
+            #expect(bad != good)
+            #expect(throws: DecodingError.self) {
+                try JSONDecoder().decode([SnapshotRecord].self, from: Data(Self.listing([bad]).utf8))
+            }
+        }
+    }
+
+    // MARK: - Reclaim: the acceptance cases
+
+    /// The issue's sequence. Both synced at t=100; the clock went back; a new
+    /// primary backup landed at t=50 with the mirror offline. The recorded
+    /// times still call the mirror the newer of the two.
+    @Test("a rolled-back clock refuses, for the preview and for the apply", arguments: [true, false])
+    func rolledBackClockRefuses(dryRun: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        _ = try env.stateStore.updateRepoStatus(destId: mirror.id) {
+            $0.lastSyncedAt = T.t0.addingTimeInterval(100)
+        }
+        try env.stateStore.updateRepoStatus(destId: env.primary.id) {
+            $0.lastSyncedAt = T.t0.addingTimeInterval(50)
+        }
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfOne
+        )
+        let fingerprint = mirror.pruneConfirmationFingerprint(secretEnv: [:])
+        let token = try PreviewTokenStore(paths: env.paths).issueMaintenancePrune(
+            machineId: env.machineId, setId: env.set.id, destinationId: mirror.id,
+            effectiveDestinationFingerprint: fingerprint
+        )
+
+        let result = await env.engine.runPruneRepository(
+            set: env.set,
+            destination: mirror,
+            authorization: dryRun ? nil : MaintenancePruneAuthorization(
+                token: token, machineId: env.machineId, effectiveDestinationFingerprint: fingerprint
+            ),
+            dryRun: dryRun
+        )
+
+        #expect(result == .skipped(.staleMirror(.behind(missing: 1, total: 2))))
+        #expect(env.fake.script.isEmpty, "both repositories were read")
+        #expect(!env.resticArgvs.contains { $0.contains("prune") }, "not even the dry-run prune")
+        Self.expectNothingPruned(env)
+        #expect(try PreviewTokenStore(paths: env.paths).token(token).value == token, "the binding is not spent")
+    }
+
+    /// The other direction: a copied or lost state directory must not block a
+    /// mirror that is caught up, and must not be what admits it either.
+    @Test("a caught-up mirror is reclaimed whatever the recorded sync times say", arguments: [true, false])
+    func timestampsDoNotDecide(dryRun: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        _ = try env.stateStore.updateRepoStatus(destId: env.primary.id) { $0.lastSyncedAt = T.t0 }
+        let prune = ["-r", mirror.repoURL, "prune"] + (dryRun ? ["--dry-run"] : [])
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        ) + T.resticCall(prune, dest: mirror.id)
+
+        let result = await env.engine.runPruneRepository(set: env.set, destination: mirror, dryRun: dryRun)
+
+        #expect(result == .completed(.success))
+        #expect(env.resticArgvs.last == [T.resticPath] + prune)
+        #expect(env.entries(kind: .prune).count == (dryRun ? 0 : 1))
+    }
+
+    @Test("the evidence is read while the set lock is held")
+    func evidenceIsReadUnderTheLock() async throws {
+        let paths = Box<AppPaths?>(nil)
+        let observed = Box<[LockAcquireResult]>([])
+        let env = T.makeEnv(
+            script: [], retention: nil, reachableSecondaries: [true],
+            onSpawn: { _ in
+                guard let paths = paths.value else { return }
+                let probe = FileLock(path: paths.setLockFile(setId: T.setId))
+                observed.value.append(probe.acquire())
+                probe.release()
+            }
+        )
+        paths.value = env.paths
+        defer { env.cleanUp() }
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: env.secondaries[0],
+            primaryListing: Self.two, mirrorListing: Self.mirrorOfOne
+        )
+
+        _ = await env.engine.runPruneRepository(set: env.set, destination: env.secondaries[0])
+
+        #expect(observed.value.count == 6)
+        #expect(observed.value.allSatisfy { $0 == .busy })
+    }
+
+    @Test("the mirror check follows the configured role, not the caller's copy of the destination")
+    func callerCannotClaimAMirrorIsPrimary() async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        var claimed = env.secondaries[0]
+        claimed.isPrimary = true
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: claimed, primaryListing: Self.two, mirrorListing: Self.mirrorOfOne
+        )
+
+        let result = await env.engine.runPruneRepository(set: env.set, destination: claimed)
+
+        #expect(result == .skipped(.staleMirror(.behind(missing: 1, total: 2))))
+        Self.expectNothingPruned(env)
+    }
+
+    // MARK: - Reclaim: evidence that cannot be had
+
+    @Test("an empty primary refuses", arguments: [true, false])
+    func emptyPrimaryRefuses(dryRun: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: env.secondaries[0], primaryListing: "[]", mirrorListing: Self.mirrorOfOne
+        )
+
+        let result = await env.engine.runPruneRepository(
+            set: env.set, destination: env.secondaries[0], dryRun: dryRun
+        )
+
+        #expect(result == .skipped(.staleMirror(.primaryHasNoSnapshots)))
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("a mirror that is the primary's own repository refuses")
+    func sameRepositoryRefuses() async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: env.secondaries[0],
+            primaryListing: Self.one, mirrorListing: Self.one, mirrorRepositoryId: T.repositoryId
+        )
+
+        let result = await env.engine.runPruneRepository(set: env.set, destination: env.secondaries[0])
+
+        #expect(result == .skipped(.staleMirror(.sameRepository)))
+        Self.expectNothingPruned(env)
+    }
+
+    /// restic 0.19.1 exits 0 here, with the snapshot missing from its JSON
+    /// and one "Ignoring …" line on stderr. In the primary's case the mirror
+    /// lacks exactly that snapshot, and the JSON alone would prove it current.
+    @Test("a snapshot restic could not read refuses instead of vanishing", arguments: [true, false])
+    func unreadableSnapshotRefuses(inPrimary: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: env.secondaries[0],
+            primaryListing: Self.one, mirrorListing: Self.mirrorOfOne,
+            primaryStored: inPrimary ? Self.ids(Self.two) : nil,
+            mirrorStored: inPrimary ? nil : Self.ids(Self.mirrorOfTwo)
+        )
+
+        let result = await env.engine.runPruneRepository(set: env.set, destination: env.secondaries[0])
+
+        guard case .skipped(.mirrorUnverified(.unreadableOutput(let destinationId, let reason))) = result else {
+            Issue.record("expected an unreadable repository, got \(result)")
+            return
+        }
+        #expect(destinationId == (inPrimary ? T.primaryId : env.secondaries[0].id))
+        #expect(reason.contains("1 of the repository's 2 snapshots"))
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("a snapshot that appears between the two lists refuses", arguments: [true, false])
+    func changingRepositoryRefuses(inPrimary: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: env.secondaries[0],
+            primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo,
+            primaryStored: inPrimary ? Self.ids(Self.one) : nil,
+            mirrorStored: inPrimary ? nil : Self.ids(Self.mirrorOfOne)
+        )
+
+        let result = await env.engine.runPruneRepository(set: env.set, destination: env.secondaries[0])
+
+        guard case .skipped(.mirrorUnverified(.unreadableOutput(_, let reason))) = result else {
+            Issue.record("expected a changed repository, got \(result)")
+            return
+        }
+        #expect(reason.contains("changed while"))
+        Self.expectNothingPruned(env)
+    }
+
+    /// Which of the six reads breaks, and how. Each must refuse and name the
+    /// repository that broke.
+    @Test("any read that fails or cannot be parsed refuses", arguments: 0..<6, ["garbage", "fails", "cut", "blank"])
+    func unusableReadRefuses(step: Int, fault: String) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        var script = try Self.proof(
+            primary: env.primary, mirror: env.secondaries[0],
+            primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        )
+        let original = script[step]
+        script[step] = FakeProcessRunner.Expectation(
+            argvPrefix: original.argvPrefix,
+            stdoutLines: fault == "garbage" ? ["{\"id\":\"abc\"}"] : fault == "blank" ? [] : original.stdoutLines,
+            exitCode: fault == "fails" ? 1 : 0,
+            outputComplete: fault != "cut"
+        )
+        env.fake.script = script
+
+        let result = await env.engine.runPruneRepository(set: env.set, destination: env.secondaries[0])
+
+        guard case .skipped(.mirrorUnverified(let error)) = result else {
+            Issue.record("step \(step), \(fault): expected .mirrorUnverified, got \(result)")
+            return
+        }
+        #expect(error.destinationId == (step < 3 ? T.primaryId : env.secondaries[0].id))
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("a warning on stderr is neither evidence nor an obstacle")
+    func stderrNoiseIsIgnored() async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        ).map {
+            FakeProcessRunner.Expectation(
+                argvPrefix: $0.argvPrefix, stdoutLines: $0.stdoutLines, stderr: "[warning] {host key} added\n"
+            )
+        } + T.resticCall(["-r", mirror.repoURL, "prune"], dest: mirror.id)
+
+        #expect(await env.engine.runPruneRepository(set: env.set, destination: mirror) == .completed(.success))
+    }
+
+    @Test("an unreachable primary refuses, and says it is the primary that is offline", arguments: [true, false])
+    func offlinePrimaryRefuses(dryRun: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, primaryReachable: false, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+
+        let result = await env.engine.runPruneRepository(
+            set: env.set, destination: env.secondaries[0], dryRun: dryRun
+        )
+
+        guard case .skipped(.mirrorUnverified(.offline(let destinationId, _))) = result else {
+            Issue.record("expected the primary to be reported offline, got \(result)")
+            return
+        }
+        #expect(destinationId == T.primaryId)
+        #expect(env.fake.invocations.isEmpty)
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("an unplugged mirror still reads as offline, not as unverified")
+    func offlineMirrorKeepsItsAnswer() async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [false])
+        defer { env.cleanUp() }
+
+        let result = await env.engine.runPruneRepository(set: env.set, destination: env.secondaries[0])
+
+        guard case .failed(.offline) = result else {
+            Issue.record("expected .failed(.offline), got \(result)")
+            return
+        }
+        #expect(env.fake.invocations.isEmpty)
+    }
+
+    @Test("the primary's secret problem keeps its own classification, and names the primary")
+    func primarySecretRefusals() async throws {
+        let cases: [(SecretStoreError, DestinationAttention?)] = [
+            (.itemNotFound, .secretNotConfigured),
+            (.storeUnusable("mode is 0644"), .secretStoreUnusable),
+            (.backendFailed("locked"), nil),
+        ]
+        for (failure, expected) in cases {
+            let env = T.makeEnv(
+                secretsUnavailableFor: [T.primaryId], secretFailure: failure, script: [], retention: nil,
+                reachableSecondaries: [true]
+            )
+            defer { env.cleanUp() }
+
+            let result = await env.engine.runPruneRepository(set: env.set, destination: env.secondaries[0])
+
+            switch (result, expected) {
+            case (.skipped(.mirrorUnverified(.attention(let attention, let destinationId, _))), .some(let expected)):
+                #expect(attention == expected)
+                #expect(destinationId == T.primaryId)
+            case (.skipped(.mirrorUnverified(.secretUnavailable(let destinationId, _))), .none):
+                #expect(destinationId == T.primaryId)
+            default:
+                Issue.record("\(failure): unexpected \(result)")
+            }
+            #expect(env.stateStore.readSecretAttention(destId: T.primaryId)?.attention == expected)
+            #expect(env.fake.invocations.isEmpty)
+            Self.expectNothingPruned(env)
+        }
+    }
+
+    @Test("reclaiming the primary itself reads nothing extra")
+    func primaryNeedsNoEvidence() async throws {
+        let env = T.makeEnv(script: [], retention: nil)
+        defer { env.cleanUp() }
+        env.fake.script = T.resticCall(["-r", env.primary.repoURL, "prune"], dest: T.primaryId)
+
+        #expect(await env.engine.runPruneRepository(set: env.set, destination: env.primary) == .completed(.success))
+        #expect(env.resticArgvs.count == 1)
+    }
+
+    @Test("a restic replaced while the evidence is being read never gets to answer or to prune")
+    func evidenceIsPinnedToTheAuthorizedExecutable() async throws {
+        let binary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("restic-station-mirror-evidence-\(UUID().uuidString)")
+        try Data("authorized restic".utf8).write(to: binary)
+        defer { try? FileManager.default.removeItem(at: binary) }
+        let env = T.makeEnv(
+            script: [], retention: nil, reachableSecondaries: [true],
+            onSpawn: { argv in
+                if argv.contains("list") { try? Data("replaced restic".utf8).write(to: binary) }
+            },
+            resticPath: binary.path
+        )
+        defer { env.cleanUp() }
+        let executable = try env.requireResticExecutable()
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: env.secondaries[0],
+            primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        ).map {
+            FakeProcessRunner.Expectation(
+                argvPrefix: [binary.path] + $0.argvPrefix.dropFirst(), stdoutLines: $0.stdoutLines
+            )
+        }
+
+        let result = await env.engine.runPruneRepository(
+            set: env.set, destination: env.secondaries[0],
+            resticExecutablePath: executable.path, resticExecutableIdentity: executable.identity
+        )
+
+        guard case .skipped(.mirrorUnverified(.resticDidNotRun)) = result else {
+            Issue.record("expected the replaced executable to be refused, got \(result)")
+            return
+        }
+        #expect(env.resticArgvs.count == 2, "nothing is launched after the swap")
+        Self.expectNothingPruned(env)
+    }
+
+    // MARK: - Reclaim: remote maintenance
+
+    @Test("remote maintenance on a mirror passes the same check before ssh is started", arguments: [true, false])
+    func remoteMirrorIsChecked(caughtUp: Bool) async throws {
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        var mirror = env.secondaries[0]
+        mirror.repoURL = "sftp:backup@example:/srv/repo"
+        mirror.remoteMaintenance = RemoteMaintenance(enabled: true, remoteResticPath: "/opt/restic")
+        var set = env.set
+        set.destinations[1] = mirror
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror,
+            primaryListing: Self.two, mirrorListing: caughtUp ? Self.mirrorOfTwo : Self.mirrorOfOne
+        ) + (caughtUp ? [
+            .init(
+                argvPrefix: RemoteResticCommand.version(sshTarget: "backup@example", resticPath: "/opt/restic").argv,
+                stdoutLines: ["{\"version\":\"0.19.1\"}"]
+            ),
+            .init(argvPrefix: RemoteResticCommand(
+                sshTarget: "backup@example", resticPath: "/opt/restic", repoPath: "/srv/repo", dryRun: false,
+                password: "repo-password"
+            ).argv),
+        ] : [])
+
+        let result = await env.engine.runPruneRepository(set: set, destination: mirror)
+
+        let ssh = env.fake.invocations.filter { $0.argv.first == "/usr/bin/ssh" }
+        if caughtUp {
+            #expect(result == .completed(.success))
+            #expect(ssh.count == 2)
+            #expect(!env.resticArgvs.contains { $0.contains("prune") }, "no local fallback")
+        } else {
+            #expect(result == .skipped(.staleMirror(.behind(missing: 1, total: 2))))
+            #expect(ssh.isEmpty)
+            Self.expectNothingPruned(env)
+        }
+    }
+
+    // MARK: - Contained manual retention
+
+    private static func forget(_ destination: Destination) -> [FakeProcessRunner.Expectation] {
+        T.resticCall(T.forgetArgv(destination.repoURL), dest: destination.id)
+    }
+
+    @Test("retention: every mirror is judged first, eligible mirrors go before the primary, a stale one is left out")
+    func retentionOrder() async throws {
+        let env = T.makeEnv(script: [])
+        defer { env.cleanUp() }
+        let (stale, fresh) = (env.secondaries[0], env.secondaries[1])
+        // Recorded times that say the opposite of the truth.
+        try env.stateStore.updateRepoStatus(destId: env.primary.id) { $0.lastSyncedAt = T.t0 }
+        try env.stateStore.updateRepoStatus(destId: stale.id) { $0.lastSyncedAt = T.t0.addingTimeInterval(60) }
+        let freshProof = try Self.proof(
+            primary: env.primary, mirror: fresh, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        )
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: stale, primaryListing: Self.two, mirrorListing: Self.mirrorOfOne
+        ) + freshProof + freshProof + Self.forget(fresh) + Self.forget(env.primary)
+
+        let outcome = await env.engine.runPruneUnchecked(env.set)
+
+        #expect(outcome == .completed(.success))
+        #expect(env.fake.script.isEmpty)
+        #expect(env.resticArgvs.filter(Self.isDestructive) == [
+            [T.resticPath] + T.forgetArgv(fresh.repoURL),
+            [T.resticPath] + T.forgetArgv(env.primary.repoURL),
+        ])
+        let prunes = env.entries(kind: .prune)
+        #expect(prunes.map(\.destId) == [fresh.id, env.primary.id])
+        #expect(prunes.allSatisfy { $0.groupId == prunes[0].runId && $0.trigger == .manual })
+        #expect(env.stateStore.readCurrentRun(setId: T.setId) == nil, "live progress is cleared afterwards")
+    }
+
+    @Test("retention: an empty or unreadable primary refuses everything, the primary included", arguments: [true, false])
+    func retentionNeedsAReadablePrimary(empty: Bool) async throws {
+        let env = T.makeEnv(script: [])
+        defer { env.cleanUp() }
+        env.fake.script = empty
+            ? try Self.proof(
+                primary: env.primary, mirror: env.secondaries[0], primaryListing: "[]", mirrorListing: "[]"
+            )
+            : T.resticCall(["-r", env.primary.repoURL, "cat", "config"], dest: T.primaryId, exitCode: 1)
+
+        let outcome = await env.engine.runPruneUnchecked(env.set)
+
+        guard case .operationNotAllowed(let reason) = outcome else {
+            Issue.record("expected a refusal, got \(outcome)")
+            return
+        }
+        #expect(!reason.isEmpty)
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("retention: a mirror that falls behind after the check stops the request before the primary")
+    func retentionReprovesAtThePointOfUse() async throws {
+        let env = T.makeEnv(script: [])
+        defer { env.cleanUp() }
+        let (first, second) = (env.secondaries[0], env.secondaries[1])
+        func proof(_ mirror: Destination, _ primaryListing: String) throws -> [FakeProcessRunner.Expectation] {
+            try Self.proof(
+                primary: env.primary, mirror: mirror, primaryListing: primaryListing, mirrorListing: Self.mirrorOfOne
+            )
+        }
+        // Another machine backs up to the primary during the first prune.
+        env.fake.script = try proof(first, Self.one) + proof(second, Self.one)
+            + proof(first, Self.one) + Self.forget(first)
+            + proof(second, Self.two)
+
+        let outcome = await env.engine.runPruneUnchecked(env.set)
+
+        #expect(outcome == .completed(.warning))
+        #expect(env.fake.script.isEmpty)
+        #expect(env.resticArgvs.filter(Self.isDestructive) == [[T.resticPath] + T.forgetArgv(first.repoURL)])
+    }
+
+    /// Mirrors go first, so a request that dies before the primary leaves
+    /// the primary holding what the mirror already dropped. The next check
+    /// must refuse, and say so without claiming a copy was missed.
+    @Test("retention: a mirror pruned before its primary reads as behind until the primary follows")
+    func interruptedRetentionLeavesTheMirrorBehind() async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        let proof = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
+        )
+        // The mirror's forget drops content 1; the primary's then fails.
+        env.fake.script = proof + proof + Self.forget(mirror)
+            + T.resticCall(T.forgetArgv(env.primary.repoURL), dest: T.primaryId, exitCode: 1)
+        #expect(await env.engine.runPruneUnchecked(env.set) == .completed(.failed))
+        #expect(env.fake.script.isEmpty)
+
+        let mirrorAfter = Self.listing([Self.snapshot(id: 12, content: 2, original: 2)])
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: mirrorAfter
+        )
+        let refused = await env.engine.runPruneRepository(set: env.set, destination: mirror)
+
+        guard case .skipped(.staleMirror(let refusal)) = refused else {
+            Issue.record("expected the mirror to read as behind, got \(refused)")
+            return
+        }
+        #expect(refusal == .behind(missing: 1, total: 2))
+        let message = refusal.message(mirrorLabel: mirror.label)
+        #expect(message.contains("a cleanup may have finished on the mirror but not on the primary"))
+        #expect(message.contains("A backup run that completes, including its copy and cleanup, clears both."))
+
+        // The primary's own retention has now run as well.
+        let primaryAfter = Self.listing([Self.snapshot(id: 2, content: 2)])
+        env.fake.script = try Self.proof(
+            primary: env.primary, mirror: mirror, primaryListing: primaryAfter, mirrorListing: mirrorAfter
+        ) + T.resticCall(["-r", mirror.repoURL, "prune"], dest: mirror.id)
+        #expect(await env.engine.runPruneRepository(set: env.set, destination: mirror) == .completed(.success))
+    }
+
+    // MARK: - Published errors
+
+    @Test("an unverified mirror keeps the failure's code and destination, and says what was refused")
+    func publishedFailure() {
+        let cases: [(RepositoryQueryError, CLIErrorCode)] = [
+            (.offline(destinationId: T.primaryId, reason: "volume not mounted"), .repositoryOffline),
+            (.attention(.secretNotConfigured, destinationId: T.primaryId, message: "no password"), .secretNotConfigured),
+            (.secretUnavailable(destinationId: T.primaryId, message: "locked"), .secretUnavailable),
+            (.resticFailed(destinationId: T.primaryId, .repoLocked), .repositoryLocked),
+            (.resticFailed(destinationId: T.primaryId, .fatal(stderrSummary: "boom")), .resticFailed),
+            (.unreadableOutput(destinationId: T.primaryId, reason: "not JSON"), .internalError),
+        ]
+        for (error, code) in cases {
+            let failure = CLIFailure.classifyMirrorCheck(error, setId: T.setId, mirrorLabel: "Shelf")
+            #expect(failure.code == code)
+            #expect(failure.details.destinationId == T.primaryId)
+            #expect(failure.details.setId == T.setId)
+            #expect(failure.message.hasPrefix("Could not confirm that mirror \"Shelf\" is caught up"))
+            #expect(!failure.message.contains("dry run"))
+        }
+    }
+}

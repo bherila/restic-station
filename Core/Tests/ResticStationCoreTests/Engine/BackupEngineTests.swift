@@ -2475,59 +2475,8 @@ struct BackupEngineTests {
     }
 
     // MARK: - runPrune
-
-    @Test("runPrune: primary plus only mirrors that are at least as fresh as the primary")
-    func pruneSkipsStaleMirrors() async throws {
-        let env = Self.makeEnv(script: [])
-        defer { env.cleanUp() }
-        let stale = env.secondaries[0]
-        let fresh = env.secondaries[1]
-
-        try env.stateStore.updateRepoStatus(destId: env.primary.id) { $0.lastSyncedAt = Self.t0 }
-        try env.stateStore.updateRepoStatus(destId: stale.id) {
-            $0.lastSyncedAt = Self.t0.addingTimeInterval(-3600)
-        }
-        try env.stateStore.updateRepoStatus(destId: fresh.id) { $0.lastSyncedAt = Self.t0 }
-
-        var script: [FakeProcessRunner.Expectation] = []
-        script += Self.resticCall(Self.forgetArgv(env.primary.repoURL), dest: Self.primaryId)
-        script += Self.resticCall(Self.forgetArgv(fresh.repoURL), dest: Self.secondaryBId)
-        env.fake.script = script
-
-        let status = await env.engine.runPruneUnchecked(env.set)
-
-        #expect(status == .completed(.success))
-        #expect(env.stateStore.readCurrentRun(setId: Self.setId) == nil, "live progress is cleared afterwards")
-        // SAFETY: the mirror that is behind the primary is never forgotten.
-        #expect(env.resticArgvs == [
-            [Self.resticPath] + Self.forgetArgv(env.primary.repoURL),
-            [Self.resticPath] + Self.forgetArgv(fresh.repoURL),
-        ])
-        let prunes = env.entries(kind: .prune)
-        #expect(prunes.count == 2)
-        #expect(prunes.allSatisfy { $0.groupId == prunes[0].runId })
-        #expect(prunes.allSatisfy { $0.trigger == .manual })
-        #expect(prunes.allSatisfy { $0.destId != stale.id })
-    }
-
-    @Test("safety: no mirror is pruned when the primary has never completed a backup")
-    func pruneSkipsAllMirrorsWithoutPrimarySync() async throws {
-        let env = Self.makeEnv(script: [])
-        defer { env.cleanUp() }
-        // Mirrors claim a sync time; the primary has none.
-        for secondary in env.secondaries {
-            try env.stateStore.updateRepoStatus(destId: secondary.id) { $0.lastSyncedAt = Self.t0 }
-        }
-
-        var script: [FakeProcessRunner.Expectation] = []
-        script += Self.resticCall(Self.forgetArgv(env.primary.repoURL), dest: Self.primaryId)
-        env.fake.script = script
-
-        let status = await env.engine.runPruneUnchecked(env.set)
-
-        #expect(status == .completed(.success))
-        #expect(env.resticArgvs == [[Self.resticPath] + Self.forgetArgv(env.primary.repoURL)])
-    }
+    //
+    // Mirrors, ordering and stale-mirror refusals: `MirrorEvidenceTests`.
 
     @Test("runPrune: a terminal run-index failure cannot report success")
     func pruneIndexFailureCannotReportSuccess() async throws {
@@ -3061,40 +3010,6 @@ struct BackupEngineTests {
         #expect(resticInvocations.count == 3)
         #expect(resticInvocations[1].env == resticInvocations[0].env)
         #expect(resticInvocations[1].env == resticInvocations[2].env)
-    }
-
-    @Test("standalone prune: a stale mirror is never touched or consumes its preview token")
-    func standalonePruneRefusesStaleMirror() async throws {
-        let env = Self.makeEnv(script: [], retention: nil)
-        defer { env.cleanUp() }
-        let mirror = env.secondaries[0]
-        let fingerprint = mirror.pruneConfirmationFingerprint(secretEnv: [:])
-        let token = try PreviewTokenStore(paths: env.paths).issueMaintenancePrune(
-            machineId: env.machineId,
-            setId: env.set.id,
-            destinationId: mirror.id,
-            effectiveDestinationFingerprint: fingerprint
-        )
-        let authorization = MaintenancePruneAuthorization(
-            token: token,
-            machineId: env.machineId,
-            effectiveDestinationFingerprint: fingerprint
-        )
-        try env.stateStore.updateRepoStatus(destId: env.primary.id) { $0.lastSyncedAt = Self.t0 }
-        try env.stateStore.updateRepoStatus(destId: mirror.id) {
-            $0.lastSyncedAt = Self.t0.addingTimeInterval(-1)
-        }
-
-        let status = await env.engine.runPruneRepository(
-            set: env.set,
-            destination: mirror,
-            authorization: authorization
-        )
-
-        #expect(status == .skipped(.staleMirror))
-        #expect(env.fake.invocations.isEmpty)
-        #expect(env.entries(kind: .prune).isEmpty)
-        #expect(try PreviewTokenStore(paths: env.paths).token(token).value == token)
     }
 
     @Test("standalone prune: dry run never spawns a modifying restic command")

@@ -123,10 +123,10 @@ public enum ManualRunOutcome: Equatable, Sendable {
     /// `operationMayHaveRun` prevents a caller from encouraging a blind
     /// retry after restic completed but its terminal state was not durable.
     case infrastructureFailure(reason: String, operationMayHaveRun: Bool)
-    /// The operation is not available in this build. Distinct from
-    /// ``skipped`` (a retryable deferral) and ``infrastructureFailure``
-    /// (this machine is broken): nothing is wrong, nothing will change on a
-    /// retry, and no state was touched. See
+    /// The operation is not available in this build, or a safety check
+    /// refused it. Distinct from ``skipped`` (a retryable deferral) and
+    /// ``infrastructureFailure`` (this machine is broken): repeating the
+    /// same request will not help, and no repository was changed. See
     /// ``ManualRetentionApplyAvailability``.
     case operationNotAllowed(reason: String)
     /// A secret this operation needs cannot be produced, and will not start
@@ -154,7 +154,14 @@ public enum PruneRepositorySkipReason: Equatable, Sendable {
     /// answering "repair the store" to a destination that simply has no
     /// password sends automation at the wrong repair (#96 review).
     case secretRefused(DestinationAttention, String)
-    case staleMirror
+    /// The target is a mirror, and live listings of both repositories do
+    /// not show it caught up to its primary (#111).
+    case staleMirror(MirrorRefusal)
+    /// Whether the mirror is caught up could not be established: the primary
+    /// or the mirror could not be reached, opened, or read in full. The
+    /// error names which destination needs attention, which is often the
+    /// *primary*, not the mirror the caller asked to prune.
+    case mirrorUnverified(RepositoryQueryError)
     case previewChanged
     /// The reclaim binding outlived `PreviewTokenStore.defaultLifetime`.
     /// Distinct from `previewChanged` so the caller can say so: an expired
@@ -200,8 +207,10 @@ public enum PruneRepositoryFailure: Equatable, Sendable {
 ///    the double guard whose other half is `ResticCommand.forget`'s
 ///    precondition.
 /// 2. `forget` never targets a destination whose `copy` did not succeed **in
-///    this run** (`runSet`), and never targets a mirror whose `lastSyncedAt`
-///    predates the primary's last successful backup (`runPrune`).
+///    this run** (`runSet`). Outside `runSet`, neither `forget` nor `prune`
+///    targets a mirror unless listings of both repositories, taken under the
+///    set lock, show every primary snapshot on it (``mirrorSkip``). No
+///    stored timestamp is evidence for either (#111).
 /// 3. Restore takes the same per-set lock as backup, so the two can never
 ///    overlap for one set.
 /// 4. Every restic child the engine spawns streams its raw stdout *and*
@@ -1239,8 +1248,7 @@ public final class BackupEngine: Sendable {
     /// A mirror's preview carries its recorded sync state, and the CLI says
     /// in so many words that a preview is not evidence a mirror is safe to
     /// prune: scheduled retention prunes a mirror only after that run's copy
-    /// to it succeeded, and manual retention apply stays contained (#82,
-    /// #111).
+    /// to it succeeded, and manual retention apply stays contained (#82).
     ///
     /// - Throws: ``RepositoryQueryError``, and nothing else.
     public func previewRetention(
@@ -1373,7 +1381,17 @@ public final class BackupEngine: Sendable {
                 destinationId: destination.id, message: refusal.error.description
             )
         }
-        let (probe, secretError) = await probeDestination(destination)
+        try await readOnlyProbe(destination)
+    }
+
+    /// The probe half of ``readOnlyPreflight(_:)``.
+    private func readOnlyProbe(
+        _ destination: Destination,
+        expectedExecutableIdentity: String? = nil
+    ) async throws {
+        let (probe, secretError) = await probeDestination(
+            destination, expectedExecutableIdentity: expectedExecutableIdentity
+        )
         if let secretError {
             throw Self.queryError(secretError)
         }
@@ -1391,11 +1409,15 @@ public final class BackupEngine: Sendable {
 
     /// One read-only restic command. No `unlock` and no retry on exit 11:
     /// a locked repository is reported.
-    private func readOnlyQuery(_ command: ResticCommand, invocation: ResticInvocation) async throws -> ResticOutcome {
+    private func readOnlyQuery(
+        _ command: ResticCommand,
+        invocation: ResticInvocation,
+        timeout: TimeInterval? = nil
+    ) async throws -> ResticOutcome {
         let destination = invocation.destination
         let outcome: ResticOutcome
         do {
-            outcome = try await restic.run(command, for: invocation)
+            outcome = try await restic.run(command, for: invocation, timeout: timeout)
         } catch {
             throw readOnlyQueryError(error, destination: destination)
         }
@@ -1614,6 +1636,135 @@ public final class BackupEngine: Sendable {
         return .completed(Self.worstStatus(statuses))
     }
 
+    // MARK: - Mirror evidence (#111)
+
+    /// Why `mirror` may not be pruned right now, or `nil` when live evidence
+    /// shows it is caught up to `primary`.
+    ///
+    /// **The caller must hold the set lock**, and must run this again before
+    /// each destructive command instead of keeping an answer: the lock stops
+    /// this machine's operations on this set, not another machine, another
+    /// set or a hand-run restic using the same repository. There is no
+    /// restic transaction across two repositories, so a change made after
+    /// this answer is not seen. That cannot make the answer dangerous:
+    /// snapshots added to the primary later are still on the primary.
+    ///
+    /// Reads, all pinned to `executableIdentity`: each repository's id, its
+    /// snapshot files by name, and its snapshot listing. No
+    /// timestamp, run record or repo-status is consulted, and nothing is
+    /// written. See ``RepositoryEvidence/refusal(primary:mirror:)`` for the
+    /// rule.
+    private func mirrorSkip(
+        mirror: Destination,
+        primary: Destination?,
+        mirrorSecretEnv: [String: String]? = nil,
+        executablePath: String? = nil,
+        executableIdentity: String?
+    ) async -> PruneRepositorySkipReason? {
+        guard let primary else { return .staleMirror(.noPrimary) }
+        do {
+            let primaryInvocation = ResticInvocation(
+                destination: primary,
+                resticPathOverride: executablePath,
+                expectedExecutableIdentity: executableIdentity
+            )
+            let mirrorInvocation = ResticInvocation(
+                destination: mirror,
+                destinationSecretEnv: mirrorSecretEnv,
+                resticPathOverride: executablePath,
+                expectedExecutableIdentity: executableIdentity
+            )
+            try await readOnlyProbe(primary, expectedExecutableIdentity: executableIdentity)
+            let refusal = RepositoryEvidence.refusal(
+                primary: try await repositoryEvidence(primaryInvocation),
+                mirror: try await repositoryEvidence(mirrorInvocation)
+            )
+            guard let refusal else { return nil }
+            logWarning("BackupEngine: \(refusal.message(mirrorLabel: mirror.label))")
+            return .staleMirror(refusal)
+        } catch {
+            let queryError = error as? RepositoryQueryError
+                ?? .unreadableOutput(destinationId: primary.id, reason: "\(error)")
+            logWarning(
+                "BackupEngine: cannot tell whether mirror \"\(mirror.label)\" is caught up, "
+                    + "so it will not be pruned: \(queryError)"
+            )
+            return .mirrorUnverified(queryError)
+        }
+    }
+
+    /// One repository's id and complete snapshot listing.
+    ///
+    /// The snapshot files are also listed by name, and any difference
+    /// between the two lists refuses. restic leaves a snapshot it cannot
+    /// read out of `snapshots --json` and still exits 0, and a primary
+    /// listing with a gap would prove a mirror current that lacks exactly
+    /// that snapshot. A snapshot that was only in the second list arrived
+    /// while the lists were being read, so they describe no single state.
+    private func repositoryEvidence(_ invocation: ResticInvocation) async throws -> RepositoryEvidence {
+        let destination = invocation.destination
+        let repo = destination.repoURL
+        func unreadable(_ reason: String) -> RepositoryQueryError {
+            .unreadableOutput(destinationId: destination.id, reason: reason)
+        }
+
+        let identity = try await readOnlyQuery(
+            .catConfig(repo: repo), invocation: invocation, timeout: Reachability.probeTimeout
+        )
+        let repositoryId: String
+        do {
+            let document = Self.unstructuredStdout(identity).joined(separator: "\n")
+            repositoryId = try parseRepositoryConfig(Data(document.utf8)).id
+        } catch {
+            throw unreadable("could not read the repository's id: \(error)")
+        }
+        guard Self.isCompleteSnapshotID(repositoryId) else {
+            throw unreadable("the repository's id is not a complete restic hash")
+        }
+
+        let stored = try await readOnlyQuery(.listSnapshotIDs(repo: repo), invocation: invocation)
+        var storedIDs: Set<String> = []
+        for line in Self.unstructuredStdout(stored) {
+            let id = line.trimmingCharacters(in: .whitespaces)
+            if id.isEmpty { continue }
+            guard Self.isCompleteSnapshotID(id) else {
+                throw unreadable("restic's list of snapshot files is not a list of ids")
+            }
+            storedIDs.insert(id)
+        }
+
+        let outcome = try await readOnlyQuery(.snapshots(repo: repo), invocation: invocation)
+        let snapshots: [SnapshotRecord]
+        do {
+            let document = Self.unstructuredStdout(outcome).joined(separator: "\n")
+            snapshots = try JSONDecoder().decode([SnapshotRecord].self, from: Data(document.utf8))
+        } catch {
+            throw unreadable("could not read restic's snapshot list: \(error)")
+        }
+        let readIDs = Set(snapshots.map(\.id))
+        let unread = storedIDs.subtracting(readIDs).count
+        guard unread == 0 else {
+            throw unreadable(
+                "restic could not read \(unread) of the repository's \(storedIDs.count) snapshots; "
+                    + "check that repository"
+            )
+        }
+        guard readIDs == storedIDs else {
+            throw unreadable("the repository's snapshots changed while they were being read; try again")
+        }
+        return RepositoryEvidence(repositoryId: repositoryId, snapshots: snapshots)
+    }
+
+    /// Stdout's lines from a command with no NDJSON envelope, without
+    /// stderr: `rawOutput` holds both, and an ssh or cache warning must not
+    /// be read as part of the answer, nor make it unreadable.
+    private static func unstructuredStdout(_ outcome: ResticOutcome) -> [String] {
+        outcome.messages.compactMap { message in
+            guard case .unparsed(let line) = message else { return nil }
+            return line
+        }
+    }
+
     // MARK: - runPrune
 
     /// The manual "apply retention now" action — **contained**: refuses
@@ -1640,17 +1791,20 @@ public final class BackupEngine: Sendable {
     }
 
     /// The manual-retention mechanics, minus the containment gate:
-    /// `forget --prune` on the primary and on every secondary that is
-    /// **not** a stale mirror.
+    /// `forget --prune` on every secondary shown to be caught up, then on the
+    /// primary.
     ///
-    /// SAFETY: a secondary is pruned only when its `lastSyncedAt` is at least
-    /// as recent as the primary's (the end of the primary's last successful
-    /// backup). A mirror that has not received the newest snapshots must
-    /// never have an aggressive policy applied to it — that is exactly the
-    /// data-loss window invariant 2 describes. When the primary has never
-    /// synced, no secondary is pruned. Any new caller — including the
-    /// #111/#82 re-enablement — inherits this obligation; skipping the
-    /// freshness loop reintroduces the data-loss window.
+    /// SAFETY: validate everything, then mutate the mirrors, then the
+    /// primary. An unreadable or empty primary refuses the whole request
+    /// before anything changes, because no mirror can be judged against it.
+    /// A mirror that is behind, offline or unreadable is left out, as
+    /// scheduled retention leaves out a mirror whose copy failed. Each
+    /// eligible mirror is proven again immediately before its own `forget`:
+    /// an earlier mirror's prune can take hours, and the set lock does not
+    /// stop another machine from changing either repository meanwhile. The
+    /// primary goes last, so an interrupted request leaves it holding at
+    /// least what it held when each mirror was compared with it. Any new
+    /// caller, including the #82 re-enablement, inherits this obligation.
     ///
     /// A dry run first is the UI's job (`ResticCommand.forget(dryRun:)`);
     /// this is the real one.
@@ -1730,55 +1884,46 @@ public final class BackupEngine: Sendable {
         }
         defer { destructiveAuditGate.release() }
 
-        let primaryPruneResult = await forgetChild(
-            destination: primary,
-            policy: retention,
-            setId: set.id,
-            trigger: .manual,
-            groupId: nil,
-            expectedExecutableIdentity: expectedExecutableIdentity,
-            callerHoldsDestructiveAuditGate: true
-        )
-        let primaryPrune: ChildRun
-        switch primaryPruneResult {
-        case .completed(let child):
-            primaryPrune = child
-        case .deferred:
-            return .skipped
-        case .infrastructureFailure(let failure):
-            return .infrastructureFailure(
-                reason: failure.reason,
-                operationMayHaveRun: false
-            )
-        case .notRequired:
-            // The public guard above already requires a non-empty policy.
-            return .skipped
-        }
-        if let reason = primaryPrune.infrastructureFailureReason {
-            return .infrastructureFailure(reason: reason, operationMayHaveRun: true)
-        }
-        var statuses = [primaryPrune.child.status]
-        let groupId = primaryPrune.child.runId
-
-        let primarySyncedAt = stateStore.readRepoStatus(destId: primary.id)?.lastSyncedAt
+        // Phase 1: judge every mirror before changing any repository.
+        var eligible: [Destination] = []
         for secondary in set.destinations where !secondary.isPrimary {
-            guard let primarySyncedAt else {
-                logWarning(
-                    "BackupEngine: the primary has never completed a backup — "
-                        + "refusing to apply retention to mirror \"\(secondary.label)\""
-                )
+            do {
+                try await readOnlyProbe(secondary, expectedExecutableIdentity: expectedExecutableIdentity)
+            } catch {
+                logWarning("BackupEngine: leaving mirror \"\(secondary.label)\" out of retention: \(error)")
                 continue
             }
-            guard let mirrorSyncedAt = stateStore.readRepoStatus(destId: secondary.id)?.lastSyncedAt,
-                  mirrorSyncedAt >= primarySyncedAt else {
-                logWarning(
-                    "BackupEngine: mirror \"\(secondary.label)\" is behind the primary — "
-                        + "refusing to apply retention to it"
+            let skip = await mirrorSkip(
+                mirror: secondary, primary: primary, executableIdentity: expectedExecutableIdentity
+            )
+            if let refusal = Self.primaryRefusal(skip, primary: primary, mirror: secondary) {
+                return refusal
+            }
+            if skip == nil { eligible.append(secondary) }
+        }
+
+        // Phase 2: the mirrors, each proven again at the point of use.
+        var statuses: [RunStatus] = []
+        var groupId: String?
+        for destination in eligible + [primary] {
+            if !destination.isPrimary {
+                let skip = await mirrorSkip(
+                    mirror: destination, primary: primary, executableIdentity: expectedExecutableIdentity
                 )
-                continue
+                if skip != nil {
+                    logWarning(
+                        "BackupEngine: \"\(destination.label)\" or its primary changed after the check; "
+                            + "stopping before any further retention"
+                    )
+                    return statuses.isEmpty
+                        ? .operationNotAllowed(
+                            reason: "A repository changed while retention was being checked, so nothing was removed."
+                        )
+                        : .completed(Self.worstStatus(statuses + [.warning]))
+                }
             }
             switch await forgetChild(
-                destination: secondary,
+                destination: destination,
                 policy: retention,
                 setId: set.id,
                 trigger: .manual,
@@ -1791,17 +1936,17 @@ public final class BackupEngine: Sendable {
                     return .infrastructureFailure(reason: reason, operationMayHaveRun: true)
                 }
                 statuses.append(prune.child.status)
+                if groupId == nil { groupId = prune.child.runId }
             case .infrastructureFailure(let failure):
                 return .infrastructureFailure(
                     reason: failure.reason,
-                    // The primary prune, and possibly earlier mirrors, have
-                    // already executed by the time this later record fails.
-                    operationMayHaveRun: true
+                    // Earlier mirrors may already have been pruned.
+                    operationMayHaveRun: !statuses.isEmpty
                 )
             case .deferred:
-                return .completed(Self.worstStatus(statuses))
+                return statuses.isEmpty ? .skipped : .completed(Self.worstStatus(statuses))
             case .notRequired:
-                // The public guard above already requires a non-empty policy.
+                // The guard above already requires a non-empty policy.
                 continue
             }
         }
@@ -1809,15 +1954,57 @@ public final class BackupEngine: Sendable {
         return .completed(Self.worstStatus(statuses))
     }
 
+    /// The refusal of the *whole* retention request, when what stopped a
+    /// mirror's check is about the primary and so decides every mirror at
+    /// once; `nil` when only that mirror is affected.
+    private static func primaryRefusal(
+        _ skip: PruneRepositorySkipReason?,
+        primary: Destination,
+        mirror: Destination
+    ) -> ManualRunOutcome? {
+        switch skip {
+        case .staleMirror(let refusal):
+            switch refusal {
+            case .behind, .sameRepository:
+                return nil
+            case .primaryHasNoSnapshots, .noPrimary:
+                return .operationNotAllowed(reason: refusal.message(mirrorLabel: mirror.label))
+            }
+        case .mirrorUnverified(let error):
+            guard error.destinationId != mirror.id else { return nil }
+            switch error {
+            case .secretUnavailable:
+                return .skipped
+            case .attention(let attention, let destinationId, let message):
+                return .secretRefused(attention: attention, destinationId: destinationId, detail: message)
+            case .busy, .lockUnusable, .noRetentionPolicy, .offline, .probeFailed, .resticDidNotRun,
+                 .resticFailed, .unreadableOutput, .notAPreview:
+                return .operationNotAllowed(
+                    reason: "The primary \"\(primary.label)\" could not be read, so no mirror can be compared "
+                        + "with it and nothing was removed."
+                )
+            }
+        case .none, .busy, .secretUnavailable, .secretRefused, .previewChanged, .previewExpired,
+             .previewUnavailable:
+            return nil
+        }
+    }
+
     /// Reclaims unreferenced repository data without changing snapshot
     /// retention. Unlike ``runPrune(_:)``, this is valid for a set with no
     /// retention policy: `rewrite --forget` can leave unused packs behind
     /// even when the set intentionally keeps every remaining snapshot.
     ///
-    /// A secondary is still protected by the same freshness invariant as
-    /// retention pruning. Never prune a mirror that predates the primary's
-    /// last successful backup: it may be the only repository still holding
-    /// snapshots the primary has already changed or forgotten.
+    /// A secondary is still protected by the same invariant as retention
+    /// pruning: it is never pruned, or previewed, unless listings of both
+    /// repositories taken under the set lock show it caught up
+    /// (``mirrorSkip``, #111). So reclaiming a mirror also needs the
+    /// *primary's* secrets and a reachable primary; without them the answer
+    /// is a refusal naming the primary. The dry run and the apply each take
+    /// the evidence themselves. It never travels from one to the other, so
+    /// the preview token does not carry it. Reclaim removes only data that no
+    /// snapshot in that repository references, so if this check were ever
+    /// wrong the mirror would still keep every snapshot it holds.
     public func runPruneRepository(
         set: BackupSet,
         destination: Destination,
@@ -1827,14 +2014,19 @@ public final class BackupEngine: Sendable {
         resticExecutableIdentity: String? = nil,
         dryRun: Bool = false
     ) async -> PruneRepositoryResult {
-        guard set.destinations.contains(where: { $0.id == destination.id }) else {
+        // The role comes from the set, never from the caller's copy of the
+        // destination: a wrong `isPrimary` there would skip the mirror check.
+        guard let isMirror = set.destinations.first(where: { $0.id == destination.id }).map({ !$0.isPrimary }) else {
             logWarning("BackupEngine: destination \(destination.id) is not in backup set \(set.id) — cannot prune")
             return .failed(.didNotRun)
         }
+        let primary = set.destinations.first(where: { $0.isPrimary })
         // Remote maintenance reads only the password and spawns with no
         // environment, and a caller-supplied environment replaces the stored
-        // one — so neither may be refused over the stored secret env.
-        let readsStoredEnvironment = destination.remoteMaintenance?.enabled != true && destinationSecretEnv == nil
+        // one — so neither may be refused over the stored secret env. A
+        // mirror is also listed by the local restic, which does use it.
+        let readsStoredEnvironment = destinationSecretEnv == nil
+            && (isMirror || destination.remoteMaintenance?.enabled != true)
         switch await secretStoreRefusal(for: [destination], readingEnvironment: readsStoredEnvironment) {
         case .none:
             break
@@ -1843,6 +2035,21 @@ public final class BackupEngine: Sendable {
                 return .skipped(.secretRefused(attention, refusal.error.description))
             }
             return .skipped(.secretUnavailable)
+        }
+        if isMirror, let primary, let refusal = await secretStoreRefusal(for: [primary]) {
+            // Before the lock, like the target's own, so it leaves no trace.
+            guard let attention = DestinationAttention(refusal.error) else {
+                return .skipped(.mirrorUnverified(.secretUnavailable(
+                    destinationId: primary.id, message: refusal.error.description
+                )))
+            }
+            return .skipped(.mirrorUnverified(.attention(
+                attention,
+                destinationId: primary.id,
+                message: Self.secretRefusalReason(
+                    attention: attention, destination: primary, error: refusal.error
+                )
+            )))
         }
         let executablePath = authorization?.resticExecutablePath ?? resticExecutablePath
         let executableIdentity = authorization?.resticExecutableIdentity ?? resticExecutableIdentity
@@ -1876,19 +2083,17 @@ public final class BackupEngine: Sendable {
         defer { lock.release() }
         defer { try? stateStore.clearCurrentRun(setId: set.id) }
 
-        // Read both timestamps only while the set lock is held. A backup can
-        // advance the primary and leave a mirror behind, so checking before
-        // lock acquisition would create a prune-after-stale race.
-        if !destination.isPrimary {
-            guard let primary = set.destinations.first(where: { $0.isPrimary }),
-                  let primarySyncedAt = stateStore.readRepoStatus(destId: primary.id)?.lastSyncedAt,
-                  let mirrorSyncedAt = stateStore.readRepoStatus(destId: destination.id)?.lastSyncedAt,
-                  mirrorSyncedAt >= primarySyncedAt else {
-                logWarning(
-                    "BackupEngine: mirror \"\(destination.label)\" is behind the primary — refusing to prune it"
-                )
-                return .skipped(.staleMirror)
-            }
+        // Read only while the set lock is held: a backup on this machine can
+        // advance the primary and leave a mirror behind.
+        func mirrorRefusal() async -> PruneRepositorySkipReason? {
+            guard isMirror else { return nil }
+            return await mirrorSkip(
+                mirror: destination,
+                primary: primary,
+                mirrorSecretEnv: destinationSecretEnv,
+                executablePath: executablePath,
+                executableIdentity: executableIdentity
+            )
         }
 
         let consumePreviewToken: (@Sendable () throws -> Void)?
@@ -1929,6 +2134,12 @@ public final class BackupEngine: Sendable {
         if destination.remoteMaintenance?.enabled == true {
             guard let operands = destination.remoteMaintenanceOperands() else {
                 return .failed(.didNotRun)
+            }
+            // The evidence comes from this machine's restic over the
+            // destination's own URL, the one `copy` uses. Only the prune
+            // itself runs on the remote host.
+            if let skip = await mirrorRefusal() {
+                return .skipped(skip)
             }
             let remote = RemoteResticCommand(
                 sshTarget: operands.sshTarget,
@@ -2028,6 +2239,12 @@ public final class BackupEngine: Sendable {
             // the pre-flight above — a secret refusal. The probe's own
             // `attention` is carried through instead of assuming one.
             return .skipped(.secretRefused(attention, reason))
+        }
+
+        // After the mirror's own probe, so an unplugged mirror still reads
+        // as offline rather than as a missing repository.
+        if let skip = await mirrorRefusal() {
+            return .skipped(skip)
         }
 
         if dryRun {

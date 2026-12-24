@@ -116,7 +116,8 @@ public struct RetentionPreview: Sendable, Equatable {
 
 // MARK: - RepositoryQueryError
 
-/// Why `snapshots list` or `retention preview` produced no answer. Each case
+/// Why `snapshots list` or `retention preview` produced no answer, or why a
+/// reclaim could not tell whether a mirror is caught up (#111). Each case
 /// maps to one `docs/cli-json.md` code through
 /// ``CLIFailure/classifyRepositoryQuery(_:setId:)``.
 public enum RepositoryQueryError: Error, Sendable, Equatable {
@@ -145,4 +146,17 @@ public enum RepositoryQueryError: Error, Sendable, Equatable {
     /// The `forget` about to launch carried `--prune` or lacked `--dry-run`.
     /// Unreachable through the engine's own builder; checked anyway.
     case notAPreview
+
+    /// The destination the failure is about, when it is about one.
+    public var destinationId: UUID? {
+        switch self {
+        case .attention(_, let destinationId, _), .secretUnavailable(let destinationId, _),
+             .offline(let destinationId, _), .probeFailed(let destinationId, _),
+             .resticDidNotRun(let destinationId, _), .resticFailed(let destinationId, _),
+             .unreadableOutput(let destinationId, _):
+            return destinationId
+        case .busy, .lockUnusable, .noRetentionPolicy, .notAPreview:
+            return nil
+        }
+    }
 }
