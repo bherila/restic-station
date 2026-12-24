@@ -707,7 +707,6 @@ let canInjectPermissionFaults = geteuid() != 0
     func lockingHealthProbesCompanionLocks() throws {
         let lockPaths: [(String, (AppPaths) -> URL)] = [
             ("config", { $0.configLockFile }),
-            ("config hold", { $0.configHoldLockFile }),
             ("secrets", { $0.secretsLockFile }),
             ("schedule state", { $0.scheduleStateLockFile }),
             ("preview tokens", { $0.previewTokensLockFile }),
@@ -727,7 +726,7 @@ let canInjectPermissionFaults = geteuid() != 0
                 "a hostile \(name) lock must not leave locking health green"
             )
             #expect(failure.path == hostile.path)
-            let administrative = ["config", "config hold", "secrets"].contains(name)
+            let administrative = name == "config" || name == "secrets"
             #expect(failure.scope == (administrative ? .administrative : .machine))
         }
     }

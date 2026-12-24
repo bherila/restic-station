@@ -2,7 +2,7 @@ import ResticStationCore
 import SwiftUI
 
 /// Read the same machine-resolved plans as the helper. The existing editor
-/// owns config writes, and Back Up Now keeps its sync and recovery gates.
+/// owns config writes, and Back Up Now keeps its recovery gate.
 struct SchedulesView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var launchd: LaunchdManager

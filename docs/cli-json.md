@@ -63,11 +63,6 @@ itself, unwrapped, because its output is meant to be fed straight back into
 | `cli status` | ✅ | `CLIInstaller.Status` |
 | `fda-check` | ✅ | `{ applicable, granted, probedPath, checkedAt, context }` |
 | `purge preview` | ✅ | array of per-destination purge plans: matched/changed/unattributed snapshots and patterns |
-| `sync plan` | ✅ | `{ setId, groupId, copies, removals, conflicts, backupSourceCount, previewToken?, changes?, excluded, excludedPaths? }`; paths/hashes only with `--include-paths`, no token when conflicts exist; `excluded` counts the topmost entries left out because the set's backup excludes them, `excludedPaths` names the first 10; a change may carry a `reason` |
-| `sync status` | ✅ | `{ groupId, status, operationId?, lastSynchronizedAt?, canCancel, recovery?, warnings }`; local state only, recovery locations and filename mappings only with `--include-paths` |
-| `sync apply` | ✅ | same synchronization status, after token-gated reconciliation and full-scope backup |
-| `sync recover` | ✅ | same status, after resuming the recorded operation; `--cancel-unstarted` only releases an operation that never entered installation |
-| `sync endpoint` | ✅ | Hidden, versioned trusted SSH protocol; not a public automation surface. No repository credentials. |
 | `purge apply` | ✅ | `{ setId, status, children }` for the token-gated destructive purge |
 | `maintenance prune` | ✅ | `{ setId, destinationId, label, dryRun, status, confirmationBinding, destinationFingerprint }` for standalone pack reclamation; `confirmationBinding` is an opaque, short-lived token present only for a dry run that completed (`success` or `warning`), and `destinationFingerprint` binds that preview to the displayed destination |
 | `config export` | — | **Unwrapped by design.** The exported config document itself, so it round-trips into `config import`. An older-schema `config.json` is refused (exit 1, nothing written) with a pointer to `config upgrade` (#191). |
@@ -222,7 +217,7 @@ runs each inspecting command against an older config and fails if the file,
 | `localStateWrite` | Writes local files only: observations or bookkeeping, or an output file the caller named. Never configuration, secrets or a repository. | `probe-repo` (repo-status), `fda-check`, `purge preview` (mints a token), `config acknowledge-migration`, `config export` (`--out` writes the named file), and the repository previews `backup dry-run`, `snapshots list`, `retention preview`: no repository changes, but their secret pre-flight creates, updates or clears `secret-attention-<destId>.json` |
 | `configurationWrite` | Changes configuration, stored secrets, the exclusion list, or host integration. | `config import`/`upgrade`, `secret set`/`set-env`/`rm`, `excludes enable`/`disable`/`add`/`remove`/`set`/`reset`, `cli install`/`uninstall`, `timer install`/`uninstall` |
 | `repositoryWrite` | Writes to a repository or restores from one. | `init-secondary`, `restore`, `unlock` |
-| `destructive` | Can remove repository data or replace/remove live source files. | `tick`, `run-set` (scheduled retention runs inside a backup), `purge apply`, `maintenance prune`, `sync apply`, `sync recover` |
+| `destructive` | Can remove repository data. | `tick`, `run-set` (scheduled retention runs inside a backup), `purge apply`, `maintenance prune` |
 
 #83 proposed four classes; `configurationWrite` is the fifth, split from
 `localStateWrite` because `secret rm` or `config import` changes every later
@@ -283,7 +278,6 @@ never match on it. `details` is omitted entirely when empty.
 | `restic_not_found` | no | 1 | No restic binary anywhere that was searched. |
 | `restic_unsupported` | no | 1 | A restic was found and ran, but is below the minimum or is not restic. |
 | `restic_failed` | no | 1 | restic ran and failed. |
-| `rsync_not_found` | no | 1 | `sync plan`, `sync apply` or `sync recover` found no usable rsync (protocol 29 or newer) on this computer or the other one. `message` says which computer, how to install it there, and how to continue: preview again when the check ran before anything was reserved; resume with `sync recover` when this computer's rsync is missing during an operation; cancel with `sync recover --cancel-unstarted` when the other computer's saved prepare reply named none, which happens before any protection backup. |
 | `operation_timed_out` | **yes** | 1 | The operation exceeded the caller's timeout and was told to stop; restic never reported. A child that survives the stop sequence is abandoned rather than waited out, so the helper does not hang — see `architecture.md` §DI, and #114's process-group half for reaping. A stalled network or a spinning-up remote clears on its own. |
 | `preview_expired` | no | 1 | A destructive preview token has expired. Run a fresh preview; the old token can never be applied. |
 | `operation_not_allowed` | no | 1 | Refused by a safety invariant — `forget` with an empty retention policy, `prune` on a mirror that live listings do not show to be caught up with its primary (§Confirmation capabilities below). |
@@ -414,8 +408,8 @@ code alone.
 
 The JSON-capable commands are listed in the matrix above. The mutating commands remain
 human-only and still write prose to stderr — the boundary is stated in the
-matrix rather than papered over. `purge apply`, `maintenance prune`, and the source-sync commands are the
-exceptions: they mutate, and they carry `--json` because the app drives them.
+matrix rather than papered over. `purge apply` and `maintenance prune` are the
+exception: they mutate, and they carry `--json` because the app drives them.
 
 Every defined code now has a producer. `repository_offline` was wired by #79
 and is also emitted by `purge preview`, `backup dry-run`, `snapshots list` and `retention preview` (exit 3); `operation_not_allowed` is
@@ -592,58 +586,3 @@ Four codes not in that list are defined: `secret_rejected`,
 and `run_not_found`
 (`runs show <unknown-id>` is a real failure of a `--json` command and had no
 code at all).
-
-## Source synchronization
-
-`sync plan --set <uuid> [--group <uuid>]` enrolls private control state on
-both copies and issues a short-lived single-use capability only for a
-conflict-free plan. It changes no live files or repositories. `--group`
-is optional when a set has one sync folder. `--include-paths` deliberately
-adds relative paths and version hashes; default output is counts and IDs.
-The app requests paths to show a reviewable preview.
-Paths the set's backup excludes are outside the sync (`excluded`,
-`excludedPaths`; [source-sync.md](source-sync.md) §What a sync covers).
-When that scope is not empty and the other computer's helper predates it,
-`sync plan` refuses with `config_invalid` and asks for that helper to be
-updated.
-
-The `sync apply`, `sync recover` and `sync status` results carry
-`warnings`, a list of strings (empty when there is nothing to report). A
-backup mirror that was offline or whose copy failed is named there; the sync
-itself succeeded, and the mirror catches up at the next ordinary backup. An
-older helper's report has no `warnings`, which reads as empty.
-
-`sync apply --set <uuid> [--group <uuid>] --preview-token-stdin` consumes
-the same bounded capability input as purge apply. Never put a token in argv
-or an environment variable. The token binds inventories, endpoint epochs,
-last agreement, effective set, machine settings, configuration revision and
-restic executable. The helper holds `config-hold.lock` through apply and
-recover, so every config writer refuses meanwhile, and checks
-machine/executable evidence at destructive handoffs. It does not hold
-`config.lock`: readers wait on that lock for at most 60 seconds, and an
-apply runs full backups, so holding it would fail every scheduled tick
-and status read until the sync finished.
-
-`sync status` reads local operation state without contacting the peer or
-requiring restic; first enrollment can create private local bookkeeping.
-`sync recover` resumes the recorded operation without minting a new plan.
-Before installation starts, a changed configuration revision, machine
-settings or restic executable refuses resume, and `--cancel-unstarted` is
-the way out. After that, unrelated changes cannot strand a partly installed
-operation: recover rechecks only this set's policy and sync folder, then
-binds the rest of the run to the current revision.
-A token is already consumed and is never reused. `--cancel-unstarted` is
-accepted only before installation has started, including failed transfer,
-protection or repository check in the reservation phase. Once installation begins, recover
-must finish that same operation and retain all unexpected captured values.
-
-`status` is `ready`, `running`, `synchronized`, `needsRecovery`, or
-`backupNeedsAttention`. A failure returns the usual error envelope;
-`set_busy` means local contention, `operation_not_allowed` means stale or
-incompatible state, `config_invalid` means an unsupported root/configuration,
-`restic_failed` means transfer or recovery protection failed, or, for a
-plan that only creates, that the primary repository could not be reached
-before either copy changed; and
-`rsync_not_found` means one of the computers needs rsync installed. Ordinary
-`run-set --kind backup` remains available independently of peer state.
-See [source-sync.md](source-sync.md) for limits and recovery semantics.

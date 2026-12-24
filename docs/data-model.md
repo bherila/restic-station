@@ -12,7 +12,7 @@ Three files hold configuration, and the split matters:
 
 `config.json` is the file a user syncs, exports, or checks into a private repo. `machine.json` is what tells a given host *which* of that shared config applies to it. `global-excludes.json` is optional and absent on most hosts, because the list it adjusts ships in the binary. See §machine.json, §global-excludes.json and §Per-machine scoping.
 
-Every Restic Station writer serializes `config.json` through `locks/config.lock`, and also refuses while a long operation holds `locks/config-hold.lock` (source-sync apply/recover; `scheduling.md` §Locking). The app also saves with compare-and-swap semantics: an editor carries the byte fingerprint it loaded, and the save is refused if the on-disk fingerprint has changed. A fleet-sync replacement therefore remains intact and is surfaced in the UI for explicit reload; it is never silently overwritten by a stale draft.
+Every Restic Station writer serializes `config.json` through `locks/config.lock`. The app also saves with compare-and-swap semantics: an editor carries the byte fingerprint it loaded, and the save is refused if the on-disk fingerprint has changed. A fleet-sync replacement therefore remains intact and is surfaced in the UI for explicit reload; it is never silently overwritten by a stale draft.
 
 ## config.json — `AppConfig`
 
@@ -84,7 +84,6 @@ public struct BackupSet: Codable, Equatable, Identifiable {
     public var excludes: [String]          // restic --exclude patterns
     public var purgeExcludes: [String]     // history-affecting restic --exclude patterns (v3)
     public var onlineOnlyFiles: OnlineOnlyFiles // v4; .skip | .download — cloud placeholders under cloud-synced sources
-    public var syncFolders: [SourceSyncGroup] // v6; optional live copies, independent of sources
     public var usesGlobalExcludes: Bool    // v5; false opts the set out of §global-excludes.json
     public var schedule: Schedule
     public var retention: RetentionPolicy? // nil = never forget
@@ -165,15 +164,13 @@ public struct CheckPolicy: Codable, Equatable {
 ### Invariants (enforced by `AppConfig.validate() throws`, called on every save and after load)
 
 1. Each set has **exactly one** destination with `isPrimary == true`.
-2. Set, destination and sync-folder UUIDs are unique across the whole config.
+2. Set and destination UUIDs are unique across the whole config.
 3. `sources` non-empty for every set; every source is an absolute path, and carries no `.` or `..` component. restic records the lexically cleaned path in a snapshot while `PurgePlan` deliberately does not resolve those components — it has no filesystem access, and resolving `..` lexically is wrong across a symlink — so a source written that way makes its own snapshots unattributable, and purge fails closed at run time. Repeated and trailing separators stay legal: both sides are normalized for those.
 4. `Schedule` fields in range (minute 0–59, hour 0–23, weekday 1–7, everyMinutes ≥ 5).
 5. Every `purgeExcludes` pattern is non-empty. A blank plain `excludes` entry is harmless noise, but a blank pattern must never become a history-changing purge rule.
 6. `stalenessWarningDays ≥ 1`; `readDataSubsetSlices` in 2...100.
 7. Every `machines` key is a valid `machineId` (see §machine.json for the charset), and every value an override supplies gets the same check as the field it replaces: override `sources` entries get the whole of invariant 3's path rule (absolute, no `.`/`..`), an override `schedule` must be in range. **Exception:** an override `sources` of `[]` is legal where a top-level `[]` is not — it is how a machine says "nothing to back up here", and resolution drops the set with a recorded reason rather than running a source-less backup.
 8. **Per machine:** if a set runs on a machine, exactly one of its destinations must be a primary that is enabled there. Disabling the primary is never a valid way to say "do not run here" — disable the whole set for that machine instead. Checked for every `machineId` the config mentions; machines with no overrides see the shared values, which invariant 1 already covers.
-
-9. Sync folders require schema v6, absolute non-overlapping roots, a valid coordinating machine, and a local root covered by that machine’s backup sources. Initial sync-enabled sets retain all history (`retention: null`, no purge exclusions); their repositories cannot also belong to another set. See [source-sync.md](source-sync.md) for runtime identity, restore-proof and ownership requirements.
 
 A `machines` key that no `machine.json` in the fleet claims is **not** an error — machines come and go, and the config is shared. It is a warning surfaced by `config validate` (T27).
 
@@ -872,13 +869,12 @@ Like v3 → v4 and unlike the steps before it, that does **not** preserve the ol
 
 ### v5 → v6
 
-Adds optional `syncFolders` to a backup set. An absent or empty list means
-backup only; migration never selects a source for synchronization. `sources`
-remains the full backup scope. Empty sync lists are omitted when encoding.
+Changes nothing but the version number: v6 has exactly the v5 fields. It was
+introduced for a feature that was removed before any release, and stays the
+current version because builds from `main` had already migrated configs to it.
 The pre-upgrade bytes are preserved in `config.v5.backup.json` as for other
-schema upgrades. Older helpers refuse v6, so upgrade all computers sharing
-configuration before saving it with a v6 app. Inspection commands do not
-rewrite an older config. See [source-sync.md](source-sync.md).
+schema upgrades. Older helpers refuse v6 (§Loader behavior), so hosts sharing
+a config upgrade together.
 
 ### How `config.json` and `machine.json` are written
 
@@ -1025,7 +1021,7 @@ Five things `status` will **not** do quietly, all of which would make it report 
 - An **unresolved destructive audit failure** reports `critical`, populates `auditFailures`, exits non-zero, and prevents any later destructive launch. It is never flattened into an ordinary failed run whose retry policy is ambiguous.
 - An **abandoned `current-run-*.json`** (see §state/current-run) reports `warning` with `abandonedRun` populated and `isRunning: false`, instead of `running`.
 - A **stalled run** whose process still exists but has stopped heartbeating reports `warning` with `stalledRun` and `stalledRunLog` populated. It is never offered as safe-to-delete wreckage.
-- **Locking that does not work** — `locks/` uncreatable, uninspectable, or unsafe; unsupported `flock(2)`; inability to allocate a fresh lock inode; a production lock file owned by another user; a symlink where one should be — reports `locking.usable: false` and exits non-zero. `locking.scope` is `"set"` with the first detected affected `setId` for damaged set locks, `"administrative"` when only a mutation-only `config.lock`, `config-hold.lock` or `secrets.lock` is damaged, and otherwise `"machine"` for a shared operation lock, directory, or filesystem-capability failure. Intrinsic damage confined to a dedicated `health.lock` or `.health/` scratch artifact instead reports `locking.usable: null`, `locking.scope: "diagnostic"`, and exits non-zero: monitoring is inconclusive, but production locks were not proven unusable. A failed `flock(2)` check or fresh-inode allocation remains machine-scoped even when its path is health-only, because production acquisition relies on the same capability. Human output preserves those distinctions and says either configuration changes or one or more sets may be affected rather than understating a simultaneous broader outage. This is probed *live* rather than read from recorded state: the fault it describes is usually the reason nothing could be recorded. Machine-wide faults outrank `running`, because a stale `current-run-*.json` is exactly what such a machine tends to be left holding. See `scheduling.md` §Locking.
+- **Locking that does not work** — `locks/` uncreatable, uninspectable, or unsafe; unsupported `flock(2)`; inability to allocate a fresh lock inode; a production lock file owned by another user; a symlink where one should be — reports `locking.usable: false` and exits non-zero. `locking.scope` is `"set"` with the first detected affected `setId` for damaged set locks, `"administrative"` when only a mutation-only `config.lock` or `secrets.lock` is damaged, and otherwise `"machine"` for a shared operation lock, directory, or filesystem-capability failure. Intrinsic damage confined to a dedicated `health.lock` or `.health/` scratch artifact instead reports `locking.usable: null`, `locking.scope: "diagnostic"`, and exits non-zero: monitoring is inconclusive, but production locks were not proven unusable. A failed `flock(2)` check or fresh-inode allocation remains machine-scoped even when its path is health-only, because production acquisition relies on the same capability. Human output preserves those distinctions and says either configuration changes or one or more sets may be affected rather than understating a simultaneous broader outage. This is probed *live* rather than read from recorded state: the fault it describes is usually the reason nothing could be recorded. Machine-wide faults outrank `running`, because a stale `current-run-*.json` is exactly what such a machine tends to be left holding. See `scheduling.md` §Locking.
 - A set whose **first backup was never attempted** reports `firstBackupOverdue: true` after the larger of one schedule period and 24 hours from the later `config.json`/`machine.json` mtime. Missing mtimes disable this condition; a live run, any run history, or `lastBackupStart` proves setup progressed and disables it.
 
 ```json

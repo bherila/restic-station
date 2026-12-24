@@ -50,7 +50,6 @@ struct CLIErrorCodeTableTests {
         (.resticNotFound, "restic_not_found", .error, false),
         (.resticUnsupported, "restic_unsupported", .error, false),
         (.resticFailed, "restic_failed", .error, false),
-        (.rsyncNotFound, "rsync_not_found", .error, false),
         (.operationTimedOut, "operation_timed_out", .error, true),
         (.previewExpired, "preview_expired", .error, false),
         (.operationNotAllowed, "operation_not_allowed", .error, false),
@@ -341,8 +340,6 @@ struct ConfigErrorTableTests {
     /// case-exhaustive too, so both break together.
     private static func expected(_ error: ConfigError) -> (code: CLIErrorCode, carriesVersions: Bool) {
         switch error {
-        case .invalidSyncFolder:
-            return (.configInvalid, false)
         case .newerVersion:
             return (.configInvalid, true)
         case .remoteMaintenanceRequiresSFTP, .notExactlyOnePrimaryDestination,
@@ -357,7 +354,6 @@ struct ConfigErrorTableTests {
     }
 
     private static let cases: [ConfigError] = [
-        .invalidSyncFolder(setId: setId, reason: "outside backup coverage"),
         .remoteMaintenanceRequiresSFTP(destinationId: destId),
         .newerVersion(found: 4, supported: 3),
         .notExactlyOnePrimaryDestination(setId: setId, count: 2),

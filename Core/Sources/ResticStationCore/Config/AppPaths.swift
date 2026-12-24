@@ -86,13 +86,6 @@ public struct AppPaths: Equatable, Sendable {
         locksDir.appendingPathComponent("config.lock", isDirectory: false)
     }
 
-    /// Held by a long operation that binds the current config revision
-    /// (source-sync apply/recover). Every writer refuses while it is held;
-    /// readers never take it, so backups and status keep loading config.
-    public var configHoldLockFile: URL {
-        locksDir.appendingPathComponent("config-hold.lock", isDirectory: false)
-    }
-
     /// `config.v<N>.backup.json` — the untouched copy of a `config.json` at
     /// schema version `N` that `ConfigStore` writes once, immediately before
     /// the first write at a newer version (`docs/data-model.md` §Versioning &
@@ -220,17 +213,6 @@ public struct AppPaths: Equatable, Sendable {
 
     public var stateDir: URL {
         root.appendingPathComponent("state", isDirectory: true)
-    }
-
-    public var sourceSyncDir: URL { root.appendingPathComponent("source-sync", isDirectory: true) }
-
-    /// Endpoint recovery must share a filesystem with the selected root so
-    /// an exclusive rename can preserve the exact displaced inode. This is
-    /// control/recovery storage, outside the live folder and never another
-    /// synchronization root. Its name contains no user folder basename.
-    public static func sourceSyncControlDirectory(for root: URL) -> URL {
-        let key = SHA256Digest.hex(Data(root.path.utf8)).prefix(24)
-        return root.deletingLastPathComponent().appendingPathComponent(".restic-station-sync-\(key)", isDirectory: true)
     }
 
     /// `state/schedule-state.json` — last-start times + check-slice cursors per set.

@@ -502,7 +502,6 @@ The operation-exclusion locks use `flock(2)` `LOCK_EX | LOCK_NB` on files under 
 | Lock | Held by | Purpose |
 |---|---|---|
 | `config.lock` | a `config.json` write; readers wait up to 60 seconds for it | serialize Restic Station writers; app saves additionally compare the edit-start fingerprint immediately before atomic replacement |
-| `config-hold.lock` | every `config.json` writer, after `config.lock`, for the write only; `sync apply`/`sync recover` for their whole run | keep a long operation's bound config revision unchanged without blocking readers; a writer that finds it busy refuses at once, and a migration is deferred |
 | `tick.lock` | the whole tick | prevent overlapping scheduled evaluations when a backup outlives StartInterval |
 | `destructive-audit.lock` | destructive audit verification through terminal commit | serialize the fail-closed audit gate across every set; kernel release distinguishes a live helper from a recycled PID |
 | `run-publication.lock` | run-directory publication and destructive-audit verification | prevent a verifier from observing a run directory before its initial metadata; separately serialize verifiers so their contention is never mistaken for a live destructive operation |
@@ -564,5 +563,4 @@ still uses the first-backup rule above. A late start can mean sleep, another
 long backup, or a failed job. The warning never changes the schedule or
 launches work. Enabling the background agent is a separate action and can
 immediately start due work. It runs while the user is signed in, independently
-of the app. Back Up Now follows the existing manual path, including the source
-sync preview where configured.
+of the app. Back Up Now follows the existing manual path.
