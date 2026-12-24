@@ -270,7 +270,8 @@ rule in §Matching a mirror's snapshots to its primary's. So reclaiming a mirror
 needs the **primary's** password and environment and a reachable primary. With
 remote maintenance enabled these reads still run on this machine, over the
 destination's own URL; only the prune runs on the remote host, after a check
-that it is the same repository (§Remote maintenance).
+that the repository there has the same id and the same snapshots
+(§Remote maintenance).
 
 ### ls (lazy directory browsing)
 ```

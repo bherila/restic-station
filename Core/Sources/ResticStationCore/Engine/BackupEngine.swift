@@ -1803,7 +1803,7 @@ public final class BackupEngine: Sendable {
         do {
             id = try parseRepositoryConfig(Data(unstructuredStdout(outcome).joined(separator: "\n").utf8)).id
         } catch {
-            throw UnreadableRepositoryError(reason: "could not read the repository's id: \(error)")
+            throw UnreadableRepositoryError(reason: "the output of \"cat config\" is not a repository configuration")
         }
         guard isCompleteSnapshotID(id) else {
             throw UnreadableRepositoryError(reason: "the repository's id is not a complete restic hash")

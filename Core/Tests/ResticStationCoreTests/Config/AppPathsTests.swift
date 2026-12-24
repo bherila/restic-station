@@ -10,27 +10,6 @@ import Glibc
 import Musl
 #endif
 
-/// Sets `variable` to `value` (or unsets it when `value` is nil) for the
-/// duration of `body`, restoring the previous value afterwards — including on
-/// throw — so environment mutations can never leak into other tests.
-private func withEnvironment<T>(
-    _ variable: String,
-    _ value: String?,
-    _ body: () throws -> T
-) rethrows -> T {
-    let original = ProcessInfo.processInfo.environment[variable]
-    func apply(_ newValue: String?) {
-        if let newValue {
-            setenv(variable, newValue, 1)
-        } else {
-            unsetenv(variable)
-        }
-    }
-    apply(value)
-    defer { apply(original) }
-    return try body()
-}
-
 /// The platform default `root`, expressed independently of `AppPaths` so the
 /// tests assert against the specification rather than against the
 /// implementation.
@@ -50,53 +29,39 @@ private var expectedResticCacheSuffix: String {
     #endif
 }
 
-/// Tests that mutate the process environment (`RESTIC_STATION_DATA_DIR`,
-/// `XDG_*`) must not run concurrently with each other (or with anything else
-/// reading those variables), hence `.serialized`.
-@Suite(.serialized)
-struct AppPathsEnvTests {
+/// How the environment picks the directories, with the environment injected.
+/// That the running process's own variables are what is used is asserted
+/// against the real helper binary in `scripts/headless-cli-test.sh`.
+@Suite struct AppPathsEnvTests {
+    private let home = FileManager.default.homeDirectoryForCurrentUser.path
+
+    private func root(_ environment: [String: String]) -> String {
+        AppPaths.default(environment: environment).root.path
+    }
+
     // MARK: - RESTIC_STATION_DATA_DIR (both platforms)
 
     @Test func envOverrideRespected() {
-        let overrideDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("restic-station-test-\(UUID().uuidString)")
-        withEnvironment("RESTIC_STATION_DATA_DIR", overrideDir.path) {
-            #expect(AppPaths.default().root.path == overrideDir.path)
-        }
+        #expect(root(["RESTIC_STATION_DATA_DIR": "/data/override"]) == "/data/override")
     }
 
-    @Test func emptyEnvOverrideFallsBackToDefault() {
-        withEnvironment("RESTIC_STATION_DATA_DIR", "") {
-            #expect(AppPaths.default().root.path.hasSuffix(expectedDefaultRootSuffix))
-        }
-    }
-
-    @Test func noEnvOverrideFallsBackToPlatformDefault() {
-        withEnvironment("RESTIC_STATION_DATA_DIR", nil) {
-            #expect(AppPaths.default().root.path.hasSuffix(expectedDefaultRootSuffix))
-        }
+    @Test(arguments: [[:], ["RESTIC_STATION_DATA_DIR": ""]])
+    func noEnvOverrideFallsBackToPlatformDefault(environment: [String: String]) {
+        #expect(root(environment).hasSuffix(expectedDefaultRootSuffix))
     }
 
     /// The data-dir override wins over the XDG variables on Linux too.
     @Test func envOverrideBeatsXDG() {
-        let overrideDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("restic-station-test-\(UUID().uuidString)")
-        withEnvironment("XDG_STATE_HOME", "/xdg-state-should-be-ignored") {
-            withEnvironment("RESTIC_STATION_DATA_DIR", overrideDir.path) {
-                #expect(AppPaths.default().root.path == overrideDir.path)
-            }
-        }
+        #expect(root([
+            "XDG_STATE_HOME": "/xdg-state-should-be-ignored", "RESTIC_STATION_DATA_DIR": "/data/override",
+        ]) == "/data/override")
     }
 
-    /// Lives in the serialized suite because on Linux `resticCacheDir` reads
-    /// `XDG_CACHE_HOME`, which the tests below mutate.
     @Test func resticCacheDirIsIndependentOfRoot() {
         let paths = AppPaths(root: URL(fileURLWithPath: "/tmp/rs-a", isDirectory: true))
         let other = AppPaths(root: URL(fileURLWithPath: "/var/lib/somewhere-else", isDirectory: true))
-        withEnvironment("XDG_CACHE_HOME", nil) {
-            #expect(paths.resticCacheDir == other.resticCacheDir)
-            #expect(paths.resticCacheDir.path.hasSuffix(expectedResticCacheSuffix))
-        }
+        #expect(paths.resticCacheDir == other.resticCacheDir)
+        #expect(AppPaths.resticCacheDir(environment: [:]).path.hasSuffix(expectedResticCacheSuffix))
     }
 
     // MARK: - macOS resolution (must be byte-identical to pre-T22 behaviour)
@@ -104,97 +69,53 @@ struct AppPathsEnvTests {
     #if os(macOS)
     /// Pins the exact macOS strings. `~/Library/Application Support/ResticStation`
     /// and `~/Library/Caches/net.herila.ResticStation/restic` are what shipped
-    /// before portable paths landed; any drift breaks existing installs.
-    @Test func macOSDefaultRootIsUnchanged() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        withEnvironment("RESTIC_STATION_DATA_DIR", nil) {
-            #expect(AppPaths.default().root.path == "\(home)/Library/Application Support/ResticStation")
-        }
-    }
-
-    @Test func macOSResticCacheDirIsUnchanged() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let paths = AppPaths(root: URL(fileURLWithPath: "/tmp/anything", isDirectory: true))
-        #expect(paths.resticCacheDir.path == "\(home)/Library/Caches/net.herila.ResticStation/restic")
-    }
-
-    /// XDG variables must have no effect whatsoever on macOS.
-    @Test func macOSIgnoresXDGVariables() {
-        withEnvironment("RESTIC_STATION_DATA_DIR", nil) {
-            withEnvironment("XDG_STATE_HOME", "/xdg/state") {
-                withEnvironment("XDG_CACHE_HOME", "/xdg/cache") {
-                    let home = FileManager.default.homeDirectoryForCurrentUser.path
-                    let paths = AppPaths.default()
-                    #expect(paths.root.path == "\(home)/Library/Application Support/ResticStation")
-                    #expect(paths.resticCacheDir.path == "\(home)/Library/Caches/net.herila.ResticStation/restic")
-                }
-            }
-        }
+    /// before portable paths landed; any drift breaks existing installs. XDG
+    /// variables must have no effect whatsoever.
+    @Test(arguments: [[:], ["XDG_STATE_HOME": "/xdg/state", "XDG_CACHE_HOME": "/xdg/cache"]])
+    func macOSDirectoriesAreUnchangedAndIgnoreXDG(environment: [String: String]) {
+        #expect(root(environment) == "\(home)/Library/Application Support/ResticStation")
+        #expect(AppPaths.resticCacheDir(environment: environment).path
+            == "\(home)/Library/Caches/net.herila.ResticStation/restic")
     }
     #endif
 
     // MARK: - Linux XDG resolution
 
     #if os(Linux)
-    @Test func linuxUsesXDGStateHomeWhenAbsolute() {
-        withEnvironment("RESTIC_STATION_DATA_DIR", nil) {
-            withEnvironment("XDG_STATE_HOME", "/var/lib/xdg-state") {
-                #expect(AppPaths.default().root.path == "/var/lib/xdg-state/restic-station")
-            }
-        }
-    }
-
-    @Test func linuxFallsBackToLocalStateWhenXDGStateHomeUnset() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        withEnvironment("RESTIC_STATION_DATA_DIR", nil) {
-            withEnvironment("XDG_STATE_HOME", nil) {
-                #expect(AppPaths.default().root.path == "\(home)/.local/state/restic-station")
-            }
-        }
-    }
-
-    @Test func linuxFallsBackWhenXDGStateHomeIsEmpty() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        withEnvironment("RESTIC_STATION_DATA_DIR", nil) {
-            withEnvironment("XDG_STATE_HOME", "") {
-                #expect(AppPaths.default().root.path == "\(home)/.local/state/restic-station")
-            }
-        }
+    @Test func linuxUsesAbsoluteXDGDirectories() {
+        #expect(root(["XDG_STATE_HOME": "/var/lib/xdg-state"]) == "/var/lib/xdg-state/restic-station")
+        #expect(AppPaths.resticCacheDir(environment: ["XDG_CACHE_HOME": "/var/cache/xdg"]).path
+            == "/var/cache/xdg/restic-station/restic")
     }
 
     /// Per the XDG spec a relative value is invalid and must be treated as unset.
-    @Test func linuxIgnoresRelativeXDGStateHome() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        withEnvironment("RESTIC_STATION_DATA_DIR", nil) {
-            withEnvironment("XDG_STATE_HOME", "relative/state") {
-                #expect(AppPaths.default().root.path == "\(home)/.local/state/restic-station")
-            }
-        }
-    }
-
-    @Test func linuxUsesXDGCacheHomeWhenAbsolute() {
-        let paths = AppPaths(root: URL(fileURLWithPath: "/tmp/anything", isDirectory: true))
-        withEnvironment("XDG_CACHE_HOME", "/var/cache/xdg") {
-            #expect(paths.resticCacheDir.path == "/var/cache/xdg/restic-station/restic")
-        }
-    }
-
-    @Test func linuxFallsBackToDotCacheWhenXDGCacheHomeUnset() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let paths = AppPaths(root: URL(fileURLWithPath: "/tmp/anything", isDirectory: true))
-        withEnvironment("XDG_CACHE_HOME", nil) {
-            #expect(paths.resticCacheDir.path == "\(home)/.cache/restic-station/restic")
-        }
-    }
-
-    @Test func linuxIgnoresRelativeXDGCacheHome() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let paths = AppPaths(root: URL(fileURLWithPath: "/tmp/anything", isDirectory: true))
-        withEnvironment("XDG_CACHE_HOME", "relative/cache") {
-            #expect(paths.resticCacheDir.path == "\(home)/.cache/restic-station/restic")
-        }
+    @Test(arguments: [nil, "", "relative/dir"] as [String?])
+    func linuxFallsBackToTheHomeDirectoryWithoutAnAbsoluteXDGValue(value: String?) {
+        #expect(root(value.map { ["XDG_STATE_HOME": $0] } ?? [:]) == "\(home)/.local/state/restic-station")
+        #expect(AppPaths.resticCacheDir(environment: value.map { ["XDG_CACHE_HOME": $0] } ?? [:]).path
+            == "\(home)/.cache/restic-station/restic")
     }
     #endif
+}
+
+/// `setenv` can move the block of variables and free the old one while
+/// another test reads it through `ProcessInfo`, which crashed this suite on
+/// Linux. Neither `.serialized` nor a lock is enough, because code under test
+/// reads the environment from every suite. Inject it, or run the real binary
+/// from a script (`docs/testing.md` §Process environment).
+@Suite struct TestEnvironmentHygieneTests {
+    @Test func noCoreTestChangesTheProcessEnvironment() throws {
+        let calls = ["set", "unset", "put", "clear"].map { $0 + "env(" }
+        let tests = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()   // …/ResticStationCoreTests
+        let files = try #require(FileManager.default.enumerator(at: tests, includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        #expect(files.contains { $0.lastPathComponent == "AppPathsTests.swift" })
+        for file in files {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            #expect(!calls.contains { source.contains($0) }, "\(file.lastPathComponent) changes the environment")
+        }
+    }
 }
 
 @Suite struct AppPathsLayoutTests {

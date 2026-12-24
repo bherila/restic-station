@@ -37,12 +37,19 @@ public struct AppPaths: Equatable, Sendable {
     /// on macOS, `$XDG_STATE_HOME/restic-station` (or
     /// `~/.local/state/restic-station`) on Linux.
     public static func `default`() -> AppPaths {
-        if let override = ProcessInfo.processInfo.environment["RESTIC_STATION_DATA_DIR"], !override.isEmpty {
+        `default`(environment: ProcessInfo.processInfo.environment)
+    }
+
+    /// Injected so tests do not have to change the process environment,
+    /// which is not safe while other tests run (`docs/testing.md`).
+    static func `default`(environment: [String: String]) -> AppPaths {
+        if let override = environment["RESTIC_STATION_DATA_DIR"], !override.isEmpty {
             return AppPaths(root: URL(fileURLWithPath: override, isDirectory: true))
         }
         #if os(Linux)
         return AppPaths(root: xdgBaseDirectory(
             variable: "XDG_STATE_HOME",
+            environment: environment,
             fallbackHomeRelativeComponents: [".local", "state"]
         ).appendingPathComponent("restic-station", isDirectory: true))
         #else
@@ -59,8 +66,12 @@ public struct AppPaths: Equatable, Sendable {
     /// the environment variable is honoured only when set, non-empty, **and**
     /// an absolute path; anything else falls back to the home-relative default
     /// as if the variable were unset.
-    static func xdgBaseDirectory(variable: String, fallbackHomeRelativeComponents: [String]) -> URL {
-        if let value = ProcessInfo.processInfo.environment[variable],
+    static func xdgBaseDirectory(
+        variable: String,
+        environment: [String: String],
+        fallbackHomeRelativeComponents: [String]
+    ) -> URL {
+        if let value = environment[variable],
            !value.isEmpty,
            value.hasPrefix("/") {
             return URL(fileURLWithPath: value, isDirectory: true)
@@ -379,8 +390,14 @@ public struct AppPaths: Equatable, Sendable {
     /// - Linux: `$XDG_CACHE_HOME/restic-station/restic`, falling back to
     ///   `~/.cache/restic-station/restic`
     public var resticCacheDir: URL {
+        Self.resticCacheDir(environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func resticCacheDir(environment: [String: String]) -> URL {
         #if os(Linux)
-        Self.xdgBaseDirectory(variable: "XDG_CACHE_HOME", fallbackHomeRelativeComponents: [".cache"])
+        xdgBaseDirectory(
+            variable: "XDG_CACHE_HOME", environment: environment, fallbackHomeRelativeComponents: [".cache"]
+        )
             .appendingPathComponent("restic-station", isDirectory: true)
             .appendingPathComponent("restic", isDirectory: true)
         #else

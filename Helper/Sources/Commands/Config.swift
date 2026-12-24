@@ -767,9 +767,14 @@ struct ConfigUpgrade: AsyncParsableCommand, JSONRenderable {
             throw CLIFailure.configInvalid(underlying: error)
         }
 
-        let replaced: (fromVersion: Int, backup: URL)?
+        var replaced: (fromVersion: Int, backup: URL)?
+        var lostToAnotherProcess = false
         do {
             replaced = try context.configStore.rewriteAtRequiredVersion()
+        } catch ConfigStoreError.writeLockBusy, ConfigStoreError.changedOnDisk {
+            // Not a failure when what the other process wrote needs no
+            // upgrade, so the file decides below.
+            lostToAnotherProcess = true
         } catch {
             throw CLIFailure(
                 code: .internalError,
@@ -786,11 +791,7 @@ struct ConfigUpgrade: AsyncParsableCommand, JSONRenderable {
         // `load()` migrates in memory even when it cannot write; an upgrade
         // that did not reach the file is a failure, not a success.
         guard after == context.configStore.asWritten(onDisk).version else {
-            throw CLIFailure(
-                code: .internalError,
-                message: "config.json is still at schema v\(after): the migrated file could not be written "
-                    + "(see the warnings above). Nothing else was changed."
-            )
+            throw Self.notUpgraded(version: after, lostToAnotherProcess: lostToAnotherProcess)
         }
 
         // Not `before`: another process can have migrated the file since, and
@@ -816,6 +817,22 @@ struct ConfigUpgrade: AsyncParsableCommand, JSONRenderable {
             print("config.json is already at schema v\(after); nothing to do.")
         }
     }
+
+    /// The file still needs the upgrade. Only when another process was in the
+    /// way can the same command succeed later with nobody changing anything.
+    static func notUpgraded(version: Int, lostToAnotherProcess: Bool) -> CLIFailure {
+        guard lostToAnotherProcess else {
+            return CLIFailure(
+                code: .internalError,
+                message: "config.json is still at schema v\(version): the migrated file could not be written "
+                    + "(see the warnings above). Nothing else was changed."
+            )
+        }
+        return CLIFailure(
+            code: .operationTimedOut,
+            message: "config.json is still at schema v\(version): another process was changing it. Try again."
+        )
+    }
 }
 
 // MARK: - config acknowledge-migration
@@ -835,7 +852,8 @@ struct ConfigAcknowledgeMigration: AsyncParsableCommand, JSONRenderable {
 
     /// `config acknowledge-migration --json`'s shape — see `docs/cli-json.md`.
     struct Report: Encodable {
-        /// `false` when there was no migration record at all.
+        /// `false` when there was no migration record, or none that still
+        /// holds for the version the file has now.
         let hadMigration: Bool
         let fromVersion: Int?
         let toVersion: Int?
@@ -856,9 +874,12 @@ struct ConfigAcknowledgeMigration: AsyncParsableCommand, JSONRenderable {
 
     func run() async throws {
         let context = ConfigCLIContext.make()
+        // An unreadable config.json does not stop an acknowledgement; the
+        // record is then taken as it was written.
+        let version = (try? context.configStore.inspect())?.onDiskVersion
         let record: ConfigMigrationRecord?
         do {
-            record = try context.stateStore.acknowledgeConfigMigration()
+            record = try context.stateStore.acknowledgeConfigMigration(forFileAt: version)
         } catch {
             throw CLIFailure.stateUnreadable(
                 "could not write \(context.paths.configMigrationFile.path): \(error)"
@@ -875,7 +896,7 @@ struct ConfigAcknowledgeMigration: AsyncParsableCommand, JSONRenderable {
         } else if let record {
             print("Acknowledged the v\(record.fromVersion) → v\(record.toVersion) config migration.")
         } else {
-            print("No config migration has been recorded on this machine; nothing to acknowledge.")
+            print("There is no config migration to acknowledge on this machine.")
         }
     }
 }

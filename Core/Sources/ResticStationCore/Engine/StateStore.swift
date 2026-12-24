@@ -1643,11 +1643,15 @@ public struct StateStore: Sendable {
         postStateChangedNotification()
     }
 
-    /// Marks the current record acknowledged. Returns it, or `nil` when
-    /// there is nothing to acknowledge.
+    /// Marks the record acknowledged as it holds for a `config.json` at
+    /// `version` (``ConfigMigrationRecord/current(forFileAt:)``), because that
+    /// is the version the operator was shown. Returns it, or `nil` when there
+    /// is nothing to acknowledge, which includes a record that no longer holds.
     @discardableResult
-    public func acknowledgeConfigMigration(at date: Date = Date()) throws -> ConfigMigrationRecord? {
-        guard var record = readConfigMigration() else { return nil }
+    public func acknowledgeConfigMigration(
+        forFileAt version: Int?, at date: Date = Date()
+    ) throws -> ConfigMigrationRecord? {
+        guard var record = readConfigMigration()?.current(forFileAt: version) else { return nil }
         if record.acknowledgedAt == nil {
             record.acknowledgedAt = date
             try writeConfigMigration(record)

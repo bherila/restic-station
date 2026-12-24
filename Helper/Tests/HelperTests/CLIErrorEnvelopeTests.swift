@@ -292,6 +292,16 @@ struct CommandFailureClassificationTests {
         #expect(CLIErrorCode.invalidArguments.exitCode == .error)
     }
 
+    /// The conflict itself needs a lock held for a minute. That several
+    /// upgrades at once all succeed is in Core's `ConfigVersionTests`.
+    @Test("config upgrade is retryable only when another process was in the way")
+    func upgradeConflictIsRetryable() {
+        let conflict = ConfigUpgrade.notUpgraded(version: 6, lostToAnotherProcess: true)
+        #expect(conflict.code == .operationTimedOut)
+        #expect(conflict.retryable && conflict.exitCode == .error)
+        #expect(!ConfigUpgrade.notUpgraded(version: 6, lostToAnotherProcess: false).retryable)
+    }
+
     @Test("an unloadable config.json is config_invalid from every --json command")
     func brokenConfigIsClassifiedUniformly() async throws {
         let directory = FileManager.default.temporaryDirectory

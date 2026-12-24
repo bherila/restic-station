@@ -400,7 +400,8 @@ final class AppModel: ObservableObject {
     /// config runs a build that reads it.
     func acknowledgeConfigMigration() {
         do {
-            try stateStore.acknowledgeConfigMigration()
+            // The version the banner named.
+            try stateStore.acknowledgeConfigMigration(forFileAt: unacknowledgedConfigMigration?.toVersion)
         } catch {
             lastConfigError = "Could not record the acknowledgement in "
                 + "\(paths.configMigrationFile.path): \(error)"

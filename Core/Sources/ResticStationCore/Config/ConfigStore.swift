@@ -508,21 +508,29 @@ public struct ConfigStore: Sendable {
     /// one by migrating it, a retired v6 one as the next save would. For
     /// `config upgrade`.
     ///
+    /// Checked and written under one hold of the config lock, which is waited
+    /// for as in any load, so of several at once the first writes the file
+    /// and the others find nothing to do.
+    ///
     /// - Returns: the version replaced and the backup of its bytes, or `nil`
     ///   when nothing was written: the file already has that version, or it
     ///   is an older one whose migration could not be written, which is
     ///   reported on stderr as for any load.
     public func rewriteAtRequiredVersion() throws -> (fromVersion: Int, backup: URL)? {
-        let migrated = try withConfigReadLock { migrationAllowed in
-            try loadLocked(migrationAllowed: migrationAllowed).replaced
+        try withConfigReadLock { locked in
+            if let migrated = try loadLocked(migrationAllowed: locked).replaced {
+                return (migrated.version, migrated.backup)
+            }
+            let onDisk = try reconciliationSnapshot()
+            guard onDisk.config.version >= AppConfig.baselineVersion,
+                  onDisk.config.version != asWritten(onDisk.config).version
+            else { return nil }
+            // Without the lock, the save that takes it says why it cannot.
+            let saved = locked
+                ? try saveIfUnchangedLocked(onDisk.config, from: onDisk.fingerprint)
+                : try saveIfUnchanged(onDisk.config, from: onDisk.fingerprint)
+            return saved.replaced.map { ($0.version, $0.backup) }
         }
-        if let migrated { return (migrated.version, migrated.backup) }
-        let onDisk = try reconciliationSnapshot()
-        guard onDisk.config.version >= AppConfig.baselineVersion,
-              onDisk.config.version != asWritten(onDisk.config).version,
-              let replaced = try saveIfUnchanged(onDisk.config, from: onDisk.fingerprint).replaced
-        else { return nil }
-        return (replaced.version, replaced.backup)
     }
 
     /// A save that changes the file's version keeps the replaced bytes, for
@@ -586,39 +594,45 @@ public struct ConfigStore: Sendable {
         _ config: AppConfig,
         from expectedFingerprint: String
     ) throws -> (fingerprint: String, replaced: ReplacedVersion?) {
+        try asWritten(config).validate()
+        try paths.ensureDirectories()
+        return try withConfigWriteLock { try saveIfUnchangedLocked(config, from: expectedFingerprint) }
+    }
+
+    /// The caller holds the config lock.
+    private func saveIfUnchangedLocked(
+        _ config: AppConfig,
+        from expectedFingerprint: String
+    ) throws -> (fingerprint: String, replaced: ReplacedVersion?) {
         let written = asWritten(config)
         try written.validate()
-        try paths.ensureDirectories()
-
         let data = try Self.makeEncoder().encode(written)
-        return try withConfigWriteLock {
-            let current = try readConfigBytes()
-            guard (current.map { SHA256Digest.hex($0) } ?? "absent") == expectedFingerprint else {
+        let current = try readConfigBytes()
+        guard (current.map { SHA256Digest.hex($0) } ?? "absent") == expectedFingerprint else {
+            throw ConfigStoreError.changedOnDisk
+        }
+        let replaced = try backUpIfVersionChanges(current, to: written.version)
+        // The candidate's bytes reach the disk before it can become
+        // visible, and the directory after, as in `persist` (#159).
+        try DurableFile.writeSynced(data, to: tempConfigFile, exclusive: false)
+        try recordingRaise(from: replaced, to: written.version) {
+            let installed = try AtomicFile.replaceIfMatches(
+                from: tempConfigFile,
+                to: paths.configFile,
+                expectedFingerprint: expectedFingerprint,
+                candidateFingerprint: SHA256Digest.hex(data)
+            )
+            guard installed else {
+                try? FileManager.default.removeItem(at: tempConfigFile)
+                // A rollback restored some other revision; make that durable
+                // too. Best-effort, like any post-install sync: reported, and
+                // this save has failed either way.
+                DurableFile.syncDirectoryAfterInstall(of: paths.configFile)
                 throw ConfigStoreError.changedOnDisk
             }
-            let replaced = try backUpIfVersionChanges(current, to: written.version)
-            // The candidate's bytes reach the disk before it can become
-            // visible, and the directory after, as in `persist` (#159).
-            try DurableFile.writeSynced(data, to: tempConfigFile, exclusive: false)
-            try recordingRaise(from: replaced, to: written.version) {
-                let installed = try AtomicFile.replaceIfMatches(
-                    from: tempConfigFile,
-                    to: paths.configFile,
-                    expectedFingerprint: expectedFingerprint,
-                    candidateFingerprint: SHA256Digest.hex(data)
-                )
-                guard installed else {
-                    try? FileManager.default.removeItem(at: tempConfigFile)
-                    // A rollback restored some other revision; make that durable
-                    // too. Best-effort, like any post-install sync: reported, and
-                    // this save has failed either way.
-                    DurableFile.syncDirectoryAfterInstall(of: paths.configFile)
-                    throw ConfigStoreError.changedOnDisk
-                }
-                DurableFile.syncDirectoryAfterInstall(of: paths.configFile)
-            }
-            return (SHA256Digest.hex(data), replaced)
+            DurableFile.syncDirectoryAfterInstall(of: paths.configFile)
         }
+        return (SHA256Digest.hex(data), replaced)
     }
 
     /// Refuses an edit before it performs a related side effect outside

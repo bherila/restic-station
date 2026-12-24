@@ -218,6 +218,29 @@ import Musl
         #expect(try versionBackups(paths) == ["config.v6.backup.json"])
     }
 
+    /// `config upgrade` run several times at once: one writes the file, and
+    /// the others find it done rather than losing to the one that did.
+    @Test func upgradesAtTheSameTimeAllSucceedAndOneWrites() async throws {
+        for _ in 0..<5 {
+            let (store, paths, cleanup) = try makeStore()
+            defer { cleanup() }
+            let original = try v6Bytes(config(version: 6))
+            try original.write(to: paths.configFile)
+
+            let wrote = await withTaskGroup(of: Result<Bool, any Error>.self) { group in
+                for _ in 0..<4 {
+                    group.addTask { Result { try store.rewriteAtRequiredVersion() != nil } }
+                }
+                return await group.reduce(into: []) { $0.append($1) }
+            }
+
+            #expect(try wrote.map { try $0.get() }.filter { $0 }.count == 1)
+            #expect(try onDiskVersion(paths) == 5)
+            #expect(try versionBackups(paths) == ["config.v6.backup.json"])
+            #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 6)) == original)
+        }
+    }
+
     /// A crash while the backup itself was being written leaves part of it
     /// under the final name.
     @Test func aBackupCutShortByACrashIsNotTrusted() throws {
@@ -347,6 +370,34 @@ import Musl
         #expect(acknowledged.current(forFileAt: 4) == nil)
     }
 
+    /// v4 to v6, and since written as v5: what the operator is shown, and so
+    /// acknowledges, is v5.
+    @Test func anAcknowledgementIsOfTheVersionTheFileHas() throws {
+        let (_, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let state = StateStore(paths: paths)
+        #expect(try state.acknowledgeConfigMigration(forFileAt: 5) == nil)
+        let record = ConfigMigrationRecord(
+            fromVersion: 4, toVersion: 6, migratedAt: Date(timeIntervalSince1970: 0), process: "test", machineId: nil
+        )
+        try state.writeConfigMigration(record)
+
+        #expect(try state.acknowledgeConfigMigration(forFileAt: 4) == nil, "the record no longer holds")
+        #expect(state.readConfigMigration() == record)
+
+        let date = Date(timeIntervalSince1970: 1)
+        let acknowledged = try #require(try state.acknowledgeConfigMigration(forFileAt: 5, at: date))
+        #expect(acknowledged.fromVersion == 4)
+        #expect(acknowledged.toVersion == 5)
+        #expect(acknowledged.acknowledgedAt == date)
+        #expect(state.readConfigMigration() == acknowledged)
+        #expect(state.readConfigMigration()?.current(forFileAt: 5) == acknowledged)
+
+        // The version is not known: the record as it was written.
+        try state.writeConfigMigration(record)
+        #expect(try state.acknowledgeConfigMigration(forFileAt: nil)?.toVersion == 6)
+    }
+
     @Test func raisingAgainKeepsTheHostsAnUnacknowledgedWarningIsAbout() throws {
         let (store, paths, cleanup) = try makeStore(Self.future)
         defer { cleanup() }
@@ -366,7 +417,7 @@ import Musl
         #expect(left.toVersion == 5)
 
         // Once somebody says every host was upgraded, that is over.
-        try state.acknowledgeConfigMigration()
+        #expect(try state.acknowledgeConfigMigration(forFileAt: try onDiskVersion(paths))?.toVersion == 5)
         try store.save(config(version: 5, named: "needs 7"))
         #expect(state.readConfigMigration()?.fromVersion == 5)
         #expect(state.readConfigMigration()?.needsAcknowledgement == true)
