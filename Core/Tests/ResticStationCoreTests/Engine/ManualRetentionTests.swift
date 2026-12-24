@@ -465,6 +465,53 @@ struct ManualRetentionTests {
         #expect(harness.isSpent(token))
     }
 
+    /// `preview_stale` promises a spent token. Without that it must not be
+    /// the answer, or putting the repository back would revive a plan that
+    /// was reported dead.
+    @Test("a mismatch that cannot be recorded is the token store's failure, not preview_stale", arguments: [true, false])
+    func mismatchThatCannotBeRecorded(busy: Bool) async throws {
+        let harness = try Harness()
+        let token = try await harness.token()
+        harness.add(6, to: harness.primary)
+        let index = harness.paths.previewTokensFile
+        let lock = FileLock(path: harness.paths.previewTokensLockFile, trustedRoot: harness.paths.root)
+        // Only once the token has been read.
+        let done = Box(0)
+        harness.fake.before { _, _ in
+            guard done.value == 0 else { return }
+            done.value = 1
+            if busy {
+                guard case .acquired = lock.acquire() else {
+                    Issue.record("the token store was already locked")
+                    return
+                }
+            } else {
+                #expect(chmod(index.path, 0o644) == 0)
+            }
+        }
+        let refusal = await harness.refusal(token)
+        if busy {
+            #expect(refusal == .busy)
+            lock.release()
+        } else {
+            guard case .tokenStoreUnusable = refusal else {
+                Issue.record("expected tokenStoreUnusable, got \(String(describing: refusal))")
+                return
+            }
+            #expect(chmod(index.path, 0o600) == 0)
+        }
+        harness.expectNothingRemoved()
+        #expect(!harness.isSpent(token))
+
+        // The next attempt finds the mismatch again, and records it.
+        guard case .previewStale(harness.primary.id, _) = await harness.refusal(token) else {
+            Issue.record("expected preview_stale")
+            return
+        }
+        #expect(harness.isSpent(token))
+        harness.expectNothingRemoved()
+    }
+
     @Test("a token of another machine, set, operation or nobody is refused, and stays as it was")
     func foreignTokens() async throws {
         let harness = try Harness()
@@ -897,7 +944,11 @@ struct ManualRetentionTests {
         #expect(report.destinations.map(\.outcome) == [.applied, .notAttempted])
         #expect(report.stoppedAt?.failure == .auditIncomplete)
         #expect(!report.isComplete)
-        #expect(CLIFailure.classifyRetention(report, set: harness.set)?.code == .operationCompletedAuditFailed)
+        let failure = try #require(CLIFailure.classifyRetention(report, set: harness.set))
+        #expect(failure.code == .operationCompletedAuditFailed)
+        #expect(failure.details.destinationId == harness.mirrors[0].id)
+        #expect(failure.details.completedDestinationIds == [], "the one that stopped the request did not finish")
+        #expect(failure.details.unattemptedDestinationIds == [harness.primary.id])
     }
 
     @Test("after an uncertain deletion a new plan can be made but not applied")

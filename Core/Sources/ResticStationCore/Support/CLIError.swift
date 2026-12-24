@@ -283,7 +283,7 @@ public struct CLIErrorDetails: Encodable, Equatable, Sendable {
     /// A run id or log path the caller may fetch for the full story. Only
     /// set when it is both safe to publish and useful.
     public var diagnosticReference: String?
-    /// For ``CLIErrorCode/retentionPartiallyApplied``: the destinations that
+    /// For an unfinished `retention apply` that changed something: the destinations that
     /// finished, with their planned snapshots removed and the space reclaimed.
     /// `destinationId` is the one that stopped the request; its snapshots may
     /// be gone too.
@@ -922,7 +922,9 @@ extension CLIFailure {
     public static func classifyRetention(_ report: RetentionApplyReport, set: BackupSet) -> CLIFailure? {
         guard let stopped = report.stoppedAt else { return nil }
         let label = set.destinations.first { $0.id == stopped.destinationId }?.label ?? "a destination"
-        let completed = report.destinations.filter { $0.outcome == .applied }.map(\.destinationId)
+        // An applied destination whose run record could not be finished is the
+        // one that stopped the request, so it is not a completed one.
+        let completed = report.destinations.filter { $0.outcome == .applied && $0.finished }.map(\.destinationId)
         let unattempted = report.destinations.filter { $0.outcome == .notAttempted }.map(\.destinationId)
         let changed = report.destinations.contains(where: \.mayHaveChanged)
         let code: CLIErrorCode

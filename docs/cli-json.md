@@ -599,7 +599,10 @@ the snapshot ids the plan listed, or nothing.
    stops the rest.
 
 A definite mismatch in step 2 is `preview_stale`, and **also spends the
-token**, so a plan that has stopped matching cannot match again later. A
+token**, so a plan that has stopped matching cannot match again later. If that
+cannot be recorded, the answer is the token store's failure (`set_busy` or
+`internal_error`) and the token is still usable; the next attempt compares
+everything again. A
 repository that is offline, locked or unreadable gives that failure's usual
 code and leaves the token usable. Until step 3 nothing has been removed.
 
@@ -660,15 +663,16 @@ family without a version break.
 
 ### Codes deliberately absent
 
-From the taxonomy issue #81 proposed, four are not defined, because defining a
+From the taxonomy issue #81 proposed, one is not defined, because defining a
 code nothing can emit invites callers to branch on a case that will never
 arrive:
 
 - **`config_missing`** — a missing `config.json` is not an error.
   `ConfigStore.load()` returns an empty `AppConfig`.
-- **`preview_required` / `preview_stale` / `preview_already_used`** — these
-  may be useful for a future preview-token operation, but no current path
-  produces them. `preview_expired` is defined above because purge does.
+
+`preview_required`, `preview_stale` and `preview_already_used` were absent
+until manual retention gained its tokens (#82). They are defined above, and
+§Manual retention says when they start to be emitted.
 
 `cloud_repository_not_hydrated`, also from #81's taxonomy, was absent until
 `ResticRunner` gained a metadata-based pre-flight that detects it without

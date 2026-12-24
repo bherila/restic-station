@@ -351,7 +351,7 @@ A write is durable before it is acted on: the file is synced, renamed into place
 
 | Field | Meaning |
 |---|---|
-| `version` | `1`. Any other value refuses this token, and nothing else in the object is read, so the other tokens in the file stay usable. A new field here must raise it, because an older build would drop the field silently. |
+| `version` | `1`. Any other value refuses this token, and nothing else in the object is read, so the other tokens in the file stay usable. A new field here must raise it, because an older build would drop the field silently. An older build that rewrites the file also empties a later entry and leaves only its `version`, so a later version must treat missing fields as an unusable token, not as a damaged file. |
 | `policy` | The keep rules the plan was made with. |
 | `resticExecutablePath`, `resticExecutableIdentity` | Canonical path and SHA-256 of the restic that made the plan. Never absent. |
 | `environmentFingerprint` | SHA-256 over `HOME` and `USER`, which select the ssh, rclone and cloud configuration. The contents of those files are not covered. |
@@ -363,7 +363,7 @@ Three invariants, in the direction of deleting nothing when in doubt:
 
 1. Manual retention removes only snapshot ids that one unexpired, unspent token lists for that exact repository.
 2. No repository changes until every destination in the token has been compared with it under one unbroken hold of the set lock.
-3. A token leads to at most one attempt. It is spent before the first deletion and never restored, and a definite mismatch spends it too.
+3. A token leads to at most one attempt. It is spent before the first deletion and never restored, and a definite mismatch spends it too. A mismatch is reported as such only once that is recorded.
 
 In this build no token of this kind is ever issued: applying retention by hand is unavailable (`docs/cli-json.md` §Manual retention).
 

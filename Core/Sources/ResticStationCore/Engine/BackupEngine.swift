@@ -2071,12 +2071,19 @@ public final class BackupEngine: Sendable {
         guard let authorization = stored.retention else { throw RetentionError.previewRequired }
 
         /// A definite mismatch: spends the token, so that a plan that has
-        /// stopped matching cannot start to match again.
+        /// stopped matching cannot start to match again. `previewStale` says
+        /// the token is spent, so when that could not be recorded this is the
+        /// store's failure instead: the token is still good, and the next
+        /// attempt compares everything again.
         func stale(_ destinationId: UUID?, _ reason: String) -> RetentionError {
             do {
                 try previewTokens.invalidateRetention(token)
+            } catch PreviewTokenError.unknown {
+                // No longer in the index, so it can never be used either.
             } catch {
-                logWarning("BackupEngine: could not invalidate a retention plan that no longer matches: \(error)")
+                logWarning("BackupEngine: a retention plan no longer matches (\(reason)), "
+                    + "and could not be invalidated: \(error)")
+                return (error as? PreviewTokenError).map(RetentionError.init) ?? .busy
             }
             return .previewStale(destinationId: destinationId, reason: reason)
         }
