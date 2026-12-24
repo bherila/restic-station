@@ -86,7 +86,7 @@ public struct HelperInvoker: Sendable {
     }
 
     /// Reclaims unused packs without applying retention. The helper owns the
-    /// lock, mirror-freshness guard, reachability probe, and run record.
+    /// lock, live mirror check, reachability probe, and run record.
     public func pruneRepository(
         setId: UUID,
         destId: UUID?,
