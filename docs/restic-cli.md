@@ -225,7 +225,13 @@ restic -r <secondaryRepo> snapshots --json --no-lock
 
 - A copy that names ids runs without `RESTIC_HOST`, and Restic Station applies that filter to the ids itself. 0.20 refuses to combine the two (exit 1, nothing copied). Before 0.20 the filter does not limit the ids, but it hides other machines' snapshots on the mirror from `copy`, which then copies them again. The reads run without it too.
 - If either answer fails, is cut short or cannot be parsed, the copy is recorded as failed without running, which also withholds that mirror's retention. Falling back to a plain copy could cause the loss this prevents.
-- After a copy that named snapshots, the mirror is read once more. If it does not list every snapshot the primary did, or cannot be read, the copy is recorded as a warning, `lastSyncedAt` stays, and that mirror's retention is withheld. A plain `copy` needs no such check: its lock keeps other machines from removing snapshots while it runs.
+- A plain `copy` lists both repositories itself, under locks that keep other machines from removing snapshots. A copy that named snapshots acted on an earlier reading, so both are read again after it:
+
+  | What the second reading shows | Result |
+  |---|---|
+  | The mirror has every snapshot now on the primary | as after a plain copy |
+  | It lacks one that the first reading showed on the primary, or either repository cannot be read | the copy is a warning; `lastSyncedAt` stays and that mirror's retention is withheld |
+  | It lacks only snapshots that reached the primary since the first reading | the copy is a success; `lastSyncedAt` stays, and retention is withheld on that mirror and on the primary, as after a bounded copy |
 - One copy names at most 8,000 ids. The rest follow with the next backups, and until then the same check withholds that mirror's retention.
 - `--no-lock`, because nothing is deleted on this evidence, and a stale lock is for the copy's own `unlock` and retry to clear.
 - A snapshot removed from the primary after the reads is ignored by `copy` before 0.20 and fails it from 0.20.

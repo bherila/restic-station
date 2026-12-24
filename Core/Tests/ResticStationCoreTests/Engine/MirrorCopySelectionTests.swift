@@ -232,6 +232,39 @@ struct MirrorCopySelectionTests {
         #expect(env.entries(kind: .copy).first?.errorSummary?.contains(says) == true)
     }
 
+    /// Another machine adds a snapshot to the primary, or takes one away,
+    /// after the ids to copy were chosen.
+    @Test("a snapshot that reached the primary during the copy holds back all retention", arguments: [true, false])
+    func primaryChangesDuringCopy(adds: Bool) async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        let fake = env.fake
+        fake.copyListings = [
+            env.primary.repoURL: Self.listing(Self.json(Self.purgedPrimary + [Self.new])),
+            mirror.repoURL: Self.listing(Self.json(Self.purgedMirror)),
+        ]
+        let primaryAfter = adds ? Self.purgedPrimary + [Self.new, Listed(id: 24, content: 4, host: "two")] : [Self.purgedPrimary[0]]
+        let mirrorAfter = adds ? Self.purgedMirror + [Listed(id: 43, content: 3, original: 23)] : [Self.purgedMirror[0]]
+        let (first, second) = (Self.listing(Self.json(primaryAfter)), Self.listing(Self.json(mirrorAfter)))
+        let copyArgv = T.copyArgv(to: mirror.repoURL, from: env.primary.repoURL, snapshotIDs: [Self.hash(23)])
+        fake.script = Self.backup(env)
+            + [.init(argvPrefix: [T.resticPath] + copyArgv, onRun: {
+                fake.copyListings = [env.primary.repoURL: first, mirror.repoURL: second]
+            })]
+            + (adds ? [] : Self.forget(mirror) + Self.forget(env.primary))
+
+        guard case .completed(let status, _, let children) = await env.engine.runSet(env.set, trigger: .scheduled) else {
+            Issue.record("the run did not complete")
+            return
+        }
+        // Nothing went wrong, so nothing asks for attention.
+        #expect(status == .success)
+        #expect(children.map(\.kind) == (adds ? [.backup, .copy] : [.backup, .copy, .prune, .prune]))
+        #expect(fake.script.isEmpty)
+        #expect((env.repoStatus(mirror)?.lastSyncedAt == nil) == adds)
+    }
+
     @Test("the comparison sees every machine's snapshots and applies the mirror's RESTIC_HOST itself")
     func runHonoursHostFilter() async throws {
         let env = T.makeEnv(script: [], reachableSecondaries: [true])
@@ -251,7 +284,7 @@ struct MirrorCopySelectionTests {
         _ = await env.engine.runSet(env.set, trigger: .scheduled)
 
         #expect(env.fake.script.isEmpty)
-        #expect(env.fake.copyListingCalls.count == 3)
+        #expect(env.fake.copyListingCalls.count == 4)
         #expect(env.fake.copyListingCalls.allSatisfy { $0.env?["RESTIC_HOST"] == nil })
         // Restic 0.20 refuses the variable together with ids.
         let copy = try #require(env.fake.invocations.first { $0.argv.contains("copy") })

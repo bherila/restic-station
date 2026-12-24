@@ -200,9 +200,9 @@ enum MirrorCopySelection: Equatable, Sendable {
     /// Nothing would be duplicated: copy as asked.
     case asRequested
     /// Name exactly these, because the mirror listed the other `held`. That
-    /// is true only of the moment it was read, so `expected` is what the
-    /// mirror has to list after the copy.
-    case only([String], held: Int, expected: Set<SnapshotRecord.Content>)
+    /// is true only of the moment it was read. `considered` is what the
+    /// choice was made about, for ``afterCopy(considered:primary:mirror:)``.
+    case only([String], held: Int, considered: Set<SnapshotRecord.Content>)
     /// The mirror holds everything, and `copy` would recognise none of it,
     /// so there is no id that could be named without duplicating it.
     case nothingToName
@@ -212,19 +212,11 @@ enum MirrorCopySelection: Equatable, Sendable {
     ///   - host: `RESTIC_HOST` as a copy of all snapshots would see it. A
     ///     copy that names ids has to run without it.
     init(requested: [String], host: String?, primary: [SnapshotRecord], mirror: [SnapshotRecord]) {
-        let candidates: [SnapshotRecord]
-        /// Requested, but no longer listed: still named, so that restic
-        /// answers for them as it always did.
-        let unlisted: [String]
-        if requested.isEmpty {
-            candidates = primary.filter { host == nil || $0.content.hostname == host }
-            unlisted = []
-        } else {
-            let wanted = Set(requested)
-            candidates = primary.filter { wanted.contains($0.id) }
-            let listed = Set(candidates.map(\.id))
-            unlisted = requested.filter { !listed.contains($0) }
-        }
+        let candidates = Self.candidates(requested: requested, host: host, primary: primary)
+        // Requested, but no longer listed: still named, so that restic
+        // answers for them as it always did.
+        let listed = Set(candidates.map(\.id))
+        let unlisted = requested.filter { !listed.contains($0) }
 
         let onMirror = Dictionary(grouping: mirror, by: \.content)
         var missing: [String] = []
@@ -251,11 +243,39 @@ enum MirrorCopySelection: Equatable, Sendable {
         // copy it is given one that it will skip.
         let named = missing + unlisted
         let held = candidates.count - missing.count
-        let expected = Set(candidates.map(\.content))
+        let considered = Set(candidates.map(\.content))
         if named.isEmpty {
-            self = recognised.last.map { .only([$0], held: held, expected: expected) } ?? .nothingToName
+            self = recognised.last.map { .only([$0], held: held, considered: considered) } ?? .nothingToName
         } else {
-            self = .only(named, held: held, expected: expected)
+            self = .only(named, held: held, considered: considered)
         }
+    }
+
+    /// The primary's snapshots that a copy with these arguments is about.
+    static func candidates(requested: [String], host: String?, primary: [SnapshotRecord]) -> [SnapshotRecord] {
+        guard requested.isEmpty else {
+            let wanted = Set(requested)
+            return primary.filter { wanted.contains($0.id) }
+        }
+        return primary.filter { host == nil || $0.content.hostname == host }
+    }
+
+    enum AfterCopy: Equatable, Sendable {
+        case complete
+        /// The mirror lacks this many snapshots that the copy was to leave there.
+        case incomplete(Int)
+        /// It lacks only snapshots that reached the primary after the choice.
+        case overtaken(Int)
+    }
+
+    /// Whether both repositories, read again after the copy, agree. What has
+    /// left the primary since is not missed.
+    static func afterCopy(
+        considered: Set<SnapshotRecord.Content>, primary: [SnapshotRecord], mirror: [SnapshotRecord]
+    ) -> AfterCopy {
+        let missing = Set(primary.map(\.content)).subtracting(mirror.map(\.content))
+        let overlooked = missing.intersection(considered).count
+        if overlooked > 0 { return .incomplete(overlooked) }
+        return missing.isEmpty ? .complete : .overtaken(missing.count)
     }
 }
