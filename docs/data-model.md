@@ -341,6 +341,32 @@ Every backup log records one line saying how many patterns applied to *that set*
 
 Opting out is all-or-nothing on purpose. restic's `!` re-include works only within one flag's list, and the catalogue rides `--iexclude` while a set's own patterns ride `--exclude`, so "everything except one group" cannot be expressed by cancelling a pattern (and host patterns may not start with `!` at all, above). A set that needs a narrower arrangement opts out and lists what it does want in `excludes`.
 
+## Preview tokens
+
+`state/preview-tokens.json` holds the short-lived capabilities behind the destructive commands that need a review first: `purge apply`, `maintenance prune` and manual retention (#82). Owner-only (`0600`), one entry per token, keyed by a random 256-bit value that never appears in a run record, a log, an error or argv. Each entry records the machine, the set, a configuration fingerprint, the creation, expiry (15 minutes) and use times, and what was reviewed. Entries stay for 24 hours after they expire, so a replay is recognised.
+
+A write is durable before it is acted on: the file is synced, renamed into place, and its directory synced. A **missing** file is an empty index. A file that is damaged, unreadable or open to other users is a permanent fault (`internal_error`, naming the file), and so is one that cannot be written. Only a lock held by another helper is worth a retry.
+
+**Manual retention** adds one optional object, `retention`:
+
+| Field | Meaning |
+|---|---|
+| `version` | `1`. Any other value refuses. A new field here must raise it, because an older build would drop the field silently. |
+| `policy` | The keep rules the plan was made with. |
+| `resticExecutablePath`, `resticExecutableIdentity` | Canonical path and SHA-256 of the restic that made the plan. Never absent. |
+| `environmentFingerprint` | SHA-256 over `HOME` and `USER`, which select the ssh, rclone and cloud configuration. The contents of those files are not covered. |
+| `destinations` | In execution order, mirrors first and the primary last. Each has `destinationId`, `isPrimary`, `repositoryId` (from `cat config`), `effectiveDestinationFingerprint` (a digest over the resolved URL, both environments and the restic binary), and the complete `keepIDs` and `removeIDs`. |
+
+Such a token has `patterns: ["retention-apply:v1"]` and an empty top-level `destinations`. Purge and reclaim treat it as unknown, and retention treats theirs as unknown. If an older helper rewrites the index it drops `retention`; the token then authorizes nothing.
+
+Three invariants, in the direction of deleting nothing when in doubt:
+
+1. Manual retention removes only snapshot ids that one unexpired, unspent token lists for that exact repository.
+2. No repository changes until every destination in the token has been compared with it under one unbroken hold of the set lock.
+3. A token leads to at most one attempt. It is spent before the first deletion and never restored, and a definite mismatch spends it too.
+
+In this build no token of this kind is ever issued: applying retention by hand is unavailable (`docs/cli-json.md` §Manual retention).
+
 ## Per-machine scoping
 
 One `config.json` describes the whole fleet. Each machine reads it through `AppConfig.resolved(for:)`, which produces a `ResolvedConfig`: an effective, **override-free** `AppConfig` plus the list of things this machine does not act on and why.
@@ -356,7 +382,7 @@ One `config.json` describes the whole fleet. Each machine reads it through `AppC
 | Overrides applied | yes | yes |
 | `enabled: false` drops things | **yes** | **no** |
 | `omissions` | populated | always empty |
-| Used by | `tick`, `run-set` (backup/check/prune), `backup dry-run`, health/staleness derivation | `restore`, `probe-repo`, `unlock`, `init-secondary`, `snapshots list`, `retention preview`, the restore browser, maintenance sizes and `forget --dry-run`, "Initialize repository" |
+| Used by | `tick`, `run-set` (backup/check), `retention plan`/`apply`, `backup dry-run`, health/staleness derivation | `restore`, `probe-repo`, `unlock`, `init-secondary`, `snapshots list`, `retention preview`, the restore browser, maintenance sizes and `forget --dry-run`, "Initialize repository" |
 
 `enabled: false` means "do not back this up here". It does not mean "pretend this repository does not exist": a host set up as a restore/mirror target by disabling every set must still be able to restore from, probe, and unlock every repository in the shared config — that is the whole point of the arrangement. Both views apply *identical* overrides, so they can never disagree about what a repository **is**, only about which ones this machine backs up.
 
