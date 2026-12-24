@@ -2,16 +2,18 @@ import ArgumentParser
 import Foundation
 import ResticStationCore
 
-/// `retention …` — read-only questions about a set's retention policy.
+/// `retention …` — what a set's retention policy would keep and remove, and
+/// the reviewed way to remove it (#82).
 ///
-/// There is no `retention apply`: manual retention apply is contained until
-/// #82 lands (`docs/cli-json.md` §Confirmation capabilities), and
-/// scheduled retention runs through `run-set --kind backup` and `tick`.
+/// `apply` is contained (``ManualRetentionApplyAvailability``). Scheduled
+/// retention runs through `run-set --kind backup` and `tick`.
 struct Retention: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "retention",
         abstract: "Inspect what a backup set's retention policy would keep and remove.",
-        subcommands: [RetentionPreviewCommand.self]
+        subcommands: [
+            RetentionPreviewCommand.self, RetentionPlanCommand.self, RetentionApplyCommand.self,
+        ]
     )
 }
 
@@ -225,7 +227,20 @@ struct RetentionPreviewCommand: AsyncParsableCommand, JSONRenderable {
             "  policy: \(describe(preview.policy))",
             "  would keep \(preview.keepCount), remove \(preview.removeCount)",
         ]
-        for group in preview.groups {
+        lines += groupLines(preview.groups, includePaths: includePaths)
+        if let mirror = preview.mirrorSync {
+            let synced = mirror.lastSyncedAt.map(humanTime) ?? "never recorded"
+            let primary = mirror.primaryLastSyncedAt.map(humanTime) ?? "never recorded"
+            lines.append("  mirror last synced: \(synced); primary: \(primary)")
+        }
+        lines.append("  fingerprint: \(preview.fingerprint)")
+        lines += warnings(preview).map { "  warning: \($0)" }
+        return lines
+    }
+
+    static func groupLines(_ groups: [RetentionPreview.Group], includePaths: Bool) -> [String] {
+        var lines: [String] = []
+        for group in groups {
             var header = "  group: host \(group.host ?? "(any)"), \(group.paths.count) path(s)"
             if !group.tags.isEmpty {
                 header += ", tags \(group.tags.joined(separator: ","))"
@@ -242,13 +257,271 @@ struct RetentionPreviewCommand: AsyncParsableCommand, JSONRenderable {
                 lines.append("    remove  \(removed.shortId)  \(humanTime(removed.time))")
             }
         }
-        if let mirror = preview.mirrorSync {
-            let synced = mirror.lastSyncedAt.map(humanTime) ?? "never recorded"
-            let primary = mirror.primaryLastSyncedAt.map(humanTime) ?? "never recorded"
-            lines.append("  mirror last synced: \(synced); primary: \(primary)")
-        }
-        lines.append("  fingerprint: \(preview.fingerprint)")
-        lines += warnings(preview).map { "  warning: \($0)" }
         return lines
+    }
+}
+
+// MARK: - retention plan
+
+/// `retention plan --set <uuid> [--include-paths] [--json]` (#82): what
+/// manual retention would remove from every repository of the set, checked
+/// for completeness, with the token that authorizes exactly that. Changes
+/// no repository and records no run.
+///
+/// Uses the scheduling view, as `run-set` does and unlike `retention
+/// preview`: this is about what this machine does to a set, so a set or
+/// destination switched off here is not planned.
+///
+/// Returns no token while ``ManualRetentionApplyAvailability`` is closed.
+struct RetentionPlanCommand: AsyncParsableCommand, JSONRenderable {
+    static let configuration = CommandConfiguration(
+        commandName: "plan",
+        abstract: "Plan retention on every destination of a set, without removing anything. "
+            + "Mirrors that are offline or behind are left out, with the reason. "
+            + "Exit 0 ok, 1 error, 2 busy, 3 primary offline."
+    )
+
+    @Option(name: .long, help: "The backup set's UUID.")
+    var set: UUID
+
+    @Flag(name: .long, help: "Include source paths. Left out by default: they can reveal private structure.")
+    var includePaths = false
+
+    @Flag(name: .long, help: "Emit JSON. Only JSON reaches stdout in this mode.")
+    var json = false
+
+    /// `retention plan --json`'s `data` — see `docs/cli-json.md`
+    /// §Manual retention.
+    struct Report: Encodable {
+        struct Entry: Encodable {
+            let destination: DestinationJSON
+            let keepCount: Int
+            let removeCount: Int
+            let groups: [RetentionPreviewCommand.Report.Group]
+        }
+
+        struct Exclusion: Encodable {
+            let destination: DestinationJSON
+            let reason: String
+            let message: String
+        }
+
+        let setId: UUID
+        let policy: RetentionPreviewCommand.Report.Policy
+        let previewToken: String?
+        let expiresAt: Date?
+        let removeCount: Int
+        let pathsIncluded: Bool
+        let destinations: [Entry]
+        let excluded: [Exclusion]
+
+        init(_ plan: RetentionPlan, includePaths: Bool) {
+            setId = plan.setId
+            policy = RetentionPreviewCommand.Report.Policy(plan.policy)
+            previewToken = plan.token?.value
+            expiresAt = plan.token?.expiresAt
+            removeCount = plan.removeCount
+            pathsIncluded = includePaths
+            destinations = plan.destinations.map { entry in
+                Entry(
+                    destination: DestinationJSON(entry.destination),
+                    keepCount: entry.keepCount,
+                    removeCount: entry.removeCount,
+                    groups: entry.groups.map {
+                        RetentionPreviewCommand.Report.Group($0, includePaths: includePaths)
+                    }
+                )
+            }
+            excluded = plan.excluded.map {
+                Exclusion(
+                    destination: DestinationJSON($0.destination), reason: $0.reason.rawValue,
+                    message: CLIFailure.bounded($0.message)
+                )
+            }
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case setId, policy, previewToken, expiresAt, removeCount, pathsIncluded, destinations, excluded
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(setId, forKey: .setId)
+            try container.encode(policy, forKey: .policy)
+            try container.encode(previewToken, forKey: .previewToken)
+            try container.encode(expiresAt, forKey: .expiresAt)
+            try container.encode(removeCount, forKey: .removeCount)
+            try container.encode(pathsIncluded, forKey: .pathsIncluded)
+            try container.encode(destinations, forKey: .destinations)
+            try container.encode(excluded, forKey: .excluded)
+        }
+    }
+
+    func run() async throws {
+        let context = try await HelperContext.make(.inspecting)
+        let backupSet = try RepositorySelection.set(set, scheduled: context.scheduled)
+        let plan: RetentionPlan
+        do {
+            plan = try await context.engine.planRetention(backupSet)
+        } catch {
+            throw CLIFailure.classifyRetention(error, set: backupSet)
+        }
+        if json {
+            CLIJSON.print(Report(plan, includePaths: includePaths))
+        } else {
+            for line in Self.humanLines(plan, setName: backupSet.name, includePaths: includePaths) {
+                print(line)
+            }
+        }
+        HelperExit.code(HelperExitCode.ok.rawValue)
+    }
+
+    static func humanLines(_ plan: RetentionPlan, setName: String, includePaths: Bool) -> [String] {
+        var lines = [
+            "retention plan for \"\(setName)\" — nothing was removed",
+            "  policy: \(RetentionPreviewCommand.describe(plan.policy)), applied to every machine's snapshots",
+        ]
+        for entry in plan.destinations {
+            let role = entry.destination.isPrimary ? "primary" : "secondary"
+            lines.append(
+                "  \"\(entry.destination.label)\" (\(role)): would keep \(entry.keepCount), remove \(entry.removeCount)"
+            )
+            lines += RetentionPreviewCommand.groupLines(entry.groups, includePaths: includePaths).map { "  " + $0 }
+        }
+        for exclusion in plan.excluded {
+            lines.append(
+                "  \"\(exclusion.destination.label)\" (secondary): left out, \(exclusion.reason.rawValue): "
+                    + exclusion.message
+            )
+        }
+        if let token = plan.token {
+            lines += [
+                "  preview token: \(token.value)",
+                "  valid until \(humanTime(token.expiresAt)), for one attempt",
+                "  apply with: retention apply --set \(plan.setId.uuidString) --preview-token-stdin",
+            ]
+        } else if plan.removeCount == 0 {
+            lines.append("  nothing to remove")
+        } else {
+            lines.append("  no preview token: \(ManualRetentionApplyAvailability.reason)")
+        }
+        return lines
+    }
+}
+
+// MARK: - retention apply
+
+/// `retention apply --set <uuid> --preview-token-stdin [--json]` (#82):
+/// removes exactly the snapshots of one reviewed `retention plan`. There is
+/// no force, yes or environment bypass.
+///
+/// **Contained**: refuses as its first statement.
+struct RetentionApplyCommand: AsyncParsableCommand, JSONRenderable {
+    static let configuration = CommandConfiguration(
+        commandName: "apply",
+        abstract: "Remove exactly the snapshots of a reviewed retention plan. Not available in this build."
+    )
+
+    @Option(name: .long, help: "The backup set's UUID.")
+    var set: UUID
+
+    @Flag(name: .long, help: "Read the short-lived token from retention plan from standard input.")
+    var previewTokenStdin = false
+
+    @Flag(name: .long, help: "Emit JSON. Only JSON reaches stdout in this mode.")
+    var json = false
+
+    /// `retention apply --json`'s `data` — see `docs/cli-json.md`
+    /// §Manual retention.
+    struct Report: Encodable {
+        struct Entry: Encodable {
+            let destinationId: UUID
+            let role: String
+            let outcome: RetentionOutcome
+            let plannedRemoveCount: Int
+            let removedCount: Int?
+            let runId: String?
+
+            init(_ entry: RetentionApplyReport.Entry) {
+                destinationId = entry.destinationId
+                role = entry.isPrimary ? "primary" : "secondary"
+                outcome = entry.outcome
+                plannedRemoveCount = entry.plannedRemoveCount
+                removedCount = entry.removedCount
+                runId = entry.runId
+            }
+
+            private enum CodingKeys: String, CodingKey {
+                case destinationId, role, outcome, plannedRemoveCount, removedCount, runId
+            }
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(destinationId, forKey: .destinationId)
+                try container.encode(role, forKey: .role)
+                try container.encode(outcome, forKey: .outcome)
+                try container.encode(plannedRemoveCount, forKey: .plannedRemoveCount)
+                try container.encode(removedCount, forKey: .removedCount)
+                try container.encode(runId, forKey: .runId)
+            }
+        }
+
+        let setId: UUID
+        let groupId: String?
+        let destinations: [Entry]
+
+        init(_ report: RetentionApplyReport, setId: UUID) {
+            self.setId = setId
+            groupId = report.groupId
+            destinations = report.destinations.map(Entry.init)
+        }
+
+        private enum CodingKeys: String, CodingKey { case setId, groupId, destinations }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(setId, forKey: .setId)
+            try container.encode(groupId, forKey: .groupId)
+            try container.encode(destinations, forKey: .destinations)
+        }
+    }
+
+    func run() async throws {
+        // First, before stdin: the refusal costs no token read, no config
+        // load, no lock, no secret, no run record and no subprocess.
+        // `BackupEngine.applyRetention` refuses again.
+        guard ManualRetentionApplyAvailability.isEnabled else {
+            throw CLIFailure(
+                code: .operationNotAllowed,
+                message: ManualRetentionApplyAvailability.reason,
+                details: CLIErrorDetails(setId: set)
+            )
+        }
+        guard previewTokenStdin else {
+            throw CLIFailure.invalidArguments("--preview-token-stdin is required")
+        }
+        let token = try CapabilityInput.read(prompt: "Preview token: ")
+
+        // `.inspecting`, as the plan: both must read the configuration the
+        // same way, and removing snapshots is no reason to rewrite a config
+        // that other machines share.
+        let context = try await HelperContext.make(.inspecting)
+        let backupSet = try RepositorySelection.set(set, scheduled: context.scheduled)
+        let report: RetentionApplyReport
+        do {
+            report = try await context.engine.applyRetention(backupSet, token: token)
+        } catch {
+            throw CLIFailure.classifyRetention(error, set: backupSet)
+        }
+        if let failure = CLIFailure.classifyRetention(report, set: backupSet) { throw failure }
+        if json {
+            CLIJSON.print(Report(report, setId: set))
+        } else {
+            for entry in report.destinations {
+                let label = backupSet.destinations.first { $0.id == entry.destinationId }?.label ?? "a destination"
+                print("\"\(label)\": removed \(entry.removedCount ?? 0) snapshot(s)")
+            }
+        }
+        HelperExit.code(HelperExitCode.ok.rawValue)
     }
 }

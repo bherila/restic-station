@@ -386,6 +386,23 @@ public final class ResticRunner: Sendable {
         try await secretEnv(for: destination)
     }
 
+    /// `HOME` and `USER` as every child receives them. They select the ssh,
+    /// rclone and cloud configuration that decides which repository a remote
+    /// URL reaches, so a manual retention plan is bound to them (#82). The
+    /// contents of those files are not covered.
+    func addressingEnvironmentFingerprint() -> String {
+        Self.addressingEnvironmentFingerprint(of: ProcessInfo.processInfo.environment)
+    }
+
+    static func addressingEnvironmentFingerprint(of environment: [String: String]) -> String {
+        // The length keeps ("a", "b") and ("a\nUSER…", "") apart, and
+        // "unset" cannot be spelled as a value.
+        let lines = ["HOME", "USER"].map { key in
+            environment[key].map { "\(key)=\($0.utf8.count):\($0)" } ?? "\(key) unset"
+        }
+        return SHA256Digest.hex(Data(lines.joined(separator: "\n").utf8))
+    }
+
     /// The identity as of *right now*, hashed rather than recalled. Used
     /// only where the answer authorizes a destructive launch; see
     /// ``ExecutableIdentityCache``.

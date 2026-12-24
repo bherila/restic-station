@@ -22,10 +22,10 @@ public enum HelperCommand: Equatable, Sendable {
     case tick
     /// `run-set --set <uuid> --kind backup` — "Back Up Now".
     case backUpNow(setId: UUID)
-    /// `run-set --set <uuid> --kind prune`.
     /// `run-set --set <uuid> --kind prune [--expected-config <fingerprint>]`.
-    /// `expectedConfig` is the `config.json` fingerprint the caller reviewed;
-    /// the helper refuses if the file changed underneath it.
+    /// **Always refused** by the helper (#82), and never sent by the app
+    /// while ``ManualRetentionApplyAvailability`` is closed. Goes away when
+    /// the app moves to `retention plan` and `retention apply`.
     case prune(setId: UUID, expectedConfig: String? = nil)
     /// `run-set --set <uuid> --kind check`.
     case check(setId: UUID)

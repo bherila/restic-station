@@ -5,12 +5,12 @@ import Testing
 
 @testable import restic_station_helper
 
-/// The CLI half of Option A containment. Core's refusal is covered by
+/// The CLI half of the containment. Core's refusal is covered by
 /// `ManualRetentionContainmentTests`; what only the CLI can get wrong is
 /// **where** the refusal sits.
 ///
-/// `run-set --kind prune` must refuse before `HelperContext.make()`, so that
-/// containment costs no config load, no data-directory creation, no restic
+/// `run-set --kind prune` and `retention apply` must refuse before
+/// `HelperContext.make()`, so that containment costs no config load, no data-directory creation, no restic
 /// discovery or hashing, no secret read, no lock, and no run record.
 ///
 /// Ordering is asserted by side effect rather than by error code: the data
@@ -26,8 +26,21 @@ import Testing
 @Suite("manual retention containment (CLI)")
 struct ManualRetentionContainmentCLITests {
 
-    @Test("run-set --kind prune refuses before any context is built")
-    func pruneRefusesBeforeContextConstruction() async throws {
+    private static let set = "00000000-0000-0000-0000-000000000001"
+
+    /// Every command line that could once have applied retention, or is
+    /// meant to. `--preview-token-stdin` is given and missing: the refusal
+    /// comes before stdin is even considered.
+    static let routes: [[String]] = [
+        ["run-set", "--set", set, "--kind", "prune"],
+        ["run-set", "--set", set, "--kind", "prune", "--expected-config=abc"],
+        ["retention", "apply", "--set", set],
+        ["retention", "apply", "--set", set, "--preview-token-stdin"],
+        ["retention", "apply", "--set", set, "--preview-token-stdin", "--json"],
+    ]
+
+    @Test("every manual route refuses before any context is built", arguments: routes)
+    func refusesBeforeContextConstruction(argv: [String]) async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("rs-containment-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -37,25 +50,23 @@ struct ManualRetentionContainmentCLITests {
                 !FileManager.default.fileExists(atPath: root.path),
                 "precondition: the data directory does not exist yet"
             )
-
-            let command = try RunSet.parse([
-                "--set", "00000000-0000-0000-0000-000000000001", "--kind", "prune",
-            ])
-
             do {
+                var command = try #require(HelperMain.parseAsRoot(argv) as? any AsyncParsableCommand)
                 try await command.run()
                 Issue.record("expected a refusal")
             } catch let failure as CLIFailure {
                 #expect(failure.code == .operationNotAllowed)
-                #expect(failure.message == ManualRetentionApplyAvailability.reason)
+                #expect(failure.message == (argv[0] == "run-set"
+                        ? RunSet.pruneRefusal : ManualRetentionApplyAvailability.reason))
+                #expect(failure.message.contains("unavailable in this build"))
+                #expect(!failure.message.hasSuffix("…"), "the recovery must not be cut off")
             }
-
             #expect(
                 !FileManager.default.fileExists(atPath: root.path),
                 """
                 the refusal created the data directory, so it ran after \
                 HelperContext.make(). The gate must be the first statement in \
-                RunSet.run(), before any context is built.
+                run(), before any context is built.
                 """
             )
         }

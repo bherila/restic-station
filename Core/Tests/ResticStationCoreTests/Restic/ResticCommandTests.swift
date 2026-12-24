@@ -173,6 +173,9 @@ struct ResticCommandTests {
         // restic -r <repo> list snapshots
         let cmd = ResticCommand.listSnapshotIDs(repo: Self.repo)
         #expect(cmd.argv == ["-r", Self.repo, "list", "snapshots"])
+        // Only for reporting on a finished command; see the builder's doc.
+        #expect(ResticCommand.listSnapshotIDs(repo: Self.repo, noLock: true).argv
+            == ["-r", Self.repo, "list", "snapshots", "--no-lock"])
     }
 
     @Test("rewrite dry-run: forget/dry-run before repeated excludes and explicit ids")
@@ -328,6 +331,33 @@ struct ResticCommandTests {
     // traps rather than throwing), which Swift Testing cannot catch in-process
     // — the guarantee is asserted by construction plus the engine-side check
     // (T09). `RetentionPolicy.isEmpty` itself is covered in Config/ModelsTests.
+
+    @Test("forget by id: exactly the given ids, sorted, and no policy flag of any kind")
+    func forgetSnapshots() {
+        // restic -r <repo> forget --json --prune <id>...
+        let first = String(repeating: "a", count: 64)
+        let second = String(repeating: "b", count: 64)
+        let cmd = ResticCommand.forgetSnapshots(repo: Self.repo, snapshotIDs: [second, first])
+        #expect(cmd.argv == ["-r", Self.repo, "forget", "--json", "--prune", first, second])
+        #expect(!cmd.argv.contains { $0.hasPrefix("--keep") })
+    }
+
+    @Test("forget by id refuses no ids, short or malformed ids, repeats, and more than fit in argv")
+    func forgetSnapshotsProblems() {
+        func id(_ number: Int) -> String {
+            let hex = String(number, radix: 16)
+            return String(repeating: "0", count: 64 - hex.count) + hex
+        }
+        let limit = ResticCommand.maximumForgetSnapshotIDs
+        #expect(ResticCommand.forgetSnapshotsProblem((0..<limit).map(id)) == nil)
+        #expect(ResticCommand.forgetSnapshotsProblem((0...limit).map(id)) != nil)
+        #expect(ResticCommand.forgetSnapshotsProblem([]) != nil)
+        #expect(ResticCommand.forgetSnapshotsProblem([id(1), id(2), id(1)]) != nil)
+        // A short id is a selector to restic; a flag would be a flag.
+        for bad in [String(id(1).prefix(8)), id(10).uppercased(), "--keep-last", "latest", "", id(1) + "0"] {
+            #expect(ResticCommand.forgetSnapshotsProblem([id(2), bad]) != nil, "\(bad)")
+        }
+    }
 
     // MARK: - check
 

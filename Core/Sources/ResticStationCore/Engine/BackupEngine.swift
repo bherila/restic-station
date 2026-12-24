@@ -123,12 +123,6 @@ public enum ManualRunOutcome: Equatable, Sendable {
     /// `operationMayHaveRun` prevents a caller from encouraging a blind
     /// retry after restic completed but its terminal state was not durable.
     case infrastructureFailure(reason: String, operationMayHaveRun: Bool)
-    /// The operation is not available in this build, or a safety check
-    /// refused it. Distinct from ``skipped`` (a retryable deferral) and
-    /// ``infrastructureFailure`` (this machine is broken): repeating the
-    /// same request will not help, and no repository was changed. See
-    /// ``ManualRetentionApplyAvailability``.
-    case operationNotAllowed(reason: String)
     /// A secret this operation needs cannot be produced, and will not start
     /// working on a retry (#95): nothing is stored, or the store refuses to
     /// be read. Unlike ``skipped``, the caller must show the repair.
@@ -202,15 +196,18 @@ public enum PruneRepositoryFailure: Equatable, Sendable {
 /// **Safety invariants** (this is the one component that can destroy data —
 /// every one of these has a dedicated negative test in `BackupEngineTests`):
 ///
-/// 1. `forget` runs only through ``forgetChild(destination:policy:...)``,
-///    which refuses an empty/absent `RetentionPolicy` — the engine half of
-///    the double guard whose other half is `ResticCommand.forget`'s
-///    precondition.
+/// 1. `forget` has two call sites. ``forgetChild(destination:policy:setId:trigger:groupId:)``
+///    runs a policy for `runSet` and refuses an empty/absent
+///    `RetentionPolicy` — the engine half of the double guard whose other
+///    half is `ResticCommand.forget`'s precondition.
+///    ``forgetSnapshotsChild(_:target:primary:setId:groupId:)`` removes the
+///    ids of one spent retention token (#82) and nothing else.
 /// 2. `forget` never targets a destination whose `copy` did not succeed **in
 ///    this run** (`runSet`). Outside `runSet`, neither `forget` nor `prune`
 ///    targets a mirror unless listings of both repositories, taken under the
-///    set lock, show every primary snapshot on it (``mirrorSkip``). No
-///    stored timestamp is evidence for either (#111).
+///    set lock, show every primary snapshot on it (``mirrorSkip``, or for
+///    retention ``applyRetentionUnchecked(_:token:)``). No stored timestamp
+///    is evidence for either (#111).
 /// 3. Restore takes the same per-set lock as backup, so the two can never
 ///    overlap for one set.
 /// 4. Every restic child the engine spawns streams its raw stdout *and*
@@ -1245,7 +1242,8 @@ public final class BackupEngine: Sendable {
     /// A mirror's preview carries its recorded sync state, and the CLI says
     /// in so many words that a preview is not evidence a mirror is safe to
     /// prune: scheduled retention prunes a mirror only after that run's copy
-    /// to it succeeded, and manual retention apply stays contained (#82).
+    /// to it succeeded. The authorized way to retention by hand starts with
+    /// ``planRetention(_:)`` (#82), never with this.
     ///
     /// - Throws: ``RepositoryQueryError``, and nothing else.
     public func previewRetention(
@@ -1287,21 +1285,7 @@ public final class BackupEngine: Sendable {
             )
         }
 
-        let groups = results.map { result -> RetentionPreview.Group in
-            var reasons: [String: [String]] = [:]
-            for reason in result.reasons ?? [] {
-                reasons[reason.snapshot.id] = reason.matches ?? []
-            }
-            return RetentionPreview.Group(
-                host: result.host,
-                tags: result.tags ?? [],
-                paths: result.paths ?? [],
-                keep: Self.newestFirst(result.keep ?? []).map {
-                    RetentionPreview.Kept(snapshot: $0, reasons: reasons[$0.id] ?? [])
-                },
-                remove: Self.newestFirst(result.remove ?? [])
-            )
-        }
+        let groups = Self.previewGroups(results)
 
         let mirrorSync: RetentionPreview.MirrorSync?
         if destination.isPrimary {
@@ -1329,6 +1313,26 @@ public final class BackupEngine: Sendable {
                 removeIDs: groups.flatMap { $0.remove.map(\.id) }
             )
         )
+    }
+
+    /// restic's groups for display: newest first, each kept snapshot with
+    /// restic's reasons.
+    private static func previewGroups(_ results: [ForgetResult]) -> [RetentionPreview.Group] {
+        results.map { result in
+            var reasons: [String: [String]] = [:]
+            for reason in result.reasons ?? [] {
+                reasons[reason.snapshot.id] = reason.matches ?? []
+            }
+            return RetentionPreview.Group(
+                host: result.host,
+                tags: result.tags ?? [],
+                paths: result.paths ?? [],
+                keep: newestFirst(result.keep ?? []).map {
+                    RetentionPreview.Kept(snapshot: $0, reasons: reasons[$0.id] ?? [])
+                },
+                remove: newestFirst(result.remove ?? [])
+            )
+        }
     }
 
     /// `forget` with `--dry-run` and without `--prune`. Every argument after
@@ -1364,6 +1368,12 @@ public final class BackupEngine: Sendable {
     /// The secret pre-flight and the reachability probe, as every
     /// repository operation runs them, with nothing recorded for the probe.
     private func readOnlyPreflight(_ destination: Destination) async throws {
+        try await readOnlySecretPreflight(destination)
+        try await readOnlyProbe(destination)
+    }
+
+    /// The secret half of ``readOnlyPreflight(_:)``.
+    private func readOnlySecretPreflight(_ destination: Destination) async throws {
         if let refusal = await secretStoreRefusal(for: [destination]) {
             if let attention = DestinationAttention(refusal.error) {
                 throw RepositoryQueryError.attention(
@@ -1378,16 +1388,20 @@ public final class BackupEngine: Sendable {
                 destinationId: destination.id, message: refusal.error.description
             )
         }
-        try await readOnlyProbe(destination)
     }
 
     /// The probe half of ``readOnlyPreflight(_:)``.
     private func readOnlyProbe(
         _ destination: Destination,
+        destinationSecretEnv: [String: String]? = nil,
+        resticPathOverride: String? = nil,
         expectedExecutableIdentity: String? = nil
     ) async throws {
         let (probe, secretError) = await probeDestination(
-            destination, expectedExecutableIdentity: expectedExecutableIdentity
+            destination,
+            destinationSecretEnv: destinationSecretEnv,
+            resticPathOverride: resticPathOverride,
+            expectedExecutableIdentity: expectedExecutableIdentity
         )
         if let secretError {
             throw Self.queryError(secretError)
@@ -1886,265 +1900,800 @@ public final class BackupEngine: Sendable {
         }
     }
 
-    // MARK: - runPrune
+    // MARK: - Manual retention (#82)
 
-    /// The manual "apply retention now" action — **contained**: refuses
-    /// before touching anything. No secret read, no set lock, no executable
-    /// resolution, no run record, no subprocess. See
-    /// ``ManualRetentionApplyAvailability`` for why, and for what still
-    /// applies retention while this is closed.
+    /// `retention plan`: the exact snapshots manual retention would keep and
+    /// remove in every repository of `set` that can be judged now. Changes no
+    /// repository and records no run.
     ///
-    /// The helper refuses earlier still — before it even builds a context —
-    /// so this is defense in depth for a direct Core caller, not the only
-    /// gate. The destructive contract lives on ``runPruneUnchecked``, the
-    /// function that actually implements it.
-    public func runPrune(
-        _ set: BackupSet,
-        expectedExecutableIdentity: String? = nil
-    ) async -> ManualRunOutcome {
+    /// While ``ManualRetentionApplyAvailability`` is closed the plan carries
+    /// no token, so nothing it returns can lead to a deletion.
+    ///
+    /// - Throws: ``RetentionError``, and nothing else.
+    public func planRetention(_ set: BackupSet) async throws -> RetentionPlan {
+        try await planRetentionUnchecked(set, issuingToken: ManualRetentionApplyAvailability.isEnabled)
+    }
+
+    /// `retention apply`: removes exactly the snapshots `token` lists.
+    ///
+    /// **Refuses before touching anything** while
+    /// ``ManualRetentionApplyAvailability`` is closed: no lock, no token
+    /// read, no secret, no run record, no subprocess. The helper refuses
+    /// earlier still, so this is the second gate and not the only one.
+    ///
+    /// - Throws: ``RetentionError``, and then nothing was removed.
+    public func applyRetention(_ set: BackupSet, token: String) async throws -> RetentionApplyReport {
         guard ManualRetentionApplyAvailability.isEnabled else {
-            return .operationNotAllowed(reason: ManualRetentionApplyAvailability.reason)
+            throw RetentionError.unavailableInThisBuild
         }
-        return await runPruneUnchecked(
-            set,
-            expectedExecutableIdentity: expectedExecutableIdentity
+        return try await applyRetentionUnchecked(set, token: token)
+    }
+
+    /// ``planRetention(_:)`` without the gate's say over the token.
+    ///
+    /// `internal` on purpose, like ``applyRetentionUnchecked(_:token:)``:
+    /// tests reach both, and nothing that ships can.
+    func planRetentionUnchecked(_ set: BackupSet, issuingToken: Bool) async throws -> RetentionPlan {
+        let (policy, primary) = try Self.retentionScope(set)
+        let lock = try acquireRetentionLock(setId: set.id)
+        defer { lock.release() }
+        guard let executable = restic.maintenanceExecutable() else { throw RetentionError.resticUnavailable }
+
+        // The primary first: every mirror is judged against it, so any
+        // problem here refuses the whole plan.
+        let primaryTarget: RetentionTarget
+        let primaryPlan: RetentionPlannedTarget
+        do {
+            primaryTarget = try await retentionTarget(primary, executable: executable)
+            primaryPlan = try await plannedTarget(primaryTarget, policy: policy)
+        } catch {
+            throw Self.retentionProblem(error, destination: primary).error
+        }
+        guard !primaryPlan.plan.groups.isEmpty else {
+            throw RetentionError.refused(
+                destinationId: primary.id,
+                reason: "The primary holds no snapshots, so there is nothing to apply retention to."
+            )
+        }
+
+        var entries: [RetentionPlan.Entry] = []
+        var excluded: [RetentionPlan.Exclusion] = []
+        var authorized: [RetentionAuthorizedDestination] = []
+        var repositoryIds: Set<String> = [primaryPlan.plan.repositoryId]
+        for mirror in set.destinations where !mirror.isPrimary {
+            do {
+                let target = try await retentionTarget(mirror, executable: executable)
+                let planned = try await plannedTarget(target, policy: policy)
+                if let refusal = RepositoryEvidence.refusal(
+                    primary: primaryPlan.plan.evidence, mirror: planned.plan.evidence
+                ) {
+                    throw RetentionProblem.behind(refusal, mirror: mirror)
+                }
+                // Two mirrors that are one repository. The rule above only
+                // compares a mirror with the primary.
+                guard repositoryIds.insert(planned.plan.repositoryId).inserted else {
+                    throw RetentionProblem(exclusion: .sameRepository, error: .refused(
+                        destinationId: mirror.id,
+                        reason: "Mirror \"\(mirror.label)\" reports the same repository id as another mirror in this "
+                            + "set. Check both destinations' paths."
+                    ))
+                }
+                entries.append(RetentionPlan.Entry(destination: mirror, groups: planned.display))
+                authorized.append(target.authorized(planned.plan))
+            } catch {
+                let problem = Self.retentionProblem(error, destination: mirror)
+                excluded.append(RetentionPlan.Exclusion(
+                    destination: mirror, reason: problem.exclusion, message: problem.message
+                ))
+                logWarning("BackupEngine: leaving mirror \"\(mirror.label)\" out of the retention plan: "
+                    + problem.exclusion.rawValue)
+            }
+        }
+        entries.append(RetentionPlan.Entry(destination: primary, groups: primaryPlan.display))
+        authorized.append(primaryTarget.authorized(primaryPlan.plan))
+
+        var token: RetentionPlan.Token?
+        if issuingToken, authorized.contains(where: { !$0.removeIDs.isEmpty }) {
+            let authorization = RetentionAuthorization(
+                version: RetentionAuthorization.currentVersion,
+                policy: policy,
+                resticExecutablePath: executable.path,
+                resticExecutableIdentity: executable.identity,
+                environmentFingerprint: restic.addressingEnvironmentFingerprint(),
+                destinations: authorized
+            )
+            do {
+                let issued = try previewTokens.issueRetention(
+                    machineId: machineId, set: set, config: config, authorization: authorization
+                )
+                token = RetentionPlan.Token(value: issued.value, expiresAt: issued.expiresAt)
+            } catch PreviewTokenError.unknown {
+                // Not well formed. Every check above rules it out; saying
+                // "make a preview first" would be the wrong answer to it.
+                throw RetentionError.refused(destinationId: nil, reason: "The plan is not complete, so it was discarded.")
+            } catch let error as PreviewTokenError {
+                throw RetentionError(error)
+            } catch {
+                throw RetentionError.busy
+            }
+        }
+        return RetentionPlan(
+            setId: set.id, policy: policy, destinations: entries, excluded: excluded, token: token
         )
     }
 
-    /// The manual-retention mechanics, minus the containment gate:
-    /// `forget --prune` on every secondary shown to be caught up, then on the
-    /// primary.
+    /// The destructive half of manual retention, minus the containment gate.
     ///
-    /// SAFETY: validate everything, then mutate the mirrors, then the
-    /// primary. An unreadable or empty primary refuses the whole request
-    /// before anything changes, because no mirror can be judged against it.
-    /// A mirror that is behind, offline or unreadable is left out, as
-    /// scheduled retention leaves out a mirror whose copy failed. Each
-    /// eligible mirror is proven again immediately before its own `forget`:
-    /// an earlier mirror's prune can take hours, and the set lock does not
-    /// stop another machine from changing either repository meanwhile. The
-    /// primary goes last, so an interrupted request leaves it holding at
-    /// least what it held when each mirror was compared with it. Any new
-    /// caller, including the #82 re-enablement, inherits this obligation.
+    /// SAFETY, in order, each step refusing rather than guessing:
     ///
-    /// A dry run first is the UI's job (`ResticCommand.forget(dryRun:)`);
-    /// this is the real one.
-    /// `expectedExecutableIdentity` binds every `forget --prune` this call
-    /// makes to one restic binary. It is what makes the caller's fingerprint
-    /// check more than advisory: validating the executable and then launching
-    /// unpinned leaves a window — across the lock acquisition and every
-    /// earlier destination — in which a replacement receives the destructive
-    /// command instead. `nil` means the caller made no such promise, which
-    /// is the scheduled path; a *bound* caller must pass a real identity and
-    /// refuse if it cannot read one — see `RunSet`.
+    /// 1. The set lock, then the machine-wide destructive gate, both held to
+    ///    the end.
+    /// 2. The token is read, not spent, and the machine, set, configuration,
+    ///    policy, restic binary, environment and every destination must be
+    ///    what it was issued for.
+    /// 3. **Every** destination in it is read again and compared, before any
+    ///    is changed. A destination that is offline or unreadable now refuses
+    ///    the whole request; apply never works on fewer or more than were
+    ///    reviewed. A definite mismatch also spends the token.
+    /// 4. The token is spent. Nothing restores it.
+    /// 5. Mirrors in config order, then the primary, so an interrupted
+    ///    request leaves the primary holding at least what every mirror was
+    ///    compared with. Each launch is preceded by one more read of that
+    ///    repository, and for a mirror of the primary too, because another
+    ///    machine does not honour this machine's locks. Finding exactly the
+    ///    ids of step 3 is #111's proof again: an id is the hash of the
+    ///    snapshot's whole content.
+    /// 6. What happened is established by listing, never by the exit code,
+    ///    and anything but complete success stops the rest.
     ///
-    /// `internal` on purpose: reachable from the tests that cover mirror
-    /// freshness, executable pinning and run recording, and from nothing
-    /// that ships. Do not add a public caller — the gate above is the only
-    /// supported entry point.
-    func runPruneUnchecked(
-        _ set: BackupSet,
-        expectedExecutableIdentity: String? = nil
-    ) async -> ManualRunOutcome {
-        guard let primary = set.destinations.first(where: { $0.isPrimary }) else {
-            logWarning("BackupEngine: backup set \"\(set.name)\" has no primary destination — cannot prune")
-            return .completed(.failed)
-        }
-        guard let retention = set.retention, !retention.isEmpty else {
-            // First half of the double guard: no policy, no forget, ever.
-            logWarning(
-                "BackupEngine: backup set \"\(set.name)\" has no retention policy — nothing to apply"
-            )
-            return .skipped
-        }
-        if let refused = await manualSecretPreflight(for: [primary]) { return refused }
-
-        let (lock, acquisition) = acquireSetLock(setId: set.id)
-        switch acquisition {
-        case .acquired:
-            break
-        case .busy:
-            recordSkipped(kind: .prune, setId: set.id, destId: primary.id, trigger: .manual)
-            return .skipped
-        case .failed(let failure):
-            recordLockFailure(
-                kind: .prune, setId: set.id, destId: primary.id, trigger: .manual, failure: failure
-            )
-            return .infrastructureFailure(reason: failure.description, operationMayHaveRun: false)
-        }
+    /// The command names the ids in the token and carries no policy, so what
+    /// another machine adds after the last read cannot be deleted by it.
+    ///
+    /// - Throws: ``RetentionError``, only before step 4.
+    func applyRetentionUnchecked(_ set: BackupSet, token: String) async throws -> RetentionApplyReport {
+        let (policy, _) = try Self.retentionScope(set)
+        let lock = try acquireRetentionLock(setId: set.id)
         defer { lock.release() }
         // Declared after the lock defer, so it unwinds *first*: the live
-        // progress record is removed while the lock is still held, on every
-        // exit path (T09 step 8 — "clear current-run, release lock").
+        // progress record is removed while the lock is still held.
         defer { try? stateStore.clearCurrentRun(setId: set.id) }
+        let gate = try acquireRetentionGate()
+        defer { gate.release() }
 
-        // One manual retention request is one destructive transaction across
-        // the primary and every eligible mirror. Holding the machine-wide
-        // gate for the full pass prevents another helper from entering after
-        // the primary has already been pruned and turning a partial request
-        // into an apparent success.
+        let stored: PreviewToken
         do {
-            try paths.ensureDirectories()
+            stored = try previewTokens.retentionToken(token, machineId: machineId, setId: set.id)
+        } catch let error as PreviewTokenError {
+            throw RetentionError(error)
         } catch {
-            return .infrastructureFailure(
-                reason: "run history unusable — could not prepare the destructive audit gate: \(error)",
-                operationMayHaveRun: false
-            )
+            throw RetentionError.busy
         }
-        let destructiveAuditGate = FileLock(
-            path: paths.destructiveAuditLockFile,
-            trustedRoot: paths.root
-        )
-        switch destructiveAuditGate.acquire() {
-        case .acquired:
-            break
-        case .busy:
-            return .skipped
-        case .failed(let failure):
-            return .infrastructureFailure(reason: failure.description, operationMayHaveRun: false)
-        }
-        defer { destructiveAuditGate.release() }
+        guard let authorization = stored.retention else { throw RetentionError.previewRequired }
 
-        // Phase 1: judge every mirror before changing any repository.
-        var eligible: [Destination] = []
-        var primaryWasRead = false
-        for secondary in set.destinations where !secondary.isPrimary {
+        /// A definite mismatch: spends the token, so that a plan that has
+        /// stopped matching cannot start to match again. `previewStale` says
+        /// the token is spent, so when that could not be recorded this is the
+        /// store's failure instead: the token is still good, and the next
+        /// attempt compares everything again.
+        func stale(_ destinationId: UUID?, _ reason: String) -> RetentionError {
             do {
-                try await readOnlyProbe(secondary, expectedExecutableIdentity: expectedExecutableIdentity)
+                try previewTokens.invalidateRetention(token)
+            } catch PreviewTokenError.unknown {
+                // No longer in the index, so it can never be used either.
             } catch {
-                logWarning("BackupEngine: leaving mirror \"\(secondary.label)\" out of retention: \(error)")
-                continue
+                logWarning("BackupEngine: a retention plan no longer matches (\(reason)), "
+                    + "and could not be invalidated: \(error)")
+                return (error as? PreviewTokenError).map(RetentionError.init) ?? .busy
             }
-            let skip = await mirrorSkip(
-                mirror: secondary, primary: primary, executableIdentity: expectedExecutableIdentity
-            )
-            if let refusal = Self.primaryRefusal(skip, primary: primary, mirror: secondary) {
-                return refusal
-            }
-            primaryWasRead = true
-            if skip == nil { eligible.append(secondary) }
-        }
-        // With every mirror offline nothing above has read the primary, and
-        // an empty or unreadable one is no less wrong for it.
-        if !primaryWasRead, let mirror = set.destinations.first(where: { !$0.isPrimary }) {
-            let skip = await primarySkip(primary, executableIdentity: expectedExecutableIdentity)
-            if let refusal = Self.primaryRefusal(skip, primary: primary, mirror: mirror) {
-                return refusal
-            }
+            return .previewStale(destinationId: destinationId, reason: reason)
         }
 
-        // Phase 2: the mirrors, each proven again at the point of use.
-        var statuses: [RunStatus] = []
-        var groupId: String?
-        for destination in eligible + [primary] {
-            if !destination.isPrimary {
-                let skip = await mirrorSkip(
-                    mirror: destination, primary: primary, executableIdentity: expectedExecutableIdentity
-                )
-                if skip != nil {
-                    logWarning(
-                        "BackupEngine: \"\(destination.label)\" or its primary changed after the check; "
-                            + "stopping before any further retention"
-                    )
-                    return statuses.isEmpty
-                        ? .operationNotAllowed(
-                            reason: "A repository changed while retention was being checked, so nothing was removed."
-                        )
-                        : .completed(Self.worstStatus(statuses + [.warning]))
-                }
-            }
-            switch await forgetChild(
-                destination: destination,
-                policy: retention,
-                setId: set.id,
-                trigger: .manual,
-                groupId: groupId,
-                expectedExecutableIdentity: expectedExecutableIdentity,
-                callerHoldsDestructiveAuditGate: true
-            ) {
-            case .completed(let prune):
-                if let reason = prune.infrastructureFailureReason {
-                    return .infrastructureFailure(reason: reason, operationMayHaveRun: true)
-                }
-                statuses.append(prune.child.status)
-                if groupId == nil { groupId = prune.child.runId }
-            case .infrastructureFailure(let failure):
-                return .infrastructureFailure(
-                    reason: failure.reason,
-                    // Earlier mirrors may already have been pruned.
-                    operationMayHaveRun: !statuses.isEmpty
-                )
-            case .deferred:
-                return statuses.isEmpty ? .skipped : .completed(Self.worstStatus(statuses))
-            case .notRequired:
-                // The guard above already requires a non-empty policy.
-                continue
-            }
+        guard let executable = restic.maintenanceExecutable() else { throw RetentionError.resticUnavailable }
+        guard executable.path == authorization.resticExecutablePath,
+              executable.identity == authorization.resticExecutableIdentity else {
+            throw stale(nil, "restic was replaced after the plan was made")
         }
-
-        return .completed(Self.worstStatus(statuses))
-    }
-
-    /// ``mirrorSkip``'s findings about the primary alone.
-    private func primarySkip(
-        _ primary: Destination,
-        executableIdentity: String?
-    ) async -> PruneRepositorySkipReason? {
+        guard restic.addressingEnvironmentFingerprint() == authorization.environmentFingerprint else {
+            throw stale(nil, "the plan was made for another user or home directory")
+        }
+        guard policy == authorization.policy else {
+            throw stale(nil, "the retention policy changed after the plan was made")
+        }
+        let configFingerprint: String
         do {
-            try await readOnlyProbe(primary, expectedExecutableIdentity: executableIdentity)
-            let evidence = try await repositoryEvidence(ResticInvocation(
-                destination: primary, expectedExecutableIdentity: executableIdentity, ignoresHostFilter: true
-            ))
-            return evidence.snapshots.isEmpty ? .staleMirror(.primaryHasNoSnapshots) : nil
+            configFingerprint = try PreviewTokenStore.retentionFingerprint(config, set: set)
         } catch {
-            return .mirrorUnverified(
-                error as? RepositoryQueryError
-                    ?? .unreadableOutput(destinationId: primary.id, reason: "\(error)")
+            throw RetentionError.refused(destinationId: nil, reason: "The configuration could not be compared.")
+        }
+        guard configFingerprint == stored.configFingerprint else {
+            throw stale(nil, "the configuration changed after the plan was made")
+        }
+
+        // Every destination, before anything changes. Captured once: the
+        // address, secret environment and binary compared here are the ones
+        // every later command receives.
+        var work: [(authorized: RetentionAuthorizedDestination, target: RetentionTarget)] = []
+        for authorized in authorization.destinations {
+            guard let destination = set.destinations.first(where: { $0.id == authorized.destinationId }),
+                  destination.isPrimary == authorized.isPrimary else {
+                throw stale(authorized.destinationId, "a destination in the plan is no longer part of the set")
+            }
+            let target: RetentionTarget
+            do {
+                target = try await retentionTarget(destination, executable: executable)
+            } catch {
+                throw Self.retentionProblem(error, destination: destination).error
+            }
+            guard target.fingerprint == authorized.effectiveDestinationFingerprint else {
+                throw stale(destination.id, "the address or credentials of \"\(destination.label)\" changed")
+            }
+            work.append((authorized, target))
+        }
+        guard let primaryWork = work.last, primaryWork.authorized.isPrimary else {
+            throw RetentionError.previewRequired
+        }
+        var primaryEvidence: RepositoryEvidence?
+        for (authorized, target) in [primaryWork] + work.dropLast() {
+            let destination = target.configured
+            let fresh: RetentionRepositoryPlan
+            do {
+                fresh = try await plannedTarget(target, policy: policy).plan
+            } catch {
+                throw Self.retentionProblem(error, destination: destination).error
+            }
+            if let mismatch = RetentionPlanMismatch.between(authorized: authorized, fresh: fresh) {
+                throw stale(destination.id, Self.staleReason(mismatch, destination: destination))
+            }
+            if let primaryEvidence {
+                if let refusal = RepositoryEvidence.refusal(primary: primaryEvidence, mirror: fresh.evidence) {
+                    throw stale(destination.id, refusal.message(mirrorLabel: destination.label))
+                }
+            } else {
+                primaryEvidence = fresh.evidence
+            }
+        }
+
+        // The point of no return.
+        do {
+            try previewTokens.consumeRetention(token, expected: stored)
+        } catch let error as PreviewTokenError {
+            throw RetentionError(error)
+        } catch {
+            throw RetentionError.busy
+        }
+
+        var entries: [RetentionApplyReport.Entry] = []
+        var groupId: String?
+        var stopped = false
+        for (authorized, target) in work {
+            guard !authorized.removeIDs.isEmpty else {
+                entries.append(Self.idleEntry(authorized, .unchanged))
+                continue
+            }
+            guard !stopped else {
+                entries.append(Self.idleEntry(authorized, .notAttempted))
+                continue
+            }
+            let entry = await forgetSnapshotsChild(
+                authorized,
+                target: target,
+                primary: authorized.isPrimary ? nil : primaryWork,
+                setId: set.id,
+                groupId: groupId
+            )
+            if groupId == nil { groupId = entry.runId }
+            stopped = !entry.finished
+            entries.append(entry)
+        }
+        return RetentionApplyReport(groupId: groupId, destinations: entries)
+    }
+
+    /// The **single** place `forget` by id is ever invoked. It takes its ids
+    /// from the spent token and nowhere else.
+    ///
+    /// - Parameter primary: for a mirror, the primary it was proven against,
+    ///   which must still be exactly that at the launch.
+    private func forgetSnapshotsChild(
+        _ authorized: RetentionAuthorizedDestination,
+        target: RetentionTarget,
+        primary: (authorized: RetentionAuthorizedDestination, target: RetentionTarget)?,
+        setId: UUID,
+        groupId: String?
+    ) async -> RetentionApplyReport.Entry {
+        // Already true of every stored token. Asked again so that no path to
+        // this function can turn bad data into the builder's trap.
+        if let problem = ResticCommand.forgetSnapshotsProblem(authorized.removeIDs) {
+            return RetentionApplyReport.Entry(
+                destinationId: authorized.destinationId, isPrimary: authorized.isPrimary, outcome: .nothingRemoved,
+                plannedRemoveCount: authorized.removeIDs.count, removedCount: 0, runId: nil, failure: .failed,
+                message: "The plan cannot be carried out: \(problem)."
+            )
+        }
+        let observation = RetentionObservation()
+        let result = await performChild(
+            kind: .prune,
+            setId: setId,
+            destination: target.configured,
+            trigger: .manual,
+            groupId: groupId,
+            phase: "retention",
+            command: .forgetSnapshots(repo: target.resolved.repoURL, snapshotIDs: authorized.removeIDs),
+            invocation: target.unfiltered,
+            streamProgress: false,
+            launchPreflight: { [self] in
+                if let primary {
+                    try await confirmUnchanged(primary.authorized, target: primary.target, observation: observation)
+                }
+                try await confirmUnchanged(authorized, target: target, observation: observation)
+            },
+            beforeLaunch: { observation.update { $0.reachedLaunch = true } },
+            afterLaunchFailure: { observation.update { $0.launchFailed = true } },
+            settleOutcome: { [self] outcome in
+                let settled = await settleRetention(authorized, target: target, outcome: outcome)
+                observation.update { $0.settled = settled }
+                return (settled.outcome == .applied ? .success : .failed, settled.message)
+            },
+            callerHoldsDestructiveAuditGate: true
+        )
+
+        func entry(
+            _ outcome: RetentionOutcome, removed: Int?, runId: String?,
+            failure: RetentionApplyReport.Entry.Failure?, message: String?
+        ) -> RetentionApplyReport.Entry {
+            RetentionApplyReport.Entry(
+                destinationId: authorized.destinationId, isPrimary: authorized.isPrimary, outcome: outcome,
+                plannedRemoveCount: authorized.removeIDs.count, removedCount: removed, runId: runId,
+                failure: failure, message: message
+            )
+        }
+
+        let run: ChildRun
+        switch result {
+        case .completed(let child):
+            run = child
+        case .deferred(let reason):
+            return entry(.nothingRemoved, removed: 0, runId: nil, failure: .failed, message: reason)
+        case .infrastructureFailure(let failure):
+            // `auditRunId` is an earlier run, so it is not this one's id; the
+            // reason names it.
+            return entry(
+                .nothingRemoved, removed: 0, runId: nil,
+                failure: failure.auditRunId == nil ? .historyUnusable : .auditIncomplete, message: failure.reason
+            )
+        }
+
+        let seen = observation.value
+        let outcome: RetentionOutcome
+        let removed: Int?
+        let failure: RetentionApplyReport.Entry.Failure?
+        var message: String?
+        if let settled = seen.settled {
+            (outcome, removed, message) = (settled.outcome, settled.removed, settled.message)
+            failure = settled.outcome == .applied ? nil : .failed
+        } else {
+            if case .secret(_, let reason) = run.verdict {
+                message = reason
+            } else {
+                message = run.nonSecretPreflightFailure?.message ?? "restic did not run."
+            }
+            failure = seen.planChanged ? .planChanged : .failed
+            if !seen.reachedLaunch || seen.launchFailed {
+                (outcome, removed) = (.nothingRemoved, 0)
+            } else {
+                // A launch was under way: restic refused the repository lock
+                // and the check before the second attempt then failed, or the
+                // launch stopped half way. That changed nothing, but look
+                // rather than infer it.
+                let settled = await settleRetention(authorized, target: target, outcome: nil)
+                (outcome, removed) = (settled.outcome, settled.removed)
+                if settled.outcome != .nothingRemoved { message = settled.message }
+            }
+        }
+        if let auditFailure = run.infrastructureFailure {
+            return entry(
+                outcome, removed: removed, runId: run.child.runId,
+                failure: .auditIncomplete, message: auditFailure.reason
+            )
+        }
+        return entry(outcome, removed: removed, runId: run.child.runId, failure: failure, message: message)
+    }
+
+    /// The last look before a launch: the repository `authorized` names
+    /// still has its id and holds exactly its snapshots.
+    private func confirmUnchanged(
+        _ authorized: RetentionAuthorizedDestination,
+        target: RetentionTarget,
+        observation: RetentionObservation
+    ) async throws {
+        let label = target.configured.label
+        do {
+            let (repositoryId, ids) = try await repositoryIdentityAndIDs(target)
+            guard repositoryId == authorized.repositoryId, ids == authorized.allIDs else {
+                observation.update { $0.planChanged = true }
+                throw RetentionLaunchRefusal(
+                    message: "\"\(label)\" changed after the plan was checked, so nothing was removed. Make a new plan."
+                )
+            }
+        } catch {
+            if let refusal = error as? RetentionLaunchRefusal { throw refusal }
+            let problem = Self.retentionProblem(error, destination: target.configured)
+            throw RetentionLaunchRefusal(
+                message: "\"\(label)\" could not be checked just before the deletion, so nothing was removed. "
+                    + problem.message
             )
         }
     }
 
-    /// The refusal of the *whole* retention request, when what stopped a
-    /// mirror's check is about the primary and so decides every mirror at
-    /// once; `nil` when only that mirror is affected.
-    private static func primaryRefusal(
-        _ skip: PruneRepositorySkipReason?,
-        primary: Destination,
-        mirror: Destination
-    ) -> ManualRunOutcome? {
-        switch skip {
-        case .staleMirror(let refusal):
-            switch refusal {
-            case .behind, .sameRepository:
-                return nil
-            // The remote cases are reclaim's: retention runs locally.
-            case .remoteRepositoryDiffers, .remoteSnapshotsDiffer:
-                return nil
-            case .primaryHasNoSnapshots, .noPrimary:
-                return .operationNotAllowed(reason: refusal.message(mirrorLabel: mirror.label))
+    /// What one finished `forget` by id changed.
+    private func settleRetention(
+        _ authorized: RetentionAuthorizedDestination,
+        target: RetentionTarget,
+        outcome: ResticOutcome?
+    ) async -> RetentionSettlement {
+        let live = await liveSnapshotIDs(target)
+        let (result, removed) = RetentionOutcome.settle(
+            exitCode: outcome?.exitCode, authorized: authorized, live: live
+        )
+        let planned = authorized.removeIDs.count
+        let exit = outcome.map { "exit code \($0.exitCode)" } ?? "no result"
+        let message: String?
+        switch result {
+        case .applied, .notAttempted, .unchanged:
+            message = nil
+        case .removedNotPruned:
+            message = "All \(planned) planned snapshots were removed, but restic did not finish reclaiming their "
+                + "space (\(exit)). Reclaim the space separately; applying retention again will not do it."
+        case .partiallyRemoved:
+            message = "Only \(removed ?? 0) of the \(planned) planned snapshots were removed (\(exit)). "
+                + "Make a new plan for the rest."
+        case .nothingRemoved:
+            // Not exit 3's shared text, which is about an unreadable source.
+            let cause: String
+            if let outcome, outcome.exitCode != 0, outcome.status != .warningIncompleteRead {
+                cause = outcome.status.userFacingMessage
+            } else {
+                cause = "restic left all of them in place (\(exit))."
             }
-        case .mirrorUnverified(let error):
-            guard error.destinationId != mirror.id else { return nil }
-            switch error {
-            case .secretUnavailable:
-                return .skipped
-            case .attention(let attention, let destinationId, let message):
-                return .secretRefused(attention: attention, destinationId: destinationId, detail: message)
-            case .busy, .lockUnusable, .noRetentionPolicy, .offline, .probeFailed, .resticDidNotRun,
-                 .resticFailed, .unreadableOutput, .notAPreview:
-                return .operationNotAllowed(
-                    reason: "The primary \"\(primary.label)\" could not be read, so no mirror can be compared "
-                        + "with it and nothing was removed."
+            message = "None of the \(planned) planned snapshots was removed. \(cause)"
+        case .unknown:
+            message = live == nil
+                ? "The repository could not be listed afterwards, so what was removed is not known (\(exit))."
+                : "A snapshot that was to be kept is missing, so something else changed this repository too (\(exit))."
+        }
+        return RetentionSettlement(outcome: result, removed: removed, message: message)
+    }
+
+    /// Every id in the repository after a command finished, or `nil`.
+    ///
+    /// Falls back to `--no-lock`, because a `forget` that was killed leaves
+    /// its exclusive lock behind. That is acceptable here and nowhere else:
+    /// the answer is a report, never permission to delete.
+    private func liveSnapshotIDs(_ target: RetentionTarget) async -> Set<String>? {
+        for noLock in [false, true] {
+            let outcome: ResticOutcome
+            do {
+                outcome = try await restic.run(
+                    .listSnapshotIDs(repo: target.resolved.repoURL, noLock: noLock),
+                    for: target.unfiltered,
+                    timeout: Self.outcomeListTimeout
                 )
+            } catch {
+                logWarning("BackupEngine: could not list the repository after retention: \(error)")
+                return nil
             }
-        case .none, .busy, .secretUnavailable, .secretRefused, .previewChanged, .previewExpired,
-             .previewUnavailable:
-            return nil
+            switch outcome.status {
+            case .success:
+                return try? Self.snapshotIDs(outcome)
+            case .repoLocked:
+                continue
+            case .successUnverified, .warningIncompleteRead, .fatal, .repoDoesNotExist, .wrongPassword, .other:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static let outcomeListTimeout: TimeInterval = 300
+
+    // MARK: Manual retention: reading one repository
+
+    /// One destination as captured once: the address, secret environment and
+    /// binary that are fingerprinted are the ones every command receives.
+    /// Resolving any of them again would reopen the gap between the check
+    /// and the use.
+    private struct RetentionTarget: Sendable {
+        let configured: Destination
+        let resolved: Destination
+        let secretEnv: [String: String]
+        let executable: ResticRunner.MaintenanceExecutable
+
+        var fingerprint: String {
+            resolved.pruneConfirmationFingerprint(secretEnv: secretEnv, executableIdentity: executable.identity)
+        }
+
+        /// For the policy: honours a `RESTIC_HOST` in the destination's
+        /// environment, as scheduled retention does. Ignoring it would plan
+        /// to remove snapshots the policy never touches here.
+        var filtered: ResticInvocation { invocation(ignoresHostFilter: false) }
+
+        /// For everything that must see, or name, all snapshots.
+        var unfiltered: ResticInvocation { invocation(ignoresHostFilter: true) }
+
+        var hasHostFilter: Bool {
+            resolved.nonSecretEnv["RESTIC_HOST"] != nil || secretEnv["RESTIC_HOST"] != nil
+        }
+
+        private func invocation(ignoresHostFilter: Bool) -> ResticInvocation {
+            ResticInvocation(
+                destination: resolved,
+                destinationSecretEnv: secretEnv,
+                resticPathOverride: executable.path,
+                expectedExecutableIdentity: executable.identity,
+                ignoresHostFilter: ignoresHostFilter
+            )
+        }
+
+        func authorized(_ plan: RetentionRepositoryPlan) -> RetentionAuthorizedDestination {
+            RetentionAuthorizedDestination(
+                destinationId: configured.id,
+                isPrimary: configured.isPrimary,
+                repositoryId: plan.repositoryId,
+                effectiveDestinationFingerprint: fingerprint,
+                keepIDs: plan.keepIDs,
+                removeIDs: plan.removeIDs
+            )
         }
     }
+
+    private struct RetentionPlannedTarget {
+        let plan: RetentionRepositoryPlan
+        let display: [RetentionPreview.Group]
+    }
+
+    /// Why one repository cannot be planned, as both a refusal and the
+    /// reason a mirror is left out for.
+    private struct RetentionProblem: Error {
+        let exclusion: RetentionPlan.Exclusion.Reason
+        let error: RetentionError
+
+        static func behind(_ refusal: MirrorRefusal, mirror: Destination) -> RetentionProblem {
+            RetentionProblem(
+                exclusion: refusal == .sameRepository ? .sameRepository : .behindPrimary,
+                error: .refused(destinationId: mirror.id, reason: refusal.message(mirrorLabel: mirror.label))
+            )
+        }
+
+        var message: String {
+            switch error {
+            case .refused(_, let reason): return reason
+            case .query(let queryError):
+                // The set id only reaches the failure's `details`.
+                return CLIFailure.classifyRepositoryQuery(queryError, setId: UUID()).message
+            default: return "The repository could not be read."
+            }
+        }
+    }
+
+    private struct RetentionLaunchRefusal: Error {
+        let message: String
+    }
+
+    private struct RetentionSettlement: Sendable {
+        let outcome: RetentionOutcome
+        let removed: Int?
+        let message: String?
+    }
+
+    /// What the callbacks of one deletion saw, for the report.
+    private final class RetentionObservation: @unchecked Sendable {
+        struct Value: Sendable {
+            var planChanged = false
+            var reachedLaunch = false
+            var launchFailed = false
+            var settled: RetentionSettlement?
+        }
+
+        private let lock = NSLock()
+        private var stored = Value()
+
+        var value: Value {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        func update(_ change: (inout Value) -> Void) {
+            lock.lock()
+            defer { lock.unlock() }
+            change(&stored)
+        }
+    }
+
+    private static func retentionScope(_ set: BackupSet) throws -> (policy: RetentionPolicy, primary: Destination) {
+        guard let policy = set.retention, !policy.isEmpty else { throw RetentionError.noRetentionPolicy }
+        guard let primary = set.destinations.first(where: { $0.isPrimary }) else { throw RetentionError.noPrimary }
+        return (policy, primary)
+    }
+
+    private func acquireRetentionLock(setId: UUID) throws -> FileLock {
+        let (lock, acquisition) = acquireSetLock(setId: setId)
+        switch acquisition {
+        case .acquired: return lock
+        case .busy: throw RetentionError.busy
+        case .failed(let failure): throw RetentionError.lockUnusable("\(failure)")
+        }
+    }
+
+    /// The machine-wide destructive gate, with no unresolved audit evidence
+    /// behind it. Held across the whole request, so no other destructive
+    /// helper on this machine works between two destinations.
+    private func acquireRetentionGate() throws -> FileLock {
+        let gate = FileLock(path: paths.destructiveAuditLockFile, trustedRoot: paths.root)
+        switch gate.acquire() {
+        case .acquired: break
+        case .busy: throw RetentionError.busy
+        case .failed(let failure): throw RetentionError.lockUnusable("\(failure)")
+        }
+        let unresolved: [RunAuditFailure]
+        do {
+            unresolved = try runStore.unresolvedAuditFailures(callerHoldsDestructiveAuditGate: true)
+        } catch {
+            gate.release()
+            throw RetentionError.historyUnusable("could not verify destructive audit history: \(error)")
+        }
+        if let first = unresolved.first {
+            gate.release()
+            throw RetentionError.auditBlocked(
+                reason: "run \(first.runId) has unresolved \(first.reason.rawValue) audit evidence", runId: first.runId
+            )
+        }
+        return gate
+    }
+
+    private func retentionTarget(
+        _ destination: Destination,
+        executable: ResticRunner.MaintenanceExecutable
+    ) async throws -> RetentionTarget {
+        try await readOnlySecretPreflight(destination)
+        let secretEnv: [String: String]
+        do {
+            secretEnv = try await restic.maintenanceSecretEnvironment(for: destination)
+        } catch {
+            throw readOnlyQueryError(error, destination: destination)
+        }
+        return RetentionTarget(
+            configured: destination,
+            resolved: destination.pruneInvocationDestination(),
+            secretEnv: secretEnv,
+            executable: executable
+        )
+    }
+
+    /// The policy's selection in one repository, proven to cover all of it.
+    private func plannedTarget(
+        _ target: RetentionTarget,
+        policy: RetentionPolicy
+    ) async throws -> RetentionPlannedTarget {
+        let repo = target.resolved.repoURL
+        let destinationId = target.configured.id
+        try await readOnlyProbe(
+            target.resolved,
+            destinationSecretEnv: target.secretEnv,
+            resticPathOverride: target.executable.path,
+            expectedExecutableIdentity: target.executable.identity
+        )
+        let command = ResticCommand.forget(repo: repo, policy: policy, dryRun: true, ignoresCache: true)
+        guard Self.isRetentionPreview(command) else { throw RepositoryQueryError.notAPreview }
+        let dryRun = try await readOnlyQuery(command, invocation: target.filtered)
+        let stdout = Self.unstructuredStdout(dryRun).joined(separator: "\n")
+        let groups: [RetentionPlanGroup]
+        let display: [RetentionPreview.Group]
+        do {
+            groups = try RetentionPlanGroup.decodeAll(stdout: stdout)
+            display = groups.isEmpty ? [] : Self.previewGroups(try parseForget(Data(stdout.utf8)))
+        } catch {
+            throw RepositoryQueryError.unreadableOutput(
+                destinationId: destinationId, reason: "could not read restic's retention plan: \(error)"
+            )
+        }
+        // After the dry run, so that a snapshot arriving in between makes
+        // the two differ, which refuses.
+        let (repositoryId, listedIDs) = try await repositoryIdentityAndIDs(target)
+        switch RetentionRepositoryPlan.make(repositoryId: repositoryId, groups: groups, listedIDs: listedIDs) {
+        case .success(let plan):
+            return RetentionPlannedTarget(plan: plan, display: display)
+        case .failure(let problem):
+            throw Self.retentionProblem(problem, target: target)
+        }
+    }
+
+    private func repositoryIdentityAndIDs(_ target: RetentionTarget) async throws -> (id: String, ids: Set<String>) {
+        let repo = target.resolved.repoURL
+        let identity = try await readOnlyQuery(
+            .catConfig(repo: repo), invocation: target.unfiltered, timeout: Reachability.probeTimeout
+        )
+        let listed = try await readOnlyQuery(.listSnapshotIDs(repo: repo), invocation: target.unfiltered)
+        do {
+            return (try Self.repositoryId(identity), try Self.snapshotIDs(listed))
+        } catch let error as UnreadableRepositoryError {
+            throw RepositoryQueryError.unreadableOutput(destinationId: target.configured.id, reason: error.reason)
+        }
+    }
+
+    private static func retentionProblem(
+        _ problem: RetentionRepositoryPlan.Problem,
+        target: RetentionTarget
+    ) -> RetentionProblem {
+        let label = target.configured.label
+        var exclusion = RetentionPlan.Exclusion.Reason.unreadable
+        let reason: String
+        switch problem {
+        case .notCovered(let count, let total):
+            reason = "The policy preview for \"\(label)\" left out \(count) of the repository's \(total) snapshots. "
+                + (target.hasHostFilter
+                    ? "RESTIC_HOST is set in this destination's environment and hides other machines' snapshots; "
+                        + "retention by hand works only without it."
+                    : "restic may not be able to read them, or another machine may have just added them. "
+                        + "Try again; if this repeats, check that repository.")
+        case .vanished:
+            reason = "The snapshots of \"\(label)\" changed while they were being read. Try again."
+        case .ambiguous:
+            reason = "The policy preview for \"\(label)\" names a snapshot twice, so it cannot be used."
+        case .groupKeepsNothing:
+            reason = "The policy would keep nothing from one machine's or folder's snapshots in \"\(label)\"."
+        case .tooManyRemovals(let count):
+            exclusion = .tooManyRemovals
+            reason = "\"\(label)\" would lose \(count) snapshots, more than the "
+                + "\(ResticCommand.maximumForgetSnapshotIDs) one request may remove. "
+                + "A backup run of this set applies the policy without that limit."
+        }
+        return RetentionProblem(
+            exclusion: exclusion, error: .refused(destinationId: target.configured.id, reason: reason)
+        )
+    }
+
+    /// Any error from reading one repository, as a ``RetentionProblem``.
+    private static func retentionProblem(_ error: any Error, destination: Destination) -> RetentionProblem {
+        if let problem = error as? RetentionProblem { return problem }
+        let queryError = error as? RepositoryQueryError
+            ?? .unreadableOutput(destinationId: destination.id, reason: "\(error)")
+        let exclusion: RetentionPlan.Exclusion.Reason
+        switch queryError {
+        case .offline:
+            exclusion = .offline
+        case .secretUnavailable, .attention(.secretNotConfigured, _, _), .attention(.secretStoreUnusable, _, _):
+            exclusion = .secretUnavailable
+        case .attention(.cloudRepositoryNotHydrated, _, _), .busy, .lockUnusable, .noRetentionPolicy, .probeFailed,
+             .resticDidNotRun, .resticFailed, .unreadableOutput, .notAPreview:
+            exclusion = .unreadable
+        }
+        return RetentionProblem(exclusion: exclusion, error: .query(queryError))
+    }
+
+    private static func staleReason(_ mismatch: RetentionPlanMismatch, destination: Destination) -> String {
+        switch mismatch {
+        case .differentRepository:
+            return "\"\(destination.label)\" is now a different repository"
+        case .snapshotsChanged:
+            return "the snapshots in \"\(destination.label)\" changed after the plan was made"
+        case .selectionChanged:
+            return "the policy would now choose other snapshots in \"\(destination.label)\""
+        }
+    }
+
+    private static func idleEntry(
+        _ authorized: RetentionAuthorizedDestination, _ outcome: RetentionOutcome
+    ) -> RetentionApplyReport.Entry {
+        RetentionApplyReport.Entry(
+            destinationId: authorized.destinationId, isPrimary: authorized.isPrimary, outcome: outcome,
+            plannedRemoveCount: authorized.removeIDs.count, removedCount: 0, runId: nil, failure: nil, message: nil
+        )
+    }
+
+    // MARK: - Reclaim space
 
     /// Reclaims unreferenced repository data without changing snapshot
-    /// retention. Unlike ``runPrune(_:)``, this is valid for a set with no
+    /// retention. Unlike manual retention, this is valid for a set with no
     /// retention policy: `rewrite --forget` can leave unused packs behind
     /// even when the set intentionally keeps every remaining snapshot.
     ///
@@ -3988,30 +4537,25 @@ public final class BackupEngine: Sendable {
         return .completed(initRun.child.status)
     }
 
-    // MARK: - forget (the only destructive command)
+    // MARK: - forget by policy (scheduled retention)
 
-    /// The **single** place `forget` is ever invoked. Both guards live here:
+    /// The **single** place `forget` with a policy is ever invoked, for
+    /// `runSet` only. Manual retention deletes by id, in
+    /// ``forgetSnapshotsChild(_:target:primary:setId:groupId:)``. Both guards
+    /// against a missing policy live here:
     /// an absent or empty policy returns `nil` without spawning anything
     /// (and `ResticCommand.forget` would `precondition`-fail on an empty
     /// policy anyway — that is the second half of the double guard).
     ///
-    /// Callers are responsible for the freshness half of the contract: never
-    /// call this for a destination whose copy did not succeed in this run
-    /// (`runSet`) or whose mirror is behind the primary (`runPruneUnchecked`
-    /// — the public `runPrune` is contained and never reaches here).
+    /// The caller is responsible for the freshness half of the contract:
+    /// never call this for a destination whose copy did not succeed in this
+    /// run.
     private func forgetChild(
         destination: Destination,
         policy: RetentionPolicy?,
         setId: UUID,
         trigger: RunTrigger,
-        groupId: String?,
-        /// Non-nil when the caller authorized this operation against a
-        /// specific restic binary. `ResticRunner` rechecks it immediately
-        /// before spawning, so a binary replaced after authorization — the
-        /// window spans every earlier destination in a multi-destination
-        /// prune — never receives `forget --prune`.
-        expectedExecutableIdentity: String? = nil,
-        callerHoldsDestructiveAuditGate: Bool = false
+        groupId: String?
     ) async -> RetentionChildResult {
         guard let policy, !policy.isEmpty else {
             return .notRequired
@@ -4024,12 +4568,8 @@ public final class BackupEngine: Sendable {
             groupId: groupId,
             phase: "retention",
             command: .forget(repo: destination.repoURL, policy: policy, prune: true),
-            invocation: ResticInvocation(
-                destination: destination,
-                expectedExecutableIdentity: expectedExecutableIdentity
-            ),
-            streamProgress: false,
-            callerHoldsDestructiveAuditGate: callerHoldsDestructiveAuditGate
+            invocation: ResticInvocation(destination: destination),
+            streamProgress: false
         ) {
         case .completed(let child):
             return .completed(child)
@@ -4207,6 +4747,11 @@ public final class BackupEngine: Sendable {
     ///     `nil` to proceed.
     ///   - downgradeSuccessToWarning: inspected on an otherwise successful
     ///     outcome (restore's per-file `error` messages).
+    ///   - settleOutcome: decides the recorded status by looking at the
+    ///     repository, for a command whose exit code does not say what it
+    ///     changed (`forget` by id). Called before the terminal record, once
+    ///     restic has run, or with `nil` when it may have run and its result
+    ///     was never seen; that stays an audit failure whatever this answers.
     private func performChild(
         kind: RunKind,
         setId: UUID,
@@ -4224,6 +4769,7 @@ public final class BackupEngine: Sendable {
         beforeLaunch: (@Sendable () throws -> Void)? = nil,
         afterLaunchFailure: (@Sendable () -> Void)? = nil,
         downgradeSuccessToWarning: (@Sendable (ResticOutcome) -> Bool)? = nil,
+        settleOutcome: (@Sendable (ResticOutcome?) async -> (status: RunStatus, errorSummary: String?))? = nil,
         callerHoldsDestructiveAuditGate: Bool = false,
         purgePatterns: [String]? = nil,
         purgeRepositoryId: String? = nil,
@@ -4420,6 +4966,7 @@ public final class BackupEngine: Sendable {
         case .didNotRun(let reason, _, let operationMayHaveRun):
             status = .failed
             if operationMayHaveRun, destructiveLaunchState.wasAuthorized {
+                _ = await settleOutcome?(nil)
                 auditFailureReason = .repositoryOutcomeUnknown
                 errorSummary = "operation_completed_audit_failed — repository outcome unknown: \(reason)"
             } else {
@@ -4458,6 +5005,10 @@ public final class BackupEngine: Sendable {
                 // recording `.failed`.
                 status = .failed
                 errorSummary = outcome.status.userFacingMessage
+            }
+            if let settleOutcome {
+                (status, errorSummary) = await settleOutcome(outcome)
+                if let errorSummary { logWriter?.appendLine(errorSummary) }
             }
         }
 
@@ -4625,6 +5176,9 @@ public final class BackupEngine: Sendable {
             // The launch revalidation's query saw it (#152); already recorded.
             logWriter?.appendLine("restic did not run: \(error.message)")
             return .didNotRun(reason: error.message, preflightFailure: error.preflightFailure)
+        } catch let error as RetentionLaunchRefusal {
+            logWriter?.appendLine("restic did not run: \(error.message)")
+            return .didNotRun(reason: error.message, preflightFailure: .reason(error.message))
         } catch let error as PurgeApplyError {
             logWriter?.appendLine("restic did not run: \(error)")
             if case .infrastructureFailure(let reason, let operationMayHaveRun) = error {
@@ -5182,11 +5736,13 @@ public final class BackupEngine: Sendable {
     private func probeDestination(
         _ destination: Destination,
         destinationSecretEnv: [String: String]? = nil,
+        resticPathOverride: String? = nil,
         expectedExecutableIdentity: String? = nil
     ) async -> (result: RepoProbeResult, secretError: PostPreflightSecretError?) {
         let probe = await reachability.classifiedProbe(
             destination,
             destinationSecretEnv: destinationSecretEnv,
+            resticPathOverride: resticPathOverride,
             expectedExecutableIdentity: expectedExecutableIdentity
         )
         return (probe.result, probe.secretError.flatMap { postPreflightSecretError($0) })

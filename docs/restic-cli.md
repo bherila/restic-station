@@ -300,7 +300,7 @@ restic -r <repo> stats --json                     # default mode: restore-size
 ```
 Fixtures `stats-raw.json`: `{"total_size":67719,"total_uncompressed_size":69990,"compression_ratio":1.03…,"total_blob_count":9,"snapshots_count":2}`; `stats-restore.json`: `{"total_size":131147,"total_file_count":10,"snapshots_count":2}`. Show raw-data as "repository size on disk", restore-size as "logical data protected".
 
-### forget / prune (DANGER: the only destructive command)
+### forget / prune (DANGER: removes snapshots)
 ```
 restic -r <repo> forget --json [--keep-last N] [--keep-hourly N] [--keep-daily N] [--keep-weekly N] [--keep-monthly N] [--keep-yearly N] [--prune] [--dry-run]
 ```
@@ -309,7 +309,28 @@ JSON output (`forget.json`, captured with `--dry-run`): array of group objects `
 - Always run with the exact per-set `RetentionPolicy`, mapped flag-per-field, skipping nil fields.
 - **The policy covers the whole repository.** No `--host`, `--path` or `--tag` is passed, so in a repository shared by several machines or backup sets it also removes their snapshots: restic applies it to each host-and-paths group separately, and where policies differ a snapshot survives only if every one of them keeps it. This is accepted behavior; the set editor warns about it (`docs/ui-spec.md` §Backup Sets).
 - Apply the same policy to secondaries after a successful copy (copy never propagates deletions; without this, mirrors grow forever).
-- UI "preview" uses `--dry-run` and renders keep/remove lists. So does the helper's `retention preview` (#80): `restic -r <repo> forget --json <policy> --dry-run`, the configured policy only, never `--prune` (checked again before launch), under the set lock and after the secret pre-flight and reachability probe, recording nothing. A set with no keep rule is refused before restic runs. `snapshots list` (#80) is `restic -r <repo> snapshots --json` after the same pre-flights, without the set lock. Neither runs `unlock` on exit 11. `docs/cli-json.md` has both shapes.
+- UI "preview" uses `--dry-run` and renders keep/remove lists. So does the helper's `retention preview` (#80): `restic -r <repo> forget --json <policy> --dry-run`, the configured policy only, never `--prune` (checked again before launch), under the set lock and after the secret pre-flight and reachability probe, recording nothing. A set with no keep rule is refused before restic runs. `snapshots list` (#80) is `restic -r <repo> snapshots --json` after the same pre-flights, without the set lock. Neither runs `unlock` on exit 11. `docs/cli-json.md` has both shapes. `retention plan` (#82) runs the same dry run with `--no-cache` on every destination and then checks that it covers the whole repository (§forget by id).
+
+#### forget by id
+```
+restic -r <repo> forget --json --prune <full id> [<full id>...]
+```
+The only deletion manual retention may run (#82). It names the snapshots a person reviewed, so a snapshot added after the review cannot be deleted by it: the policy form decides again when it runs, and removes one more snapshot for every one that has arrived. Verified against 0.19.1 and 0.20.0 unless a version is named:
+
+- **An id switches the policy off.** `forget --keep-last 3 <ids>` ignores `--keep-last` and removes every id it was given. Never combine the two, and never pass an id that should stay.
+- Always complete 64-character ids. A short one is a selector to restic, not an identity.
+- An id that is not in the repository: 0.19 says `Ignoring` on stderr, removes the others and exits 0 (exit 0 also when *all* are missing, and then it does not prune). 0.20 exits 1 and removes nothing.
+- `RESTIC_HOST` in the environment: 0.19 ignores it; 0.20 refuses to combine it with ids (exit 1, nothing removed). So this form always runs without it.
+- **The exit code does not say what was deleted.** Exit 3 here means "one or more snapshots could not be removed"; the others are gone and nothing was pruned. It is not the incomplete read that exit 3 means for `backup`. Exit 1 can mean every id is gone and only the prune failed. List the snapshots afterwards to find out.
+- 0.19 prints no JSON for this form, 0.20 prints prune's summary. Neither names the removed snapshots, so the output is only logged.
+- Exit 11: restic takes its exclusive lock before it removes anything, so a refused lock means nothing changed.
+- At most 8,000 ids in one command, about 520 KB. macOS allows 1 MB for arguments and environment together. Removals are not split over several commands, because each one would add a point where a crash leaves half the work done.
+
+**Which snapshots a dry run saw.** 0.19 leaves a snapshot it cannot read out of `forget --dry-run` and `snapshots`, says so only on stderr, and exits 0. 0.20 fails. An empty repository, or a `RESTIC_HOST` that matches nothing, prints nothing and exits 0. So a dry run is a plan only if its keep and remove ids together are exactly `list snapshots`. It must also run with `--no-cache`: both versions otherwise read a snapshot file they have seen before from the local cache, and do not notice that the copy in the repository has been damaged since. Forgetting the good snapshots around a damaged one would leave only the damaged one.
+
+**Equal times.** Two snapshots with the same `time` are ordered differently from one dry run to the next, so a policy that keeps one of the two may name either. A mirror gets such pairs after a purge. Comparing two dry runs therefore compares how many are removed at each time, not which. For the same reason a policy can keep one of the pair on the primary and the other on a mirror. The mirror is then behind the primary until the next copy, and retention by hand leaves it out until that has run.
+
+**`list snapshots` and locks.** It answers while a backup is running. After a restic was killed during `forget` its exclusive lock stays behind and the command exits 11; `list snapshots --no-lock` still answers. That variant is only used to report what a finished command did.
 
 ### check (integrity)
 ```
