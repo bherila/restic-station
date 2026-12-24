@@ -481,6 +481,75 @@ public struct ConfigStore: Sendable {
         return result
     }
 
+    /// Clears the warning ``recordingRaise(from:to:install:)`` left, because
+    /// somebody says every host was upgraded.
+    ///
+    /// The file's version and the record are read, and the record written,
+    /// under one hold of the config lock. So a raise by another process is
+    /// either seen here or warns afterwards; it is never lost.
+    ///
+    /// - Parameters:
+    ///   - shown: the warning the operator answered. `nil` for a command,
+    ///     which answers the warning there is when it starts.
+    ///   - patience: how long to wait for another process to let go of the
+    ///     lock. None by default, for a caller that must not block.
+    /// - Returns: the acknowledged record, or `nil` when there was nothing to
+    ///   acknowledge.
+    /// - Throws: with nothing changed,
+    ///   ``ConfigStoreError/migrationWarningChanged`` when the warning has
+    ///   since been replaced or names a newer version,
+    ///   ``ConfigStoreError/writeLockBusy(path:)`` or
+    ///   ``ConfigStoreError/writeLockUnusable(_:)``. Otherwise the failure to
+    ///   write the record.
+    @discardableResult
+    public func acknowledgeMigration(
+        shown: ConfigMigrationRecord? = nil,
+        waitingUpTo patience: Duration = .zero,
+        at date: Date = Date()
+    ) throws -> ConfigMigrationRecord? {
+        try acknowledgeMigration(shown: shown, waitingUpTo: patience, at: date) { usleep(20_000) }
+    }
+
+    /// `pause` runs each time the lock is found taken, before the next try.
+    /// Tests use it to do what another process does meanwhile.
+    func acknowledgeMigration(
+        shown: ConfigMigrationRecord?,
+        waitingUpTo patience: Duration,
+        at date: Date,
+        pause: () throws -> Void
+    ) throws -> ConfigMigrationRecord? {
+        let state = StateStore(paths: paths)
+        // Before any wait, so that a raise which arrives during it is not
+        // acknowledged by somebody who never saw it.
+        guard let shown = shown ?? state.readConfigMigration()?
+            .current(forFileAt: versionForAcknowledgement(ifAbsent: nil)) else { return nil }
+        try paths.ensureDirectories()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: patience)
+        while true {
+            do {
+                return try withConfigWriteLock {
+                    try state.acknowledgeConfigMigration(
+                        forFileAt: versionForAcknowledgement(ifAbsent: shown.toVersion), shown: shown, at: date
+                    )
+                }
+            } catch ConfigStoreError.writeLockBusy where clock.now < deadline {
+                try pause()
+            }
+        }
+    }
+
+    /// The version of the file on disk. An unreadable one has none, and does
+    /// not stop an acknowledgement: the record is then taken as written.
+    ///
+    /// - Parameter absent: for a missing file. It cannot say more than what
+    ///   was shown, which need not be what the record holds: the app reads a
+    ///   missing file as an empty config at the baseline version.
+    private func versionForAcknowledgement(ifAbsent absent: Int?) -> Int? {
+        guard let onDisk = try? reconciliationSnapshot() else { return nil }
+        return onDisk.fingerprint == "absent" ? absent : onDisk.config.version
+    }
+
     private static func warn(_ message: String) {
         StandardStream.write(Data("restic-station: config migration: \(message)\n".utf8), to: .standardError)
     }
@@ -516,12 +585,19 @@ public struct ConfigStore: Sendable {
     ///   when nothing was written: the file already has that version, or it
     ///   is an older one whose migration could not be written, which is
     ///   reported on stderr as for any load.
+    /// - Throws: also when the lock cannot be used and the file needs writing.
     public func rewriteAtRequiredVersion() throws -> (fromVersion: Int, backup: URL)? {
         try withConfigReadLock { locked in
             if let migrated = try loadLocked(migrationAllowed: locked).replaced {
                 return (migrated.version, migrated.backup)
             }
             let onDisk = try reconciliationSnapshot()
+            if !locked, onDisk.config.version < AppConfig.baselineVersion {
+                // The load above did not try to migrate. One of these says
+                // why.
+                try paths.ensureDirectories()
+                try withConfigWriteLock {}
+            }
             guard onDisk.config.version >= AppConfig.baselineVersion,
                   onDisk.config.version != asWritten(onDisk.config).version
             else { return nil }
@@ -1035,6 +1111,8 @@ public enum ConfigStoreError: Error, Equatable, Sendable, CustomStringConvertibl
     case changedOnDisk
     case writeLockBusy(path: String)
     case writeLockUnusable(LockFailure)
+    /// The upgrade warning somebody acknowledged is not the one there is now.
+    case migrationWarningChanged
 
     public var description: String {
         switch self {
@@ -1059,6 +1137,8 @@ public enum ConfigStoreError: Error, Equatable, Sendable, CustomStringConvertibl
             return "another process is changing config.json (lock busy: \(path)); reload and try again"
         case .writeLockUnusable(let failure):
             return "cannot safely lock config.json for writing: \(failure)"
+        case .migrationWarningChanged:
+            return "the config.json upgrade warning changed after it was shown, so it was not acknowledged"
         }
     }
 

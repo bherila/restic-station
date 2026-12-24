@@ -173,6 +173,49 @@ struct ConfigSchemaUpgradeTests {
         #expect(acknowledged.toVersion == 5, "the version the banner named, not the stored one")
     }
 
+    @Test("a warning raised after the banner was drawn is not acknowledged with it")
+    func newerWarningIsNotAcknowledged() async throws {
+        let (paths, root) = try legacyPaths(version: 5)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = StateStore(paths: paths)
+        func raise(at seconds: TimeInterval) throws {
+            try state.writeConfigMigration(ConfigMigrationRecord(
+                fromVersion: 4, toVersion: 5, migratedAt: Date(timeIntervalSince1970: seconds),
+                process: "test", machineId: nil
+            ))
+        }
+        try raise(at: 0)
+        let model = AppModel(paths: paths)
+        #expect(model.unacknowledgedConfigMigration != nil)
+
+        try raise(at: 1)
+        model.acknowledgeConfigMigration()
+        #expect(state.readConfigMigration()?.needsAcknowledgement == true)
+        #expect(model.unacknowledgedConfigMigration?.migratedAt == Date(timeIntervalSince1970: 1))
+        #expect(model.migrationAcknowledgementError != nil, "the banner says why it is still there")
+
+        model.acknowledgeConfigMigration()
+        #expect(state.readConfigMigration()?.needsAcknowledgement == false)
+        #expect(model.unacknowledgedConfigMigration == nil)
+        #expect(model.migrationAcknowledgementError == nil)
+    }
+
+    @Test("a warning can be acknowledged while config.json is missing")
+    func warningWithoutAConfigFile() async throws {
+        let (paths, root) = try legacyPaths(version: 5)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.removeItem(at: paths.configFile)
+        try StateStore(paths: paths).writeConfigMigration(ConfigMigrationRecord(
+            fromVersion: 4, toVersion: 6, migratedAt: Date(), process: "test", machineId: nil
+        ))
+        let model = AppModel(paths: paths)
+        #expect(model.unacknowledgedConfigMigration != nil)
+
+        model.acknowledgeConfigMigration()
+        #expect(model.unacknowledgedConfigMigration == nil)
+        #expect(model.migrationAcknowledgementError == nil)
+    }
+
     @Test("the offer only exists for an older schema")
     func offerOnlyForOlderSchema() {
         #expect(SchemaUpgradeOffer(fileVersion: AppConfig.baselineVersion) == nil)

@@ -1647,12 +1647,25 @@ public struct StateStore: Sendable {
     /// `version` (``ConfigMigrationRecord/current(forFileAt:)``), because that
     /// is the version the operator was shown. Returns it, or `nil` when there
     /// is nothing to acknowledge, which includes a record that no longer holds.
+    ///
+    /// Only for ``ConfigStore/acknowledgeMigration(shown:waitingUpTo:at:)``,
+    /// which holds `config.lock`. Records are written under that lock, so
+    /// without it a newer warning could be replaced by this older one.
+    ///
+    /// - Parameter shown: what the operator saw, when they saw anything.
+    /// - Throws: ``ConfigStoreError/migrationWarningChanged`` for a record
+    ///   that says more than that.
     @discardableResult
-    public func acknowledgeConfigMigration(
-        forFileAt version: Int?, at date: Date = Date()
+    func acknowledgeConfigMigration(
+        forFileAt version: Int?, shown: ConfigMigrationRecord? = nil, at date: Date = Date()
     ) throws -> ConfigMigrationRecord? {
         guard var record = readConfigMigration()?.current(forFileAt: version) else { return nil }
         if record.acknowledgedAt == nil {
+            // A lower version than the one shown asks nothing more of a host.
+            if let shown, record.migratedAt != shown.migratedAt || record.fromVersion != shown.fromVersion
+                || record.toVersion > shown.toVersion {
+                throw ConfigStoreError.migrationWarningChanged
+            }
             record.acknowledgedAt = date
             try writeConfigMigration(record)
         }
