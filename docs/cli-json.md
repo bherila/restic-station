@@ -283,6 +283,10 @@ never match on it. `details` is omitted entirely when empty.
 | `restic_failed` | no | 1 | restic ran and failed. |
 | `operation_timed_out` | **yes** | 1 | The operation exceeded the caller's timeout and was told to stop; restic never reported. A child that survives the stop sequence is abandoned rather than waited out, so the helper does not hang — see `architecture.md` §DI, and #114's process-group half for reaping. A stalled network or a spinning-up remote clears on its own. Also `config upgrade` when `config.json` still needs the upgrade because another process held its lock for a minute, or replaced the file during the rewrite. |
 | `preview_expired` | no | 1 | A destructive preview token has expired. Run a fresh preview; the old token can never be applied. |
+| `preview_required` | no | 1 | `retention apply` was given a token that does not authorize it: unknown, another operation's, or for another machine or set. *Not emitted while contained* (§Manual retention), like the next three. |
+| `preview_stale` | no | 1 | Something the retention plan depended on changed. Nothing was removed and the token is spent. |
+| `preview_already_used` | no | 1 | The retention token was used, or spent by a mismatch. |
+| `retention_partially_applied` | no | 1 | Manual retention removed something, or may have, and did not finish. `details` says where. Make a new plan; never repeat the request automatically. |
 | `operation_not_allowed` | no | 1 | Refused by a safety invariant — `forget` with an empty retention policy, `prune` on a mirror that live listings do not show to be caught up with its primary (§Confirmation capabilities below). |
 | `operation_completed_audit_failed` | no | 1 | A destructive launch crossed its audit boundary, but complete terminal metadata plus its index projection could not be proven. Inspect repository state and reconcile run history; never retry the destructive request automatically. |
 | `internal_error` | no | 1 | An unexpected or structurally unrecoverable local failure, including an unusable process-control lock. Also restic exiting 0 when its output, which the command needed, was cut because a descendant kept writing past the drain bound (`resticExitCode: 0`, `architecture.md` §Process model, #150). Bounded; never a serialized object description. |
@@ -338,6 +342,8 @@ Every field is an id, a small integer, or a closed enum value:
 | `resticCategory` | `success` \| `warning` \| `terminal` \| `retryable` | Alongside a restic failure whose run-record category and `retryable` agree. Omitted for `operation_timed_out`, where they do not: the operation did not complete (a `.failed` record is written) *and* repeating it can succeed. |
 | `versionFound` / `versionSupported` | string | A version mismatch — schema or restic binary. Reduced to a dotted numeric triple; see §Redaction. |
 | `diagnosticReference` | string | A run id or log path worth fetching, when safe. |
+| `completedDestinationIds` | array of UUID strings | An unfinished `retention apply` that changed something: the destinations whose planned snapshots are all gone. |
+| `unattemptedDestinationIds` | array of UUID strings | The same: the destinations it never reached. |
 
 ## Redaction
 
