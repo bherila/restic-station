@@ -28,17 +28,13 @@ struct ManualRetentionContainmentTests {
             $0.lastSyncedAt = Fixtures.t0
         }
 
-        let outcome = await env.engine.runPrune(env.set)
-
-        guard case .operationNotAllowed(let reason) = outcome else {
-            Issue.record("expected .operationNotAllowed, got \(outcome)")
-            return
+        // A valid token would not help: the refusal comes before it is read.
+        await #expect(throws: RetentionError.unavailableInThisBuild) {
+            try await env.engine.applyRetention(env.set, token: String(repeating: "A", count: 43))
         }
-        #expect(reason == ManualRetentionApplyAvailability.reason)
-        // Not `.skipped` (a retryable deferral) and not
-        // `.infrastructureFailure` (this machine is broken) — either would
-        // send a caller down the wrong recovery path.
-        #expect(outcome != .skipped)
+        let failure = CLIFailure.classifyRetention(RetentionError.unavailableInThisBuild, set: env.set)
+        #expect(failure.code == .operationNotAllowed && !failure.code.retryable)
+        #expect(failure.message == ManualRetentionApplyAvailability.reason)
 
         #expect(env.resticArgvs.isEmpty, "no forget/prune subprocess may be spawned")
         #expect(env.indexEntries.isEmpty, "no run record may be manufactured")
@@ -47,6 +43,25 @@ struct ManualRetentionContainmentTests {
             env.repoStatus(env.primary)?.lastSyncedAt == Fixtures.t0,
             "pre-existing repository state is untouched"
         )
+    }
+
+    /// The other half of the containment: nothing a user can run hands out a
+    /// token, so there is none to replay against a later build either.
+    @Test("the shipped plan has no token and leaves no token store, although it would remove snapshots")
+    func planIssuesNoToken() async throws {
+        let harness = try ManualRetentionTests.Harness()
+        let plan = try await harness.engine().planRetention(harness.set)
+        #expect(plan.removeCount == 9)
+        #expect(plan.token == nil)
+        #expect(!FileManager.default.fileExists(atPath: harness.paths.previewTokensFile.path))
+
+        // Nor does a token from elsewhere open the shipped apply.
+        let token = try await harness.token()
+        harness.fake.clearCalls()
+        await #expect(throws: RetentionError.unavailableInThisBuild) {
+            try await harness.engine().applyRetention(harness.set, token: token)
+        }
+        #expect(harness.fake.calls.isEmpty && !harness.isSpent(token))
     }
 
     @Test("containment is a constant, not a configuration switch")
