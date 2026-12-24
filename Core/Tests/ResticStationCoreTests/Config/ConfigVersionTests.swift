@@ -398,6 +398,90 @@ import Musl
         #expect(try state.acknowledgeConfigMigration(forFileAt: nil)?.toVersion == 6)
     }
 
+    /// The banner says v5 to v7. By the time it is answered, another process
+    /// has written something else.
+    @Test func onlyTheWarningThatWasShownIsAcknowledged() throws {
+        let (store, paths, cleanup) = try makeStore(Self.future)
+        defer { cleanup() }
+        let state = StateStore(paths: paths)
+        try store.save(config(version: 5, named: "needs 7"))
+        func record(from: Int = 5, to: Int = 7, at seconds: TimeInterval = 0) -> ConfigMigrationRecord {
+            ConfigMigrationRecord(
+                fromVersion: from, toVersion: to, migratedAt: Date(timeIntervalSince1970: seconds),
+                process: "test", machineId: nil
+            )
+        }
+        try state.writeConfigMigration(record())
+        for (what, shown) in [
+            ("a later raise", record(at: 1)),
+            ("other hosts", record(from: 6)),
+            ("a newer version than the one shown", record(to: 6)),
+        ] {
+            #expect(try store.acknowledgeMigration(shown: shown) == nil, "\(what)")
+            #expect(state.readConfigMigration() == record(), "\(what)")
+        }
+
+        let date = Date(timeIntervalSince1970: 2)
+        #expect(try store.acknowledgeMigration(shown: record(), at: date)?.acknowledgedAt == date)
+        #expect(state.readConfigMigration()?.needsAcknowledgement == false)
+
+        // Written lower since it was shown: that asks nothing more of a host.
+        try state.writeConfigMigration(record(from: 4))
+        try store.save(config(version: 5))
+        #expect(try store.acknowledgeMigration(shown: record(from: 4))?.toVersion == 5)
+        #expect(state.readConfigMigration()?.toVersion == 5)
+    }
+
+    /// Without the lock, an acknowledgement could read the old record, wait
+    /// while a raise writes a new one, and put the old one back over it.
+    @Test func anAcknowledgementWaitsForWhoeverIsChangingTheConfig() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let state = StateStore(paths: paths)
+        try store.save(config(version: 5))
+        let record = ConfigMigrationRecord(
+            fromVersion: 4, toVersion: 5, migratedAt: Date(timeIntervalSince1970: 0), process: "test", machineId: nil
+        )
+        try state.writeConfigMigration(record)
+        let lock = FileLock(path: paths.configLockFile, trustedRoot: paths.root)
+        guard case .acquired = lock.acquire() else {
+            Issue.record("could not take the config lock")
+            return
+        }
+
+        let busy = ConfigStoreError.writeLockBusy(path: paths.configLockFile.path)
+        #expect(throws: busy) { try store.acknowledgeMigration() }
+        let clock = ContinuousClock()
+        let started = clock.now
+        #expect(throws: busy) { try store.acknowledgeMigration(waitingUpTo: .milliseconds(200)) }
+        #expect(clock.now - started >= .milliseconds(200), "it waits before it gives up")
+        #expect(state.readConfigMigration() == record)
+
+        lock.release()
+        #expect(try store.acknowledgeMigration()?.needsAcknowledgement == false)
+        // An unreadable config does not stop it.
+        try state.writeConfigMigration(record)
+        try Data("{".utf8).write(to: paths.configFile)
+        #expect(try store.acknowledgeMigration()?.toVersion == 5)
+    }
+
+    @Test func anUpgradeWithoutAUsableLockSaysWhy() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let old = try ConfigStore.makeEncoder().encode(config(version: 4))
+        try old.write(to: paths.configFile)
+        try? FileManager.default.removeItem(at: paths.configLockFile)
+        try FileManager.default.createDirectory(at: paths.configLockFile, withIntermediateDirectories: false)
+
+        do {
+            _ = try store.rewriteAtRequiredVersion()
+            Issue.record("expected the lock to be the reason")
+        } catch ConfigStoreError.writeLockUnusable {}
+        #expect(throws: ConfigStoreError.self) { try store.acknowledgeMigration() }
+        #expect(try Data(contentsOf: paths.configFile) == old)
+        #expect(try store.load().version == 4, "backups still read it")
+    }
+
     @Test func raisingAgainKeepsTheHostsAnUnacknowledgedWarningIsAbout() throws {
         let (store, paths, cleanup) = try makeStore(Self.future)
         defer { cleanup() }

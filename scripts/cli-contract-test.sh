@@ -675,6 +675,17 @@ NAMED_BACKUP="$(jq -r '.data.backupFile' "$OUT_FILE")"
 cmp -s "$NAMED_BACKUP" "$WORK/older-config.before" || fail "$NAMED_BACKUP does not hold the replaced file"
 [[ "$(cat "$UPGRADE_DIR/config.v$OLDER_SCHEMA.backup.json")" == "cut short" ]] \
     || fail "config upgrade overwrote an existing backup"
+# A lock that cannot be used is named, not left to warnings nobody printed.
+NOLOCK_DIR="$WORK/unusable-lock-fixture"
+cp -R "$FIXTURE" "$NOLOCK_DIR"
+cp "$WORK/older-config.before" "$NOLOCK_DIR/config.json"
+rm -f "$NOLOCK_DIR/locks/config.lock"
+mkdir -p "$NOLOCK_DIR/locks/config.lock"
+RESTIC_STATION_DATA_DIR="$NOLOCK_DIR" run_helper_split config upgrade --json
+expect_rc 1
+jq -e '.error.code == "internal_error" and (.error.message | contains("config.lock"))' "$OUT_FILE" >/dev/null \
+    || fail "config upgrade --json does not name the unusable lock: $(cat "$OUT_FILE")"
+cmp -s "$NOLOCK_DIR/config.json" "$WORK/older-config.before" || fail "config upgrade wrote without the lock"
 mark_cmd "config upgrade"
 
 RESTIC_STATION_DATA_DIR="$UPGRADE_DIR" run_helper_split status --json

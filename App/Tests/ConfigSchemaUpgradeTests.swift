@@ -173,6 +173,30 @@ struct ConfigSchemaUpgradeTests {
         #expect(acknowledged.toVersion == 5, "the version the banner named, not the stored one")
     }
 
+    @Test("a warning raised after the banner was drawn is not acknowledged with it")
+    func newerWarningIsNotAcknowledged() async throws {
+        let (paths, root) = try legacyPaths(version: 5)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = StateStore(paths: paths)
+        func raise(at seconds: TimeInterval) throws {
+            try state.writeConfigMigration(ConfigMigrationRecord(
+                fromVersion: 4, toVersion: 5, migratedAt: Date(timeIntervalSince1970: seconds),
+                process: "test", machineId: nil
+            ))
+        }
+        try raise(at: 0)
+        let model = AppModel(paths: paths)
+        #expect(model.unacknowledgedConfigMigration != nil)
+
+        try raise(at: 1)
+        model.acknowledgeConfigMigration()
+        #expect(state.readConfigMigration()?.needsAcknowledgement == true)
+        #expect(model.unacknowledgedConfigMigration?.migratedAt == Date(timeIntervalSince1970: 1))
+
+        model.acknowledgeConfigMigration()
+        #expect(state.readConfigMigration()?.needsAcknowledgement == false)
+    }
+
     @Test("the offer only exists for an older schema")
     func offerOnlyForOlderSchema() {
         #expect(SchemaUpgradeOffer(fileVersion: AppConfig.baselineVersion) == nil)

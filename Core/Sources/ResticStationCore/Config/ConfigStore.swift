@@ -481,6 +481,50 @@ public struct ConfigStore: Sendable {
         return result
     }
 
+    /// Clears the warning ``recordingRaise(from:to:install:)`` left, because
+    /// somebody says every host was upgraded.
+    ///
+    /// The file's version and the record are read, and the record written,
+    /// under one hold of the config lock. So a raise by another process is
+    /// either seen here or warns afterwards; it is never lost.
+    ///
+    /// - Parameters:
+    ///   - shown: the warning the operator answered. One that has since been
+    ///     replaced, or names a newer version, is left alone.
+    ///   - patience: how long to wait for another process to let go of the
+    ///     lock. None by default, for a caller that must not block.
+    /// - Returns: the acknowledged record, or `nil` when there was nothing to
+    ///   acknowledge.
+    /// - Throws: ``ConfigStoreError/writeLockBusy(path:)`` or
+    ///   ``ConfigStoreError/writeLockUnusable(_:)``, with nothing changed, or
+    ///   the failure to write the record.
+    @discardableResult
+    public func acknowledgeMigration(
+        shown: ConfigMigrationRecord? = nil,
+        waitingUpTo patience: Duration = .zero,
+        at date: Date = Date()
+    ) throws -> ConfigMigrationRecord? {
+        try paths.ensureDirectories()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: patience)
+        while true {
+            do {
+                return try withConfigWriteLock {
+                    // An unreadable config.json does not stop an
+                    // acknowledgement; the record is then taken as written.
+                    let onDisk = try? reconciliationSnapshot()
+                    return try StateStore(paths: paths).acknowledgeConfigMigration(
+                        forFileAt: onDisk.flatMap { $0.fingerprint == "absent" ? nil : $0.config.version },
+                        shown: shown,
+                        at: date
+                    )
+                }
+            } catch ConfigStoreError.writeLockBusy where clock.now < deadline {
+                usleep(20_000)
+            }
+        }
+    }
+
     private static func warn(_ message: String) {
         StandardStream.write(Data("restic-station: config migration: \(message)\n".utf8), to: .standardError)
     }
@@ -516,12 +560,17 @@ public struct ConfigStore: Sendable {
     ///   when nothing was written: the file already has that version, or it
     ///   is an older one whose migration could not be written, which is
     ///   reported on stderr as for any load.
+    /// - Throws: also when the lock cannot be used and the file needs writing.
     public func rewriteAtRequiredVersion() throws -> (fromVersion: Int, backup: URL)? {
         try withConfigReadLock { locked in
             if let migrated = try loadLocked(migrationAllowed: locked).replaced {
                 return (migrated.version, migrated.backup)
             }
             let onDisk = try reconciliationSnapshot()
+            if !locked, onDisk.config.version < AppConfig.baselineVersion {
+                // The load above did not try to migrate. This says why.
+                try withConfigWriteLock {}
+            }
             guard onDisk.config.version >= AppConfig.baselineVersion,
                   onDisk.config.version != asWritten(onDisk.config).version
             else { return nil }

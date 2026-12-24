@@ -270,7 +270,7 @@ never match on it. `details` is omitted entirely when empty.
 | `destination_not_found` | no | 1 | No such destination in that set. |
 | `destination_disabled_here` | no | 1 | The destination is switched off for this machine. |
 | `run_not_found` | no | 1 | No run record with that id. |
-| `set_busy` | **yes** | **2** | Another operation holds this set's lock. |
+| `set_busy` | **yes** | **2** | Another operation holds this set's lock, or another lock the request needs on this machine for a moment, such as the one around preview tokens. |
 | `repository_offline` | **yes** | **3** | The destination did not answer — an unplugged drive, a sleeping NAS. Expected, not a fault. |
 | `repository_locked` | **yes** | 1 | restic exit 11: another restic process holds the repository lock. |
 | `repository_not_initialized` | no | 1 | restic exit 10: nothing is initialized at that location. |
@@ -282,7 +282,7 @@ never match on it. `details` is omitted entirely when empty.
 | `restic_not_found` | no | 1 | No restic binary anywhere that was searched. |
 | `restic_unsupported` | no | 1 | A restic was found and ran, but is below the minimum or is not restic. |
 | `restic_failed` | no | 1 | restic ran and failed. |
-| `operation_timed_out` | **yes** | 1 | The operation exceeded the caller's timeout and was told to stop; restic never reported. A child that survives the stop sequence is abandoned rather than waited out, so the helper does not hang — see `architecture.md` §DI, and #114's process-group half for reaping. A stalled network or a spinning-up remote clears on its own. Also `config upgrade` when `config.json` still needs the upgrade because another process held its lock for a minute, or replaced the file during the rewrite. |
+| `operation_timed_out` | **yes** | 1 | The operation exceeded the caller's timeout and was told to stop; restic never reported. A child that survives the stop sequence is abandoned rather than waited out, so the helper does not hang — see `architecture.md` §DI, and #114's process-group half for reaping. A stalled network or a spinning-up remote clears on its own. Also `config upgrade` when `config.json` still needs the upgrade because another process held its lock for a minute, or replaced the file during the rewrite, and `config acknowledge-migration` when that lock stayed taken for 10 seconds. |
 | `preview_expired` | no | 1 | A destructive preview token has expired. Run a fresh preview; the old token can never be applied. |
 | `preview_required` | no | 1 | `retention apply` was given a token that does not authorize it: unknown, another operation's, or for another machine or set. *Not emitted while contained* (§Manual retention), like the next three. |
 | `preview_stale` | no | 1 | Something the retention plan depended on changed. Nothing was removed and the token is spent. |
@@ -678,8 +678,10 @@ until manual retention gained its tokens (#82). They are defined above, and
 `ResticRunner` gained a metadata-based pre-flight that detects it without
 reading restic's stderr; it is defined above.
 
-Four codes not in that list are defined: `secret_rejected`,
-`secret_not_configured` and `secret_store_unusable` (see §`retryable`)
+Seven codes not in that list are defined: `secret_rejected`,
+`secret_not_configured` and `secret_store_unusable` (see §`retryable`);
+`operation_timed_out`; `operation_completed_audit_failed` and
+`retention_partially_applied`, for destructive work that did not end cleanly;
 and `run_not_found`
 (`runs show <unknown-id>` is a real failure of a `--json` command and had no
 code at all).

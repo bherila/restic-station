@@ -874,12 +874,16 @@ struct ConfigAcknowledgeMigration: AsyncParsableCommand, JSONRenderable {
 
     func run() async throws {
         let context = ConfigCLIContext.make()
-        // An unreadable config.json does not stop an acknowledgement; the
-        // record is then taken as it was written.
-        let version = (try? context.configStore.inspect())?.onDiskVersion
         let record: ConfigMigrationRecord?
         do {
-            record = try context.stateStore.acknowledgeConfigMigration(forFileAt: version)
+            record = try context.configStore.acknowledgeMigration(waitingUpTo: .seconds(10))
+        } catch ConfigStoreError.writeLockBusy {
+            throw CLIFailure(
+                code: .operationTimedOut,
+                message: "Another process is changing config.json, so nothing was acknowledged. Try again."
+            )
+        } catch let error as ConfigStoreError {
+            throw CLIFailure.stateUnreadable("Nothing was acknowledged: \(error)")
         } catch {
             throw CLIFailure.stateUnreadable(
                 "could not write \(context.paths.configMigrationFile.path): \(error)"
