@@ -45,6 +45,12 @@ struct JSONModeDetectionTests {
             "purge", "apply", "--set", "00000000-0000-0000-0000-000000000001",
             "--preview-token-stdin", "--json",
         ],
+        ["retention", "preview", "--set", "00000000-0000-0000-0000-000000000001", "--json"],
+        ["retention", "plan", "--set", "00000000-0000-0000-0000-000000000001", "--json"],
+        [
+            "retention", "apply", "--set", "00000000-0000-0000-0000-000000000001",
+            "--preview-token-stdin", "--json",
+        ],
         ["secret", "list", "--json"],
         ["cli", "status", "--json"],
         ["fda-check", "--json"],

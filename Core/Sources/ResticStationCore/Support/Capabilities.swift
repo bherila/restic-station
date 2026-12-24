@@ -43,12 +43,17 @@ public struct CommandCapability: Sendable, Equatable {
     public let safetyClass: CommandSafetyClass
     /// Built only into the Linux helper (`timer …`).
     public let linuxOnly: Bool
+    /// Refuses in this build, whatever it is given.
+    public let contained: Bool
 
-    init(_ name: String, json: Bool, _ safetyClass: CommandSafetyClass, linuxOnly: Bool = false) {
+    init(
+        _ name: String, json: Bool, _ safetyClass: CommandSafetyClass, linuxOnly: Bool = false, contained: Bool = false
+    ) {
         self.name = name
         self.json = json
         self.safetyClass = safetyClass
         self.linuxOnly = linuxOnly
+        self.contained = contained
     }
 }
 
@@ -71,7 +76,7 @@ public enum CommandRegistry {
         CommandCapability("secret list", json: true, .readOnly),
         CommandCapability("cli status", json: true, .readOnly),
         CommandCapability("timer status", json: false, .readOnly, linuxOnly: true),
-        // Bookkeeping. The three repository previews read secrets, and the
+        // Bookkeeping. The repository previews read secrets, and the
         // secret pre-flight creates, updates or clears
         // `state/secret-attention-<destId>.json` (a refusal seen only at
         // restic's launch can also mark repo-status), so they are not
@@ -79,6 +84,7 @@ public enum CommandRegistry {
         CommandCapability("backup dry-run", json: true, .localStateWrite),
         CommandCapability("snapshots list", json: true, .localStateWrite),
         CommandCapability("retention preview", json: true, .localStateWrite),
+        CommandCapability("retention plan", json: true, .localStateWrite),
         CommandCapability("probe-repo", json: true, .localStateWrite),
         CommandCapability("fda-check", json: true, .localStateWrite),
         CommandCapability("purge preview", json: true, .localStateWrite),
@@ -110,6 +116,9 @@ public enum CommandRegistry {
         CommandCapability("tick", json: false, .destructive),
         CommandCapability("run-set", json: false, .destructive),
         CommandCapability("purge apply", json: true, .destructive),
+        CommandCapability(
+            "retention apply", json: true, .destructive, contained: !ManualRetentionApplyAvailability.isEnabled
+        ),
         CommandCapability("maintenance prune", json: true, .destructive),
     ]
 
@@ -349,13 +358,20 @@ public struct CapabilityDocument: Sendable, Encodable {
         }
 
         let commands = CommandRegistry.commands.map { command -> Command in
-            let unavailable = command.linuxOnly && isMacOS
+            let reason: String?
+            if command.contained {
+                reason = CLIFailure.bounded(ManualRetentionApplyAvailability.reason)
+            } else if command.linuxOnly && isMacOS {
+                reason = "Linux only: on macOS the app registers the scheduler"
+            } else {
+                reason = nil
+            }
             return Command(
                 name: command.name,
                 json: command.json,
                 safetyClass: command.safetyClass,
-                available: !unavailable,
-                reason: unavailable ? "Linux only: on macOS the app registers the scheduler" : nil
+                available: reason == nil,
+                reason: reason
             )
         }
 

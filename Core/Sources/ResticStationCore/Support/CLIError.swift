@@ -21,13 +21,12 @@ import Foundation
 /// **Adding a case is additive** and does *not* bump
 /// ``CLIErrorEnvelope/schemaVersion``: clients are required to treat an
 /// unrecognised code as a failure of unknown class rather than crash on it.
-/// That is what lets #82/#88 add the `preview_*` family later without a
+/// That is what let #82 add the retention `preview_*` codes without a
 /// version break.
 ///
-/// Deliberately absent, each for a reason recorded in `docs/cli-json.md`:
+/// Deliberately absent, for a reason recorded in `docs/cli-json.md`:
 /// `config_missing` (a missing `config.json` is an empty config, not an
-/// error — see ``ConfigStore/load()``), the `preview_*` family (the
-/// mechanism lands with #82/#88).
+/// error — see ``ConfigStore/load()``).
 public enum CLIErrorCode: String, Sendable, Codable, CaseIterable, Equatable {
 
     // ── The request could not be understood ───────────────────────────────
@@ -155,6 +154,20 @@ public enum CLIErrorCode: String, Sendable, Codable, CaseIterable, Equatable {
     /// A destructive-preview capability passed its bounded lifetime. A new
     /// read-only preview is required before anything can be changed.
     case previewExpired = "preview_expired"
+    /// `retention apply` was not given a token that authorizes it: unknown,
+    /// another operation's, or issued for another machine or set. Purge
+    /// answers all of its refusals with one opaque code instead; retention
+    /// names them because #82 asks for it, and guessing a 256-bit value is
+    /// not practical.
+    case previewRequired = "preview_required"
+    /// Something the retention plan depended on changed: a snapshot, a
+    /// repository, the configuration, the policy, a credential or restic.
+    case previewStale = "preview_stale"
+    /// The retention token was used, or invalidated by a mismatch.
+    case previewAlreadyUsed = "preview_already_used"
+    /// Manual retention removed something, or may have, and did not finish.
+    /// `details` says which destinations are done and which were not tried.
+    case retentionPartiallyApplied = "retention_partially_applied"
 
     // ── Refused on purpose ────────────────────────────────────────────────
 
@@ -200,7 +213,8 @@ extension CLIErrorCode {
              .secretNotConfigured, .secretStoreUnusable,
              .repositoryNotInitialized, .cloudRepositoryNotHydrated,
              .resticNotFound, .resticUnsupported,
-             .resticFailed, .operationTimedOut, .previewExpired, .operationNotAllowed,
+             .resticFailed, .operationTimedOut, .previewExpired, .previewRequired, .previewStale,
+             .previewAlreadyUsed, .retentionPartiallyApplied, .operationNotAllowed,
              .operationCompletedAuditFailed, .internalError:
             return .error
         }
@@ -223,7 +237,8 @@ extension CLIErrorCode {
              .destinationNotFound, .destinationDisabledHere, .runNotFound,
              .secretRejected, .secretNotConfigured, .secretStoreUnusable,
              .repositoryNotInitialized, .cloudRepositoryNotHydrated, .resticNotFound,
-             .resticUnsupported, .resticFailed, .previewExpired, .operationNotAllowed,
+             .resticUnsupported, .resticFailed, .previewExpired, .previewRequired, .previewStale,
+             .previewAlreadyUsed, .retentionPartiallyApplied, .operationNotAllowed,
              .operationCompletedAuditFailed, .internalError:
             return false
         case .operationTimedOut:
@@ -268,6 +283,13 @@ public struct CLIErrorDetails: Encodable, Equatable, Sendable {
     /// A run id or log path the caller may fetch for the full story. Only
     /// set when it is both safe to publish and useful.
     public var diagnosticReference: String?
+    /// For an unfinished `retention apply` that changed something: the destinations that
+    /// finished, with their planned snapshots removed and the space reclaimed.
+    /// `destinationId` is the one that stopped the request; its snapshots may
+    /// be gone too.
+    public var completedDestinationIds: [UUID]?
+    /// And the ones it never reached.
+    public var unattemptedDestinationIds: [UUID]?
 
     public init(
         setId: UUID? = nil,
@@ -278,7 +300,9 @@ public struct CLIErrorDetails: Encodable, Equatable, Sendable {
         resticCategory: ResticErrorCategory? = nil,
         versionFound: String? = nil,
         versionSupported: String? = nil,
-        diagnosticReference: String? = nil
+        diagnosticReference: String? = nil,
+        completedDestinationIds: [UUID]? = nil,
+        unattemptedDestinationIds: [UUID]? = nil
     ) {
         self.setId = setId
         self.destinationId = destinationId
@@ -289,6 +313,8 @@ public struct CLIErrorDetails: Encodable, Equatable, Sendable {
         self.versionFound = versionFound
         self.versionSupported = versionSupported
         self.diagnosticReference = diagnosticReference
+        self.completedDestinationIds = completedDestinationIds
+        self.unattemptedDestinationIds = unattemptedDestinationIds
     }
 
     /// `true` when nothing is set, so the envelope can omit `details`
@@ -320,6 +346,7 @@ public struct CLIErrorDetails: Encodable, Equatable, Sendable {
         case setId, destinationId, runId, machineId
         case resticExitCode, resticCategory
         case versionFound, versionSupported, diagnosticReference
+        case completedDestinationIds, unattemptedDestinationIds
     }
 
     // `encodeIfPresent` throughout — see the omission note above.
@@ -341,6 +368,8 @@ public struct CLIErrorDetails: Encodable, Equatable, Sendable {
         try container.encodeIfPresent(Self.boundedValue(versionFound), forKey: .versionFound)
         try container.encodeIfPresent(Self.boundedValue(versionSupported), forKey: .versionSupported)
         try container.encodeIfPresent(Self.boundedValue(diagnosticReference), forKey: .diagnosticReference)
+        try container.encodeIfPresent(completedDestinationIds, forKey: .completedDestinationIds)
+        try container.encodeIfPresent(unattemptedDestinationIds, forKey: .unattemptedDestinationIds)
     }
 }
 
@@ -782,6 +811,156 @@ extension CLIFailure {
             ),
             details: failure.details
         )
+    }
+
+    /// Error mapping for `retention plan` and for a `retention apply` that
+    /// stopped before it spent its token (#82). Nothing was removed.
+    public static func classifyRetention(_ error: any Error, set: BackupSet) -> CLIFailure {
+        guard let retentionError = error as? RetentionError else { return classify(error) }
+        let details = CLIErrorDetails(setId: set.id)
+        let newPlan = "Nothing was removed. Run retention plan again."
+        switch retentionError {
+        case .unavailableInThisBuild:
+            return CLIFailure(
+                code: .operationNotAllowed, message: ManualRetentionApplyAvailability.reason, details: details
+            )
+        case .noRetentionPolicy:
+            return CLIFailure(
+                code: .operationNotAllowed,
+                message: "This backup set has no retention policy with a keep rule, so there is nothing to apply.",
+                details: details
+            )
+        case .noPrimary:
+            return CLIFailure(
+                code: .configInvalid, message: "This backup set has no primary destination.", details: details
+            )
+        case .busy:
+            return CLIFailure(
+                code: .setBusy,
+                message: "Another operation is using this backup set or removing data on this machine. "
+                    + "Nothing was removed.",
+                details: details
+            )
+        case .lockUnusable(let detail):
+            return classifyRepositoryQuery(RepositoryQueryError.lockUnusable(detail), setId: set.id)
+        case .resticUnavailable:
+            return CLIFailure(
+                code: .resticNotFound,
+                message: "The restic executable could not be identified, so nothing was removed. "
+                    + "Restore the configured restic binary and try again.",
+                details: details
+            )
+        case .previewRequired:
+            return CLIFailure(
+                code: .previewRequired,
+                message: "This is not a retention plan token for this backup set on this machine. \(newPlan)",
+                details: details
+            )
+        case .previewExpired:
+            return CLIFailure(
+                code: .previewExpired, message: "The retention plan has expired. \(newPlan)", details: details
+            )
+        case .previewAlreadyUsed:
+            return CLIFailure(
+                code: .previewAlreadyUsed,
+                message: "This retention plan was already used, or no longer matched when it was tried. "
+                    + "Run retention plan again.",
+                details: details
+            )
+        case .previewStale(let destinationId, let reason):
+            return CLIFailure(
+                code: .previewStale,
+                message: "The retention plan is out of date: \(sentence(reason)) \(newPlan)",
+                details: CLIErrorDetails(setId: set.id, destinationId: destinationId)
+            )
+        case .tokenStoreUnusable(let detail):
+            return CLIFailure(
+                code: .internalError,
+                message: "The confirmation store could not be used: \(sentence(detail)) Nothing was removed.",
+                details: details
+            )
+        case .query(let queryError):
+            let failure = classifyRepositoryQuery(queryError, setId: set.id)
+            guard let failed = set.destinations.first(where: { $0.id == queryError.destinationId }) else {
+                return failure
+            }
+            return CLIFailure(
+                code: failure.code,
+                message: "Nothing was removed. The problem is with \(failed.isPrimary ? "the primary, " : "")"
+                    + "\"\(failed.label)\": \(failure.message)",
+                details: failure.details
+            )
+        case .refused(let destinationId, let reason):
+            return CLIFailure(
+                code: .operationNotAllowed,
+                message: "Nothing was removed. \(reason)",
+                details: CLIErrorDetails(setId: set.id, destinationId: destinationId)
+            )
+        case .auditBlocked(let reason, let runId):
+            return CLIFailure(
+                code: .operationCompletedAuditFailed,
+                message: "Nothing was removed. An earlier destructive operation has incomplete audit evidence: "
+                    + "\(sentence(reason)) Inspect the repositories and reconcile run history before retrying.",
+                details: CLIErrorDetails(setId: set.id, runId: runId)
+            )
+        case .historyUnusable(let reason):
+            return CLIFailure(
+                code: .internalError,
+                message: "Nothing was removed. Run history could not be used: \(sentence(reason)) "
+                    + "Check the permissions on the Restic Station data directory.",
+                details: details
+            )
+        }
+    }
+
+    /// Error mapping for a `retention apply` that spent its token, or `nil`
+    /// when it finished. `unknown` counts as changed: the caller must assume
+    /// it, and so must this.
+    ///
+    /// None of these is retryable, whatever stopped the request: the token is
+    /// spent, so the identical request can only be refused.
+    public static func classifyRetention(_ report: RetentionApplyReport, set: BackupSet) -> CLIFailure? {
+        guard let stopped = report.stoppedAt else { return nil }
+        let label = set.destinations.first { $0.id == stopped.destinationId }?.label ?? "a destination"
+        // An applied destination whose run record could not be finished is the
+        // one that stopped the request, so it is not a completed one.
+        let completed = report.destinations.filter { $0.outcome == .applied && $0.finished }.map(\.destinationId)
+        let unattempted = report.destinations.filter { $0.outcome == .notAttempted }.map(\.destinationId)
+        let changed = report.destinations.contains(where: \.mayHaveChanged)
+        let code: CLIErrorCode
+        switch stopped.failure {
+        case .auditIncomplete:
+            code = .operationCompletedAuditFailed
+        case .planChanged, .historyUnusable, .failed, nil:
+            if changed {
+                code = .retentionPartiallyApplied
+            } else if stopped.failure == .planChanged {
+                code = .previewStale
+            } else if stopped.failure == .historyUnusable {
+                code = .internalError
+            } else {
+                code = .resticFailed
+            }
+        }
+        let state = changed
+            ? "Retention did not finish: \(completed.count) of \(report.destinations.count) destinations are done, "
+                + "\(unattempted.count) were not attempted."
+            : "Retention did not run and nothing was removed."
+        return CLIFailure(
+            code: code,
+            message: "\(state) Stopped at \"\(label)\": \(sentence(stopped.message ?? "no reason was recorded")) "
+                + "This plan is spent.",
+            details: CLIErrorDetails(
+                setId: set.id, destinationId: stopped.destinationId, runId: stopped.runId,
+                completedDestinationIds: changed ? completed : nil,
+                unattemptedDestinationIds: changed ? unattempted : nil
+            )
+        )
+    }
+
+    /// `text` ending in exactly one full stop.
+    private static func sentence(_ text: String) -> String {
+        text.trimmingCharacters(in: CharacterSet(charactersIn: ". \n")) + "."
     }
 
     public static func invalidArguments(_ message: String) -> CLIFailure {

@@ -60,6 +60,20 @@ private let representative: [CLIErrorCode: CLIFailure] = [
     .resticFailed: .classify(exitClass: .fatal(stderrSummary: "repository is damaged")),
     .operationTimedOut: .classify(ResticRunnerError.timedOut),
     .previewExpired: .classifyPurgeOperation(PurgeApplyError.token(.expired), setId: setId),
+    .previewRequired: .classifyRetention(RetentionError.previewRequired, set: retentionSet),
+    .previewStale: .classifyRetention(
+        RetentionError.previewStale(destinationId: destId, reason: "the retention policy changed"), set: retentionSet
+    ),
+    .previewAlreadyUsed: .classifyRetention(RetentionError.previewAlreadyUsed, set: retentionSet),
+    .retentionPartiallyApplied: CLIFailure.classifyRetention(
+        RetentionApplyReport(groupId: "run-1", destinations: [
+            RetentionApplyReport.Entry(
+                destinationId: destId, isPrimary: true, outcome: .partiallyRemoved, plannedRemoveCount: 3,
+                removedCount: 1, runId: "run-1", failure: .failed, message: "Only 1 of the 3 were removed."
+            ),
+        ]),
+        set: retentionSet
+    )!,
     .operationCompletedAuditFailed: .classifyPurgeOperation(
         PurgeApplyError.infrastructureFailure(
             reason: "operation_completed_audit_failed — terminal audit persistence failed",
@@ -82,6 +96,11 @@ private let representative: [CLIErrorCode: CLIFailure] = [
         message: "Refusing to forget with an empty retention policy."
     ),
 ]
+
+private let retentionSet = BackupSet(
+    id: setId, name: "Data", sources: ["/data"], schedule: .daily(hour: 2, minute: 30),
+    destinations: [Destination(id: destId, label: "Main", repoURL: "/repo", isPrimary: true)]
+)
 
 @Suite("CLI error contract")
 struct CLIErrorContractTests {
@@ -122,10 +141,14 @@ struct CLIErrorContractTests {
         #expect(CLIErrorCode.resticFailed.rawValue == "restic_failed")
         #expect(CLIErrorCode.operationTimedOut.rawValue == "operation_timed_out")
         #expect(CLIErrorCode.previewExpired.rawValue == "preview_expired")
+        #expect(CLIErrorCode.previewRequired.rawValue == "preview_required")
+        #expect(CLIErrorCode.previewStale.rawValue == "preview_stale")
+        #expect(CLIErrorCode.previewAlreadyUsed.rawValue == "preview_already_used")
+        #expect(CLIErrorCode.retentionPartiallyApplied.rawValue == "retention_partially_applied")
         #expect(CLIErrorCode.operationNotAllowed.rawValue == "operation_not_allowed")
         #expect(CLIErrorCode.operationCompletedAuditFailed.rawValue == "operation_completed_audit_failed")
         #expect(CLIErrorCode.internalError.rawValue == "internal_error")
-        #expect(CLIErrorCode.allCases.count == 24)
+        #expect(CLIErrorCode.allCases.count == 28)
     }
 
     @Test("only busy and offline leave exit 1 — the coarse shell contract is unchanged")
@@ -164,6 +187,38 @@ struct CLIErrorContractTests {
         let missing = CLIFailure.classify(SecretStoreError.itemNotFound)
         #expect(missing.code == .secretNotConfigured)
         #expect(!missing.retryable)
+    }
+
+    /// Every refusal before the deletion says that nothing was removed, and
+    /// none of them invites a caller to repeat a request that cannot work.
+    @Test("a retention refusal maps to its own code and says nothing was removed")
+    func retentionClassification() {
+        let cases: [(RetentionError, CLIErrorCode)] = [
+            (.unavailableInThisBuild, .operationNotAllowed),
+            (.noRetentionPolicy, .operationNotAllowed),
+            (.noPrimary, .configInvalid),
+            (.busy, .setBusy),
+            (.lockUnusable("x"), .internalError),
+            (.resticUnavailable, .resticNotFound),
+            (.previewRequired, .previewRequired),
+            (.previewExpired, .previewExpired),
+            (.previewAlreadyUsed, .previewAlreadyUsed),
+            (.previewStale(destinationId: destId, reason: "x"), .previewStale),
+            (.tokenStoreUnusable("x"), .internalError),
+            (.query(.offline(destinationId: destId, reason: "x")), .repositoryOffline),
+            (.refused(destinationId: destId, reason: "x"), .operationNotAllowed),
+            (.auditBlocked(reason: "x", runId: "run-1"), .operationCompletedAuditFailed),
+            (.historyUnusable("x"), .internalError),
+        ]
+        for (error, code) in cases {
+            let failure = CLIFailure.classifyRetention(error, set: retentionSet)
+            #expect(failure.code == code, "\(error)")
+            #expect(failure.details.setId == setId)
+            #expect(failure.retryable == [.setBusy, .repositoryOffline].contains(code))
+        }
+        for error in [RetentionError.previewRequired, .previewExpired, .refused(destinationId: nil, reason: "x"), .busy] {
+            #expect(CLIFailure.classifyRetention(error, set: retentionSet).message.contains("Nothing was removed."))
+        }
     }
 
     @Test("purge token refusals use safe, actionable envelope codes")
@@ -639,7 +694,9 @@ struct CLIErrorEnvelopeTests {
             resticCategory: .terminal,
             versionFound: "0.16.4",
             versionSupported: "0.17.0",
-            diagnosticReference: "runs/run-1/log.txt"
+            diagnosticReference: "runs/run-1/log.txt",
+            completedDestinationIds: [destId],
+            unattemptedDestinationIds: [destId]
         )
         let data = try ConfigStore.makeEncoder().encode(full)
         let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -648,6 +705,7 @@ struct CLIErrorEnvelopeTests {
                 "setId", "destinationId", "runId", "machineId",
                 "resticExitCode", "resticCategory",
                 "versionFound", "versionSupported", "diagnosticReference",
+                "completedDestinationIds", "unattemptedDestinationIds",
             ]
         )
     }

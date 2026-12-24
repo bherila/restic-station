@@ -125,6 +125,20 @@ import Testing
     #expect(names == ["preview", "apply"])
 }
 
+@Test func retentionExposesPreviewPlanAndTokenGatedApply() throws {
+    let names: [String?] = Retention.configuration.subcommands.map { subcommand in
+        subcommand.configuration.commandName
+    }
+    #expect(names == ["preview", "plan", "apply"])
+    let argv = ["retention", "apply", "--set", UUID().uuidString]
+    let parsed = try #require(HelperMain.parseAsRoot(argv + ["--preview-token-stdin"]) as? RetentionApplyCommand)
+    #expect(parsed.previewTokenStdin)
+    // There is no way past the token, and no way to hand it over in argv.
+    for extra in ["--force", "--yes", "--keep-last=1", "--preview-token=x", "x"] {
+        #expect(throws: (any Error).self) { try HelperMain.parseAsRoot(argv + [extra]) }
+    }
+}
+
 @Test func maintenanceExposesStandalonePrune() {
     let names: [String?] = Maintenance.configuration.subcommands.map { subcommand in
         subcommand.configuration.commandName

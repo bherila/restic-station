@@ -90,6 +90,7 @@ public struct Reachability: Sendable {
     func classifiedProbe(
         _ dest: Destination,
         destinationSecretEnv: [String: String]? = nil,
+        resticPathOverride: String? = nil,
         expectedExecutableIdentity: String? = nil
     ) async -> ClassifiedProbe {
         if dest.kind == .localPath {
@@ -101,6 +102,7 @@ public struct Reachability: Sendable {
         return await probeRemote(
             dest,
             destinationSecretEnv: destinationSecretEnv,
+            resticPathOverride: resticPathOverride,
             expectedExecutableIdentity: expectedExecutableIdentity
         )
     }
@@ -150,6 +152,7 @@ public struct Reachability: Sendable {
     private func probeRemote(
         _ dest: Destination,
         destinationSecretEnv: [String: String]?,
+        resticPathOverride: String?,
         expectedExecutableIdentity: String?
     ) async -> ClassifiedProbe {
         do {
@@ -158,6 +161,7 @@ public struct Reachability: Sendable {
                 for: ResticInvocation(
                     destination: dest,
                     destinationSecretEnv: destinationSecretEnv,
+                    resticPathOverride: resticPathOverride,
                     expectedExecutableIdentity: expectedExecutableIdentity
                 ),
                 timeout: Self.probeTimeout

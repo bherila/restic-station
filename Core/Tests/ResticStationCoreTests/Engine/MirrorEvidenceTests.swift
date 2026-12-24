@@ -901,106 +901,7 @@ struct MirrorEvidenceTests {
         Self.expectNothingPruned(env)
     }
 
-    // MARK: - Contained manual retention
-
-    private static func forget(_ destination: Destination) -> [FakeProcessRunner.Expectation] {
-        T.resticCall(T.forgetArgv(destination.repoURL), dest: destination.id)
-    }
-
-    @Test("retention: every mirror is judged first, eligible mirrors go before the primary, a stale one is left out")
-    func retentionOrder() async throws {
-        let env = T.makeEnv(script: [])
-        defer { env.cleanUp() }
-        let (stale, fresh) = (env.secondaries[0], env.secondaries[1])
-        // Recorded times that say the opposite of the truth.
-        try env.stateStore.updateRepoStatus(destId: env.primary.id) { $0.lastSyncedAt = T.t0 }
-        try env.stateStore.updateRepoStatus(destId: stale.id) { $0.lastSyncedAt = T.t0.addingTimeInterval(60) }
-        let freshProof = try Self.proof(
-            primary: env.primary, mirror: fresh, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
-        )
-        env.fake.script = try Self.proof(
-            primary: env.primary, mirror: stale, primaryListing: Self.two, mirrorListing: Self.mirrorOfOne
-        ) + freshProof + freshProof + Self.forget(fresh) + Self.forget(env.primary)
-
-        let outcome = await env.engine.runPruneUnchecked(env.set)
-
-        #expect(outcome == .completed(.success))
-        #expect(env.fake.script.isEmpty)
-        #expect(env.resticArgvs.filter(Self.isDestructive) == [
-            [T.resticPath] + T.forgetArgv(fresh.repoURL),
-            [T.resticPath] + T.forgetArgv(env.primary.repoURL),
-        ])
-        let prunes = env.entries(kind: .prune)
-        #expect(prunes.map(\.destId) == [fresh.id, env.primary.id])
-        #expect(prunes.allSatisfy { $0.groupId == prunes[0].runId && $0.trigger == .manual })
-        #expect(env.stateStore.readCurrentRun(setId: T.setId) == nil, "live progress is cleared afterwards")
-    }
-
-    @Test("retention: an empty or unreadable primary refuses everything, the primary included", arguments: [true, false])
-    func retentionNeedsAReadablePrimary(empty: Bool) async throws {
-        let env = T.makeEnv(script: [])
-        defer { env.cleanUp() }
-        env.fake.script = empty
-            ? try Self.proof(
-                primary: env.primary, mirror: env.secondaries[0], primaryListing: "[]", mirrorListing: "[]"
-            )
-            : T.resticCall(["-r", env.primary.repoURL, "cat", "config"], dest: T.primaryId, exitCode: 1)
-
-        let outcome = await env.engine.runPruneUnchecked(env.set)
-
-        guard case .operationNotAllowed(let reason) = outcome else {
-            Issue.record("expected a refusal, got \(outcome)")
-            return
-        }
-        #expect(!reason.isEmpty)
-        Self.expectNothingPruned(env)
-    }
-
-    @Test("retention: an empty or unreadable primary refuses with every mirror offline too", arguments: [true, false])
-    func retentionNeedsAReadablePrimaryWithoutMirrors(empty: Bool) async throws {
-        let env = T.makeEnv(script: [], reachableSecondaries: [false, false])
-        defer { env.cleanUp() }
-        env.fake.script = empty
-            ? try Self.reads(env.primary, repositoryId: T.repositoryId, listing: "[]")
-            : T.resticCall(["-r", env.primary.repoURL, "cat", "config"], dest: T.primaryId, exitCode: 1)
-
-        let outcome = await env.engine.runPruneUnchecked(env.set)
-
-        guard case .operationNotAllowed = outcome else {
-            Issue.record("expected a refusal, got \(outcome)")
-            return
-        }
-        #expect(env.fake.script.isEmpty)
-        Self.expectNothingPruned(env)
-
-        // Readable and not empty: the primary's own retention still runs.
-        env.fake.script = try Self.reads(env.primary, repositoryId: T.repositoryId, listing: Self.one)
-            + Self.forget(env.primary)
-        #expect(await env.engine.runPruneUnchecked(env.set) == .completed(.success))
-        #expect(env.fake.script.isEmpty)
-    }
-
-    @Test("retention: a mirror that falls behind after the check stops the request before the primary")
-    func retentionReprovesAtThePointOfUse() async throws {
-        let env = T.makeEnv(script: [])
-        defer { env.cleanUp() }
-        let (first, second) = (env.secondaries[0], env.secondaries[1])
-        func proof(_ mirror: Destination, _ primaryListing: String) throws -> [FakeProcessRunner.Expectation] {
-            try Self.proof(
-                primary: env.primary, mirror: mirror, primaryListing: primaryListing, mirrorListing: Self.mirrorOfOne
-            )
-        }
-        // Another machine backs up to the primary during the first prune.
-        env.fake.script = try proof(first, Self.one) + proof(second, Self.one)
-            + proof(first, Self.one) + Self.forget(first)
-            + proof(second, Self.two)
-
-        let outcome = await env.engine.runPruneUnchecked(env.set)
-
-        #expect(outcome == .completed(.warning))
-        #expect(env.fake.script.isEmpty)
-        #expect(env.resticArgvs.filter(Self.isDestructive) == [[T.resticPath] + T.forgetArgv(first.repoURL)])
-    }
+    // MARK: - After retention
 
     /// Mirrors go first, so a request that dies before the primary leaves
     /// the primary holding what the mirror already dropped. The next check
@@ -1010,15 +911,7 @@ struct MirrorEvidenceTests {
         let env = T.makeEnv(script: [], reachableSecondaries: [true])
         defer { env.cleanUp() }
         let mirror = env.secondaries[0]
-        let proof = try Self.proof(
-            primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfTwo
-        )
-        // The mirror's forget drops content 1; the primary's then fails.
-        env.fake.script = proof + proof + Self.forget(mirror)
-            + T.resticCall(T.forgetArgv(env.primary.repoURL), dest: T.primaryId, exitCode: 1)
-        #expect(await env.engine.runPruneUnchecked(env.set) == .completed(.failed))
-        #expect(env.fake.script.isEmpty)
-
+        // The mirror's forget dropped content 1; the primary's never ran.
         let mirrorAfter = Self.listing([Self.snapshot(id: 12, content: 2, original: 2)])
         env.fake.script = try Self.proof(
             primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: mirrorAfter

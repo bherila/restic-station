@@ -175,8 +175,12 @@ public struct ResticCommand: Equatable, Sendable {
     /// `snapshots --json` leaves out a snapshot file it cannot read, says so
     /// only on stderr, and still exits 0 (before 0.20, which fails instead).
     /// Comparing the two is how a caller that needs *all* of them can tell.
-    public static func listSnapshotIDs(repo: String) -> ResticCommand {
-        ResticCommand(argv: ["-r", repo, "list", "snapshots"], repoURL: repo)
+    ///
+    /// - Parameter noLock: adds `--no-lock`, which still answers when a
+    ///   killed restic left an exclusive lock behind. Only for reporting what
+    ///   a finished command did, never for deciding what may be deleted.
+    public static func listSnapshotIDs(repo: String, noLock: Bool = false) -> ResticCommand {
+        ResticCommand(argv: ["-r", repo, "list", "snapshots"] + (noLock ? ["--no-lock"] : []), repoURL: repo)
     }
 
     /// `restic -r <repo> rewrite [--forget] [--dry-run] [--exclude <pat>]... <snapshotID>...`
@@ -262,15 +266,21 @@ public struct ResticCommand: Equatable, Sendable {
 
     /// `restic -r <repo> forget --json [--keep-*]... [--prune] [--dry-run]`
     ///
-    /// The only destructive command. **Precondition-fails on an empty
-    /// policy** (restic-cli.md §forget: "refuse to run with an empty
-    /// policy") — a programming error, and the second half of the double
-    /// guard the engine implements (T09).
+    /// What scheduled retention runs, and with `dryRun` what every preview
+    /// runs. **Precondition-fails on an empty policy** (restic-cli.md
+    /// §forget: "refuse to run with an empty policy") — a programming error,
+    /// and the second half of the double guard the engine implements (T09).
+    /// Manual retention deletes with ``forgetSnapshots(repo:snapshotIDs:)``.
+    ///
+    /// - Parameter ignoresCache: adds `--no-cache`, so that restic reads
+    ///   every snapshot file from the repository. Its cache hides one that
+    ///   has been damaged there since.
     public static func forget(
         repo: String,
         policy: RetentionPolicy,
         prune: Bool = false,
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        ignoresCache: Bool = false
     ) -> ResticCommand {
         precondition(
             !policy.isEmpty,
@@ -297,7 +307,45 @@ public struct ResticCommand: Equatable, Sendable {
         if dryRun {
             argv.append("--dry-run")
         }
+        if ignoresCache {
+            argv.append("--no-cache")
+        }
         return ResticCommand(argv: argv, repoURL: repo)
+    }
+
+    /// Most ids one `forget` by id may name: 65 bytes each, so about 520 KB.
+    /// macOS allows 1 MB for the arguments and the environment together.
+    static let maximumForgetSnapshotIDs = 8_000
+
+    /// Why `snapshotIDs` may not be given to `forget`, or `nil`. An empty
+    /// list is refused because restic would then look for a policy; a short
+    /// id because restic treats it as a selector, not an identity.
+    static func forgetSnapshotsProblem(_ snapshotIDs: [String]) -> String? {
+        if snapshotIDs.isEmpty { return "no snapshot is named" }
+        if snapshotIDs.count > maximumForgetSnapshotIDs {
+            return "\(snapshotIDs.count) snapshots are more than the \(maximumForgetSnapshotIDs) one request may remove"
+        }
+        if !snapshotIDs.allSatisfy(BackupEngine.isCompleteSnapshotID) { return "a snapshot id is not complete" }
+        if Set(snapshotIDs).count != snapshotIDs.count { return "a snapshot is named twice" }
+        return nil
+    }
+
+    /// `restic -r <repo> forget --json --prune <id>...`
+    ///
+    /// Removes exactly these snapshots. Restic ignores every `--keep-*` flag
+    /// once an id is given and removes all the ids it was given, so this
+    /// takes no policy and must never be handed an id that should be kept
+    /// (restic-cli.md §forget by id).
+    ///
+    /// Precondition-fails on a list ``forgetSnapshotsProblem(_:)`` refuses.
+    /// The engine asks that first, so bad data is a refusal and not a crash.
+    static func forgetSnapshots(repo: String, snapshotIDs: [String]) -> ResticCommand {
+        let problem = forgetSnapshotsProblem(snapshotIDs)
+        precondition(problem == nil, "ResticCommand.forgetSnapshots: \(problem ?? "")")
+        return ResticCommand(
+            argv: ["-r", repo, "forget", "--json", "--prune"] + snapshotIDs.sorted(),
+            repoURL: repo
+        )
     }
 
     /// `restic -r <repo> check [--read-data-subset=<n>/<t>]`

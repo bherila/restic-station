@@ -62,6 +62,10 @@ public struct PreviewToken: Codable, Equatable, Sendable {
     public let createdAt: Date
     public let expiresAt: Date
     public var usedAt: Date?
+    /// Present only on a token issued by `retention plan` (#82). Only the
+    /// `…Retention` functions of ``PreviewTokenStore`` accept such a token,
+    /// and they accept no other.
+    let retention: RetentionAuthorization?
 
     public init(
         value: String,
@@ -74,6 +78,25 @@ public struct PreviewToken: Codable, Equatable, Sendable {
         expiresAt: Date,
         usedAt: Date? = nil
     ) {
+        self.init(
+            value: value, machineId: machineId, setId: setId, destinations: destinations,
+            configFingerprint: configFingerprint, patterns: patterns,
+            createdAt: createdAt, expiresAt: expiresAt, usedAt: usedAt, retention: nil
+        )
+    }
+
+    init(
+        value: String,
+        machineId: String,
+        setId: UUID,
+        destinations: [PreviewTokenDestination],
+        configFingerprint: String,
+        patterns: [String],
+        createdAt: Date,
+        expiresAt: Date,
+        usedAt: Date?,
+        retention: RetentionAuthorization?
+    ) {
         self.value = value
         self.machineId = machineId
         self.setId = setId
@@ -83,6 +106,13 @@ public struct PreviewToken: Codable, Equatable, Sendable {
         self.createdAt = createdAt
         self.expiresAt = expiresAt
         self.usedAt = usedAt
+        self.retention = retention
+    }
+
+    /// Whether this belongs to manual retention, even after an older helper
+    /// rewrote the index and dropped ``retention``.
+    var isRetentionToken: Bool {
+        retention != nil || patterns == RetentionAuthorization.marker
     }
 }
 
@@ -192,7 +222,7 @@ public struct PreviewTokenStore: Sendable {
     ) throws {
         try withStoreLock {
             var index = try readIndex()
-            guard var token = index.tokens[value] else { throw PreviewTokenError.unknown }
+            var token = try Self.nonRetentionToken(value, in: index)
             let consumedAt = now()
             if token.expiresAt <= consumedAt { throw PreviewTokenError.expired }
             if token.usedAt != nil { throw PreviewTokenError.alreadyUsed }
@@ -223,7 +253,7 @@ public struct PreviewTokenStore: Sendable {
     ) throws {
         try withStoreLock {
             var index = try readIndex()
-            guard var token = index.tokens[value] else { throw PreviewTokenError.unknown }
+            var token = try Self.nonRetentionToken(value, in: index)
             guard token.usedAt != nil,
                   token.machineId == machineId,
                   token.setId == setId,
@@ -243,7 +273,7 @@ public struct PreviewTokenStore: Sendable {
     public func token(_ value: String) throws -> PreviewToken {
         try withStoreLock {
             let index = try readIndex()
-            guard let token = index.tokens[value] else { throw PreviewTokenError.unknown }
+            let token = try Self.nonRetentionToken(value, in: index)
             if token.expiresAt <= now() { throw PreviewTokenError.expired }
             if token.usedAt != nil { throw PreviewTokenError.alreadyUsed }
             return token
@@ -256,7 +286,7 @@ public struct PreviewTokenStore: Sendable {
     public func consume(_ value: String) throws -> PreviewToken {
         try withStoreLock {
             var index = try readIndex()
-            guard var token = index.tokens[value] else { throw PreviewTokenError.unknown }
+            var token = try Self.nonRetentionToken(value, in: index)
             let consumedAt = now()
             if token.expiresAt <= consumedAt { throw PreviewTokenError.expired }
             if token.usedAt != nil { throw PreviewTokenError.alreadyUsed }
@@ -275,14 +305,133 @@ public struct PreviewTokenStore: Sendable {
     public func restore(_ value: String, matching expected: PreviewToken) throws {
         try withStoreLock {
             var index = try readIndex()
-            guard var token = index.tokens[value], token.usedAt != nil else {
-                throw PreviewTokenError.unknown
-            }
+            var token = try Self.nonRetentionToken(value, in: index)
+            guard token.usedAt != nil else { throw PreviewTokenError.unknown }
             token.usedAt = nil
             guard token == expected else { throw PreviewTokenError.unknown }
             index.tokens[value] = token
             try writeIndex(index)
         }
+    }
+
+    // MARK: Manual retention (#82)
+
+    /// How far ahead of this clock a token's `createdAt` may be. The index
+    /// stores milliseconds, so a token can come back a fraction of one newer
+    /// than the clock that made it.
+    private static let clockTolerance: TimeInterval = 1
+
+    /// Issues the capability for exactly the deletions in `authorization`.
+    /// Refuses, as a programming error the caller must not reach, one that
+    /// ``RetentionAuthorization/isWellFormed`` rejects.
+    func issueRetention(
+        machineId: String,
+        set: BackupSet,
+        config: AppConfig,
+        authorization: RetentionAuthorization
+    ) throws -> PreviewToken {
+        guard authorization.isWellFormed else { throw PreviewTokenError.unknown }
+        return try withStoreLock {
+            let createdAt = now()
+            var index = try readIndex()
+            discardExpiredEntries(from: &index, at: createdAt)
+            let token = PreviewToken(
+                value: Self.randomValue(),
+                machineId: machineId,
+                setId: set.id,
+                destinations: [],
+                configFingerprint: try Self.retentionFingerprint(config, set: set),
+                patterns: RetentionAuthorization.marker,
+                createdAt: createdAt,
+                expiresAt: createdAt.addingTimeInterval(Self.defaultLifetime),
+                usedAt: nil,
+                retention: authorization
+            )
+            index.tokens[token.value] = token
+            try writeIndex(index)
+            return token
+        }
+    }
+
+    /// The stored retention token, if it can still be used here, without
+    /// spending it. `unknown` covers another operation's token, another
+    /// machine or set, and one this build cannot read in full.
+    func retentionToken(_ value: String, machineId: String, setId: UUID) throws -> PreviewToken {
+        try withStoreLock {
+            try usableRetentionToken(value, in: readIndex(), machineId: machineId, setId: setId)
+        }
+    }
+
+    /// Spends the token, provided it is still exactly `expected`: the one
+    /// every destination was just compared with. Checked and marked under a
+    /// single hold of the store lock, so of two processes one wins.
+    ///
+    /// There is deliberately no way to restore a retention token. Whether
+    /// restic started is hard to answer reliably, and a new plan is cheap.
+    func consumeRetention(_ value: String, expected: PreviewToken) throws {
+        try withStoreLock {
+            var index = try readIndex()
+            var token = try usableRetentionToken(
+                value, in: index, machineId: expected.machineId, setId: expected.setId
+            )
+            guard token == expected else { throw PreviewTokenError.unknown }
+            let consumedAt = now()
+            token.usedAt = consumedAt
+            index.tokens[value] = token
+            discardExpiredEntries(from: &index, at: consumedAt)
+            try writeIndex(index)
+        }
+    }
+
+    /// Marks the token used although nothing ran, because what it describes
+    /// no longer exists. A plan that has stopped matching must not start to
+    /// match again.
+    func invalidateRetention(_ value: String) throws {
+        try withStoreLock {
+            var index = try readIndex()
+            guard var token = index.tokens[value], token.isRetentionToken else { throw PreviewTokenError.unknown }
+            guard token.usedAt == nil else { return }
+            token.usedAt = now()
+            index.tokens[value] = token
+            try writeIndex(index)
+        }
+    }
+
+    private func usableRetentionToken(
+        _ value: String,
+        in index: Index,
+        machineId: String,
+        setId: UUID
+    ) throws -> PreviewToken {
+        guard let token = index.tokens[value], token.value == value,
+              token.machineId == machineId, token.setId == setId,
+              token.patterns == RetentionAuthorization.marker, token.destinations.isEmpty,
+              let retention = token.retention, retention.isWellFormed else {
+            throw PreviewTokenError.unknown
+        }
+        let current = now()
+        // A clock moved back would otherwise lengthen the token's life.
+        if token.expiresAt <= current || token.createdAt > current.addingTimeInterval(Self.clockTolerance) {
+            throw PreviewTokenError.expired
+        }
+        if token.usedAt != nil { throw PreviewTokenError.alreadyUsed }
+        return token
+    }
+
+    /// What a retention token binds of the configuration: the whole of it,
+    /// and `set` as this machine resolved it, which is where a destination
+    /// switched off here shows. Its own prefix, so it can never equal
+    /// another operation's fingerprint.
+    static func retentionFingerprint(_ config: AppConfig, set: BackupSet) throws -> String {
+        let resolved = SHA256Digest.hex(try ConfigStore.makeEncoder().encode(set))
+        return SHA256Digest.hex(Data("retention-apply:v1:\(try configFingerprint(config)):\(resolved)".utf8))
+    }
+
+    /// The token, unless it is manual retention's, which every other
+    /// operation must treat as one it has never seen.
+    private static func nonRetentionToken(_ value: String, in index: Index) throws -> PreviewToken {
+        guard let token = index.tokens[value], !token.isRetentionToken else { throw PreviewTokenError.unknown }
+        return token
     }
 
     /// SHA-256 of the canonical persisted configuration bytes.  A full
@@ -357,30 +506,54 @@ public struct PreviewTokenStore: Sendable {
         }
     }
 
+    /// A missing file is an empty index. One that is damaged, or that others
+    /// may read, is ``PreviewTokenError/storeUnusable(_:)`` and not
+    /// ``PreviewTokenError/unavailable``: no retry repairs it. The decoding
+    /// error stays out of the reason, because it can quote the file.
     private func readIndex() throws -> Index {
         let url = paths.previewTokensFile
         guard FileManager.default.fileExists(atPath: url.path) else { return Index() }
-        guard Self.isOwnerOnly(url) else { throw PreviewTokenError.unavailable }
+        guard Self.isOwnerOnly(url) else {
+            throw PreviewTokenError.storeUnusable(
+                "\(url.path) must be accessible only to its owner (mode 0600)"
+            )
+        }
+        let data: Data
         do {
-            return try ConfigStore.makeDecoder().decode(Index.self, from: Data(contentsOf: url))
+            data = try Data(contentsOf: url)
         } catch {
-            throw PreviewTokenError.unavailable
+            throw PreviewTokenError.storeUnusable("\(url.path) could not be read")
+        }
+        do {
+            return try ConfigStore.makeDecoder().decode(Index.self, from: data)
+        } catch {
+            throw PreviewTokenError.storeUnusable(
+                "\(url.path) is damaged; delete it, which only discards unused previews"
+            )
         }
     }
 
+    /// Durable: a token's use must survive a power cut, or it could be used
+    /// again afterwards.
     private func writeIndex(_ index: Index) throws {
+        let target = paths.previewTokensFile
         do {
             try paths.ensureDirectories()
-            let target = paths.previewTokensFile
             let temp = target.deletingLastPathComponent()
                 .appendingPathComponent(target.lastPathComponent + ".tmp", isDirectory: false)
-            let data = try ConfigStore.makeEncoder().encode(index)
-            try Self.writeOwnerOnly(data, to: temp)
+            // Exclusive and never through a symlink, so the bytes cannot land
+            // in a file someone else put there after the unlink. The 0700
+            // root makes that unreachable cross-user today; it should stay
+            // unreachable if the root is ever loosened.
+            _ = unlink(temp.path)
+            try DurableFile.writeSynced(
+                ConfigStore.makeEncoder().encode(index), to: temp, exclusive: true, mode: 0o600
+            )
             try AtomicFile.rename(from: temp, to: target)
-            _ = chmod(target.path, 0o600)
         } catch {
-            throw PreviewTokenError.unavailable
+            throw PreviewTokenError.storeUnusable("\(target.path) could not be written: \(error)")
         }
+        DurableFile.syncDirectoryAfterInstall(of: target)
     }
 
     private func discardExpiredEntries(from index: inout Index, at date: Date) {
@@ -405,39 +578,5 @@ public struct PreviewTokenStore: Sendable {
             return false
         }
         return mode.intValue & 0o077 == 0
-    }
-
-    private static func writeOwnerOnly(_ data: Data, to url: URL) throws {
-        let path = url.path
-        _ = unlink(path)
-        // O_EXCL|O_NOFOLLOW: refuse to write through a symlink or into a file
-        // someone else recreated between the unlink and the open. The 0700
-        // root makes that unreachable cross-user today, which is exactly why
-        // it should stay unreachable if the root is ever loosened.
-        let fd = path.withCString {
-            open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        }
-        guard fd >= 0 else { throw PreviewTokenError.unavailable }
-        defer {
-            #if canImport(Darwin)
-            _ = Darwin.close(fd)
-            #elseif canImport(Glibc)
-            _ = Glibc.close(fd)
-            #elseif canImport(Musl)
-            _ = Musl.close(fd)
-            #endif
-        }
-        let wroteAll = data.withUnsafeBytes { raw -> Bool in
-            guard var pointer = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return data.isEmpty }
-            var remaining = data.count
-            while remaining > 0 {
-                let written = write(fd, pointer, remaining)
-                if written <= 0 { return false }
-                pointer += written
-                remaining -= written
-            }
-            return true
-        }
-        guard wroteAll, chmod(path, 0o600) == 0 else { throw PreviewTokenError.unavailable }
     }
 }
