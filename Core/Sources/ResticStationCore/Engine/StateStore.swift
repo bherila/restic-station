@@ -1652,19 +1652,20 @@ public struct StateStore: Sendable {
     /// which holds `config.lock`. Records are written under that lock, so
     /// without it a newer warning could be replaced by this older one.
     ///
-    /// - Parameter shown: what the operator saw, when they saw anything. A
-    ///   record that says more than that is not acknowledged.
+    /// - Parameter shown: what the operator saw, when they saw anything.
+    /// - Throws: ``ConfigStoreError/migrationWarningChanged`` for a record
+    ///   that says more than that.
     @discardableResult
     func acknowledgeConfigMigration(
         forFileAt version: Int?, shown: ConfigMigrationRecord? = nil, at date: Date = Date()
     ) throws -> ConfigMigrationRecord? {
         guard var record = readConfigMigration()?.current(forFileAt: version) else { return nil }
-        if let shown {
-            // A lower version than the one shown asks nothing more of a host.
-            guard record.migratedAt == shown.migratedAt, record.fromVersion == shown.fromVersion,
-                  record.toVersion <= shown.toVersion else { return nil }
-        }
         if record.acknowledgedAt == nil {
+            // A lower version than the one shown asks nothing more of a host.
+            if let shown, record.migratedAt != shown.migratedAt || record.fromVersion != shown.fromVersion
+                || record.toVersion > shown.toVersion {
+                throw ConfigStoreError.migrationWarningChanged
+            }
             record.acknowledgedAt = date
             try writeConfigMigration(record)
         }

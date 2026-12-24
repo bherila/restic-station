@@ -882,6 +882,13 @@ struct ConfigAcknowledgeMigration: AsyncParsableCommand, JSONRenderable {
                 code: .operationTimedOut,
                 message: "Another process is changing config.json, so nothing was acknowledged. Try again."
             )
+        } catch ConfigStoreError.migrationWarningChanged {
+            // Not retryable: a person has to read the new warning first.
+            throw CLIFailure(
+                code: .operationNotAllowed,
+                message: "Another process changed the version of config.json while this command waited, so nothing "
+                    + "was acknowledged. Read the new warning in `status` first."
+            )
         } catch let error as ConfigStoreError {
             throw CLIFailure.stateUnreadable("Nothing was acknowledged: \(error)")
         } catch {

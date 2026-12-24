@@ -250,6 +250,12 @@ struct ConfigMigrationNoticeBanner: View {
                     + "by \(migration.process).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let error = model.migrationAcknowledgementError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 12)
             Button("They're Upgraded") {

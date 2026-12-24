@@ -489,40 +489,54 @@ public struct ConfigStore: Sendable {
     /// either seen here or warns afterwards; it is never lost.
     ///
     /// - Parameters:
-    ///   - shown: the warning the operator answered. One that has since been
-    ///     replaced, or names a newer version, is left alone.
+    ///   - shown: the warning the operator answered. `nil` for a command,
+    ///     which answers the warning there is when it starts.
     ///   - patience: how long to wait for another process to let go of the
     ///     lock. None by default, for a caller that must not block.
     /// - Returns: the acknowledged record, or `nil` when there was nothing to
     ///   acknowledge.
-    /// - Throws: ``ConfigStoreError/writeLockBusy(path:)`` or
-    ///   ``ConfigStoreError/writeLockUnusable(_:)``, with nothing changed, or
-    ///   the failure to write the record.
+    /// - Throws: with nothing changed,
+    ///   ``ConfigStoreError/migrationWarningChanged`` when the warning has
+    ///   since been replaced or names a newer version,
+    ///   ``ConfigStoreError/writeLockBusy(path:)`` or
+    ///   ``ConfigStoreError/writeLockUnusable(_:)``. Otherwise the failure to
+    ///   write the record.
     @discardableResult
     public func acknowledgeMigration(
         shown: ConfigMigrationRecord? = nil,
         waitingUpTo patience: Duration = .zero,
         at date: Date = Date()
     ) throws -> ConfigMigrationRecord? {
+        let state = StateStore(paths: paths)
+        // Before any wait, so that a raise which arrives during it is not
+        // acknowledged by somebody who never saw it.
+        guard let shown = shown ?? state.readConfigMigration()?
+            .current(forFileAt: versionForAcknowledgement(ifAbsent: nil)) else { return nil }
         try paths.ensureDirectories()
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: patience)
         while true {
             do {
                 return try withConfigWriteLock {
-                    // An unreadable config.json does not stop an
-                    // acknowledgement; the record is then taken as written.
-                    let onDisk = try? reconciliationSnapshot()
-                    return try StateStore(paths: paths).acknowledgeConfigMigration(
-                        forFileAt: onDisk.flatMap { $0.fingerprint == "absent" ? nil : $0.config.version },
-                        shown: shown,
-                        at: date
+                    try state.acknowledgeConfigMigration(
+                        forFileAt: versionForAcknowledgement(ifAbsent: shown.toVersion), shown: shown, at: date
                     )
                 }
             } catch ConfigStoreError.writeLockBusy where clock.now < deadline {
                 usleep(20_000)
             }
         }
+    }
+
+    /// The version of the file on disk. An unreadable one has none, and does
+    /// not stop an acknowledgement: the record is then taken as written.
+    ///
+    /// - Parameter absent: for a missing file. It cannot say more than what
+    ///   was shown, which need not be what the record holds: the app reads a
+    ///   missing file as an empty config at the baseline version.
+    private func versionForAcknowledgement(ifAbsent absent: Int?) -> Int? {
+        guard let onDisk = try? reconciliationSnapshot() else { return nil }
+        return onDisk.fingerprint == "absent" ? absent : onDisk.config.version
     }
 
     private static func warn(_ message: String) {
@@ -568,7 +582,9 @@ public struct ConfigStore: Sendable {
             }
             let onDisk = try reconciliationSnapshot()
             if !locked, onDisk.config.version < AppConfig.baselineVersion {
-                // The load above did not try to migrate. This says why.
+                // The load above did not try to migrate. One of these says
+                // why.
+                try paths.ensureDirectories()
                 try withConfigWriteLock {}
             }
             guard onDisk.config.version >= AppConfig.baselineVersion,
@@ -1084,6 +1100,8 @@ public enum ConfigStoreError: Error, Equatable, Sendable, CustomStringConvertibl
     case changedOnDisk
     case writeLockBusy(path: String)
     case writeLockUnusable(LockFailure)
+    /// The upgrade warning somebody acknowledged is not the one there is now.
+    case migrationWarningChanged
 
     public var description: String {
         switch self {
@@ -1108,6 +1126,8 @@ public enum ConfigStoreError: Error, Equatable, Sendable, CustomStringConvertibl
             return "another process is changing config.json (lock busy: \(path)); reload and try again"
         case .writeLockUnusable(let failure):
             return "cannot safely lock config.json for writing: \(failure)"
+        case .migrationWarningChanged:
+            return "the config.json upgrade warning changed after it was shown, so it was not acknowledged"
         }
     }
 

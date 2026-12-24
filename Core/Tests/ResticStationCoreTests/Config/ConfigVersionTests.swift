@@ -417,7 +417,9 @@ import Musl
             ("other hosts", record(from: 6)),
             ("a newer version than the one shown", record(to: 6)),
         ] {
-            #expect(try store.acknowledgeMigration(shown: shown) == nil, "\(what)")
+            #expect(throws: ConfigStoreError.migrationWarningChanged, "\(what)") {
+                try store.acknowledgeMigration(shown: shown)
+            }
             #expect(state.readConfigMigration() == record(), "\(what)")
         }
 
@@ -430,6 +432,43 @@ import Musl
         try store.save(config(version: 5))
         #expect(try store.acknowledgeMigration(shown: record(from: 4))?.toVersion == 5)
         #expect(state.readConfigMigration()?.toVersion == 5)
+
+        // The app reads a missing file as an empty v5 config, so that is
+        // what it shows, and what it must be able to clear.
+        try state.writeConfigMigration(record(from: 4))
+        try FileManager.default.removeItem(at: paths.configFile)
+        let shown = try #require(record(from: 4).current(forFileAt: AppConfig().version))
+        #expect(shown.toVersion == 5)
+        #expect(try store.acknowledgeMigration(shown: shown)?.needsAcknowledgement == false)
+        #expect(state.readConfigMigration()?.needsAcknowledgement == false)
+    }
+
+    /// The command shows nothing first, so it answers what was there when it
+    /// started, not what arrives while it waits for the lock.
+    @Test func aRaiseDuringTheWaitIsNotAcknowledged() async throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let state = StateStore(paths: paths)
+        try store.save(config(version: 5))
+        func record(at seconds: TimeInterval) -> ConfigMigrationRecord {
+            ConfigMigrationRecord(
+                fromVersion: 4, toVersion: 5, migratedAt: Date(timeIntervalSince1970: seconds),
+                process: "test", machineId: nil
+            )
+        }
+        try state.writeConfigMigration(record(at: 0))
+        let lock = FileLock(path: paths.configLockFile, trustedRoot: paths.root)
+        guard case .acquired = lock.acquire() else {
+            Issue.record("could not take the config lock")
+            return
+        }
+        let waiting = Task.detached { try store.acknowledgeMigration(waitingUpTo: .seconds(30)) }
+        try await Task.sleep(for: .milliseconds(300))
+        try state.writeConfigMigration(record(at: 1))
+        lock.release()
+
+        await #expect(throws: ConfigStoreError.migrationWarningChanged) { try await waiting.value }
+        #expect(state.readConfigMigration() == record(at: 1))
     }
 
     /// Without the lock, an acknowledgement could read the old record, wait
@@ -477,9 +516,32 @@ import Musl
             _ = try store.rewriteAtRequiredVersion()
             Issue.record("expected the lock to be the reason")
         } catch ConfigStoreError.writeLockUnusable {}
-        #expect(throws: ConfigStoreError.self) { try store.acknowledgeMigration() }
+        let state = StateStore(paths: paths)
+        let record = ConfigMigrationRecord(
+            fromVersion: 3, toVersion: 4, migratedAt: Date(timeIntervalSince1970: 0), process: "test", machineId: nil
+        )
+        try state.writeConfigMigration(record)
+        do {
+            try store.acknowledgeMigration()
+            Issue.record("acknowledged without the lock")
+        } catch ConfigStoreError.writeLockUnusable {}
+        #expect(state.readConfigMigration() == record)
         #expect(try Data(contentsOf: paths.configFile) == old)
         #expect(try store.load().version == 4, "backups still read it")
+    }
+
+    /// The other reason a load does not migrate: the lock is fine, and
+    /// another data directory is not.
+    @Test func anUpgradeWithAnUnusableDataDirectorySaysWhy() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let old = try ConfigStore.makeEncoder().encode(config(version: 4))
+        try old.write(to: paths.configFile)
+        try FileManager.default.removeItem(at: paths.stateDir)
+        try Data().write(to: paths.stateDir)
+
+        #expect(throws: (any Error).self) { try store.rewriteAtRequiredVersion() }
+        #expect(try Data(contentsOf: paths.configFile) == old)
     }
 
     @Test func raisingAgainKeepsTheHostsAnUnacknowledgedWarningIsAbout() throws {
