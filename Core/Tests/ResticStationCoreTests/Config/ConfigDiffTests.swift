@@ -197,7 +197,7 @@ private func baseConfig() -> AppConfig {
     }
 
     /// A field the summary omits makes `config import` print "no changes"
-    /// for an edit it is about to install (a new sync folder once did).
+    /// for an edit it is about to install.
     /// Every stored field but `id` is changed here, and the expected list is
     /// the struct's own, so a new field fails this until it is reported.
     @Test func everyEditableSetFieldIsReported() {
@@ -205,9 +205,6 @@ private func baseConfig() -> AppConfig {
         let set = new.sets[0]
         new.sets[0].name = "Renamed"
         new.sets[0].sources.append("/Users/someone/Documents")
-        new.sets[0].syncFolders = [SourceSyncGroup(
-            name: "Notes", localPath: "/Users/someone/Projects/notes",
-            peer: .init(path: "/home/someone/notes", sshTarget: "sync.example.test"), coordinatorMachineId: "laptop")]
         new.sets[0].excludes = []
         new.sets[0].purgeExcludes = ["*.log"]
         new.sets[0].onlineOnlyFiles = set.onlineOnlyFiles == .skip ? .download : .skip

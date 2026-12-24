@@ -351,9 +351,7 @@ public final class BackupEngine: Sendable {
     /// 9. clear `current-run`, release the lock (also on every failure path),
     ///    group outcome = worst child status, leaving out a mirror's child
     ///    that its own secret read refused (#172).
-    /// `parent` is for source sync only (``ResticCommand/backup(repo:sources:excludes:globalExcludes:excludeCloudFiles:excludeCaches:excludeLargerThan:parent:dryRun:)``);
-    /// scheduled and manual backups leave restic to choose.
-    public func runSet(_ set: BackupSet, trigger: RunTrigger, parent: String? = nil) async -> SetRunOutcome {
+    public func runSet(_ set: BackupSet, trigger: RunTrigger) async -> SetRunOutcome {
         guard let primary = set.destinations.first(where: { $0.isPrimary }) else {
             let reason = "backup set \"\(set.name)\" has no primary destination"
             logWarning("BackupEngine: \(reason) — refusing to run")
@@ -454,7 +452,7 @@ public final class BackupEngine: Sendable {
         var children: [SetRunChild] = []
         var infrastructureFailures: [String] = []
 
-        let launch = await backupLaunch(for: set, primary: primary, dryRun: false, parent: parent)
+        let launch = await backupLaunch(for: set, primary: primary, dryRun: false)
         let cloudSourceNote = launch.cloudSourceNote
         let cacheTagFinding = launch.cacheTagFinding
 
@@ -858,7 +856,7 @@ public final class BackupEngine: Sendable {
     /// files, even for a set whose policy is `"download"`. A preview that
     /// pulled gigabytes out of iCloud would be the opposite of side-effect
     /// free; ``backupDryRun(_:)`` says so in its warnings instead.
-    private func backupLaunch(for set: BackupSet, primary: Destination, dryRun: Bool, parent: String? = nil) async -> BackupLaunch {
+    private func backupLaunch(for set: BackupSet, primary: Destination, dryRun: Bool) async -> BackupLaunch {
         // Online-only files under a cloud-synced source are skipped rather
         // than downloaded when the set asks for it, but only by a restic that
         // accepts the flag on this platform; an older one would fail the
@@ -930,7 +928,6 @@ public final class BackupEngine: Sendable {
                 excludeCloudFiles: excludeCloudFiles,
                 excludeCaches: excludeCaches,
                 excludeLargerThan: set.excludeLargerThan(applying: globalExcludes),
-                parent: parent,
                 dryRun: dryRun
             ),
             invocation: ResticInvocation(
@@ -3679,16 +3676,6 @@ public final class BackupEngine: Sendable {
     /// 0, which is the silent-stoppage shape of issue #110 — the timer keeps
     /// reporting success while the machine never backs up again. This fault
     /// is host-local state a person has to repair, so it exits non-zero.
-    /// What a source sync of `set` covers on this host: what its backups
-    /// cover (#202). An unusable global exclusion list refuses, as the
-    /// backup it would feed does.
-    public func syncScope(for set: BackupSet) throws -> SyncScope {
-        if let refusal = globalExcludesRefusal(for: set) {
-            throw SourceSyncError.invalidConfiguration("Synchronization needs the set's backup exclusions, but \(refusal).")
-        }
-        return .backupScope(of: set, applying: globalExcludes)
-    }
-
     func globalExcludesRefusal(for set: BackupSet) -> String? {
         guard set.usesGlobalExcludes else { return nil }
         guard case .failure(let error) = globalExcludesResult else { return nil }
