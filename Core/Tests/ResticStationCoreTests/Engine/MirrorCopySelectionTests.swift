@@ -322,6 +322,32 @@ struct MirrorCopySelectionTests {
         #expect(env.repoStatus(mirror)?.lastSyncedAt == nil)
     }
 
+    @Test("one mirror left behind holds the primary's retention, however well the next one does")
+    func anotherMirrorCatchesUp() async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true, true])
+        defer { env.cleanUp() }
+        let (fake, primary) = (env.fake, env.primary)
+        let (behind, complete) = (env.secondaries[0], env.secondaries[1])
+        fake.copyListings = [
+            primary.repoURL: Self.listing(Self.json(Self.purgedPrimary + [Self.new])),
+            behind.repoURL: Self.listing(Self.json(Self.purgedMirror)),
+            complete.repoURL: Self.listing(Self.json(Self.purgedMirror)),
+        ]
+        let after = Self.listing(Self.json(Self.purgedMirror + [Listed(id: 43, content: 3, original: 23)]))
+        func argv(_ mirror: Destination) -> [String] {
+            [T.resticPath] + T.copyArgv(to: mirror.repoURL, from: primary.repoURL, snapshotIDs: [Self.hash(23)])
+        }
+        fake.script = Self.backup(env)
+            + [.init(argvPrefix: argv(behind))]
+            + [.init(argvPrefix: argv(complete), onRun: { fake.copyListings[complete.repoURL] = after })]
+            + Self.forget(complete)
+        _ = await env.engine.runSet(env.set, trigger: .scheduled)
+        #expect(fake.script.isEmpty)
+        #expect(env.repoStatus(behind)?.lastSyncedAt == nil)
+        #expect(env.repoStatus(complete)?.lastSyncedAt != nil)
+        #expect(!env.resticArgvs.contains { $0.contains("forget") && $0.contains(primary.repoURL) })
+    }
+
     /// The first round saw it arrive. Without a trace of it in the second,
     /// that round must not pass for complete, also when nothing is left that
     /// a plain copy would duplicate.

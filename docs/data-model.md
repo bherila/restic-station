@@ -475,7 +475,8 @@ Secret-env item is optional (absent for local/sftp destinations without credenti
 A scheduled set run produces **multiple** index lines: one `backup` (primary),
 one `purge` per applicable destination whenever active `purgeExcludes` exist
 (one per destination whose watermark still has that pattern pending), one
-`copy` per attempted secondary,
+`copy` per attempted secondary (up to three when
+snapshots kept arriving, `restic-cli.md` §Copying after a purge),
 and one `prune` per repo where retention ran. They share a `groupId` field (=
 the backup's runId) so the UI can nest them. A purge whose launch carries
 recovery evidence also projects `purgeEvidenceDigest`, a SHA-256 binding over
