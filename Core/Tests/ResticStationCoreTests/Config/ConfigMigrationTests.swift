@@ -64,7 +64,9 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         // A second load of the now-current file is not a migration and
         // must not replace (or re-arm) the record.
-        let acknowledged = try #require(try state.acknowledgeConfigMigration(at: Date(timeIntervalSince1970: 1)))
+        let acknowledged = try #require(try state.acknowledgeConfigMigration(
+            forFileAt: AppConfig.baselineVersion, at: Date(timeIntervalSince1970: 1)
+        ))
         _ = try store.load()
         #expect(state.readConfigMigration() == acknowledged)
         #expect(state.readConfigMigration()?.needsAcknowledgement == false)
@@ -695,103 +697,5 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
             _ = try store.inspect()
         }
         #expect(try dataDirectoryContents(paths) == before)
-    }
-}
-
-// MARK: - The environment override must never be persisted
-
-/// `RESTIC_STATION_MACHINE_ID` is documented as non-persistent: it changes the
-/// `machineId` a process *uses*, never the one on disk.
-///
-/// Migration is the one code path that does a load-mutate-save round trip on
-/// `machine.json` for a reason unrelated to identity (relocating
-/// `resticPath`), so it is the one place that promise can be broken. If it
-/// were, the host would be permanently rebound to a temporary test/profile
-/// id and would apply the wrong `machines` overrides ever after — the
-/// variable does not need to still be set for the damage to persist.
-///
-/// These tests genuinely set the process variable: injecting it would not
-/// reproduce the bug, because the code under test reads `ProcessInfo`.
-/// `.serialized` for the usual reason — nothing else may observe the
-/// mutation. `MachineStore` is the only reader of this variable, and every
-/// other test in the package injects its environment explicitly.
-@Suite(.serialized)
-struct ConfigMigrationEnvironmentOverrideTests {
-
-    private func withMachineIdOverride<T>(_ value: String, _ body: () throws -> T) rethrows -> T {
-        let original = ProcessInfo.processInfo.environment[MachineIdentity.environmentOverrideKey]
-        func apply(_ newValue: String?) {
-            if let newValue {
-                setenv(MachineIdentity.environmentOverrideKey, newValue, 1)
-            } else {
-                unsetenv(MachineIdentity.environmentOverrideKey)
-            }
-        }
-        apply(value)
-        defer { apply(original) }
-        return try body()
-    }
-
-    /// `machine.json` already exists: its `machineId` must survive migration.
-    @Test func migrationKeepsTheOnDiskIdentityWhenTheOverrideIsSet() throws {
-        let (_, paths, cleanup) = try makeStore()
-        defer { cleanup() }
-        try installV1Fixture(at: paths)
-        try installMachine(at: paths) // machineId "studio-mac", no resticPath
-
-        // The `ConfigStore` is built *inside* the override, because
-        // `MachineStore` snapshots the environment at construction. A real
-        // helper or app process is launched with the variable already set,
-        // so building it beforehand would not reproduce the bug.
-        //
-        // Assertions live outside the closure: `#expect` cannot carry a `try`
-        // across the `rethrows` boundary.
-        let idSeenUnderOverride = try withMachineIdOverride("second-profile") { () -> String in
-            let seen = try MachineStore(paths: paths).load().machineId
-            _ = try ConfigStore(paths: paths).load()
-            return seen
-        }
-        // Precondition: the override really was visible to a normal store.
-        #expect(idSeenUnderOverride == "second-profile")
-
-        let onDisk = try MachineStore.persistentIdentity(paths: paths).load()
-        #expect(onDisk.machineId == "studio-mac")               // not "second-profile"
-        #expect(onDisk.resticPath == "/opt/homebrew/bin/restic") // migration still ran
-    }
-
-    /// `machine.json` does not exist yet: the identity created during
-    /// migration must be the generated one, not the override.
-    @Test func migrationCreatesTheGeneratedIdentityWhenTheOverrideIsSet() throws {
-        let (_, paths, cleanup) = try makeStore()
-        defer { cleanup() }
-        try installV1Fixture(at: paths)
-
-        try withMachineIdOverride("second-profile") {
-            _ = try ConfigStore(paths: paths).load()
-        }
-
-        let onDisk = try MachineStore.persistentIdentity(paths: paths).load()
-        #expect(onDisk.machineId != "second-profile")
-        #expect(MachineIdentity.isValid(onDisk.machineId))
-        #expect(onDisk.resticPath == "/opt/homebrew/bin/restic")
-    }
-
-    /// And the override still does what it is for: it changes the id this
-    /// process resolves against, without touching the file.
-    @Test func theOverrideStillAppliesInMemoryOnly() throws {
-        let (_, paths, cleanup) = try makeStore()
-        defer { cleanup() }
-        try installMachine(at: paths)
-
-        let underOverride = try withMachineIdOverride("second-profile") { () -> (String, String) in
-            (
-                try MachineStore(paths: paths).load().machineId,
-                try MachineStore.persistentIdentity(paths: paths).load().machineId
-            )
-        }
-        #expect(underOverride.0 == "second-profile")
-        #expect(underOverride.1 == "studio-mac")
-        // Once the variable is gone, the normal store sees the real identity.
-        #expect(try MachineStore(paths: paths).load().machineId == "studio-mac")
     }
 }

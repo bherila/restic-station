@@ -14,6 +14,9 @@
 #      defaults with no settings file, persisting a group and a pattern,
 #      refusing an unknown group id, and failing closed on an unusable
 #      global-excludes.json rather than reading it as "the defaults".
+#   1c. The process environment: RESTIC_STATION_MACHINE_ID is never written to
+#      machine.json, and the variables that pick the data and cache
+#      directories are read from the helper's own environment.
 #   2. `config validate` on a config where every set is disabled for this
 #      machine exits 0 but clearly explains that nothing will run — this is
 #      the anti-silent-failure guarantee, asserted on actual stdout.
@@ -396,6 +399,79 @@ expect_rc 0
 [[ ! -f "$EXCLUDES_DATA/global-excludes.json" ]] \
     || fail "excludes reset must remove global-excludes.json"
 ok "excludes reset removes the settings file and restores the built-in defaults"
+
+# ─────────────────────────────────────────────────────────────────────────
+# 1c. The process environment. The Core tests inject it, because setenv is
+#     not safe while other tests run; only a real process shows that the
+#     variables it was started with are the ones that count.
+# ─────────────────────────────────────────────────────────────────────────
+log "1c. the process environment"
+
+# The migration writes machine.json (it moves resticPath there), and must
+# not write the temporary identity with it: the host would keep applying
+# that profile's overrides after the variable is gone.
+for IDENTITY in existing absent; do
+    OVERRIDE_DATA="$WORK/override-$IDENTITY"
+    mkdir -p "$OVERRIDE_DATA"
+    cp "$WORK/incoming-v1.json" "$OVERRIDE_DATA/config.json"
+    [[ "$IDENTITY" == absent ]] || echo '{"version":1,"machineId":"studio-mac","resticPath":null}' \
+        > "$OVERRIDE_DATA/machine.json"
+    RESTIC_STATION_DATA_DIR="$OVERRIDE_DATA" RESTIC_STATION_MACHINE_ID=second-profile run_helper config upgrade
+    expect_rc 0
+    [[ "$(jq -r '.resticPath' "$OVERRIDE_DATA/machine.json")" == /usr/bin/restic ]] \
+        || fail "the migration did not write machine.json ($IDENTITY), so this proves nothing"
+    ON_DISK_ID="$(jq -r '.machineId' "$OVERRIDE_DATA/machine.json")"
+    RESTIC_STATION_DATA_DIR="$OVERRIDE_DATA" RESTIC_STATION_MACHINE_ID=second-profile run_helper config show
+    grep -qx 'machine: second-profile' "$OUT_FILE" || fail "RESTIC_STATION_MACHINE_ID was not used ($IDENTITY)"
+    RESTIC_STATION_DATA_DIR="$OVERRIDE_DATA" run_helper config show
+    grep -qx "machine: $ON_DISK_ID" "$OUT_FILE" || fail "without the variable the host is not $ON_DISK_ID"
+    if [[ "$IDENTITY" == existing ]]; then
+        [[ "$ON_DISK_ID" == studio-mac ]] || fail "the migration changed the host's identity to $ON_DISK_ID"
+    else
+        [[ "$ON_DISK_ID" != second-profile && "$ON_DISK_ID" =~ ^[a-z0-9-]+$ ]] \
+            || fail "the migration created machine.json with the identity \"$ON_DISK_ID\""
+    fi
+done
+ok "RESTIC_STATION_MACHINE_ID applies to the process and is never written to machine.json"
+
+# The data directory. The default itself is not run here: HOME does not move
+# it, so it is the real one of whoever runs this script. On macOS that is
+# also what XDG_STATE_HOME alone would reach.
+XDG_STATE="$WORK/xdg-state"
+XDG_STATE_HOME="$XDG_STATE" RESTIC_STATION_DATA_DIR="$WORK/env-data" run_helper config show
+expect_rc 0
+[[ -f "$WORK/env-data/machine.json" && ! -e "$XDG_STATE" ]] \
+    || fail "RESTIC_STATION_DATA_DIR does not win over XDG_STATE_HOME"
+if [[ "$(uname -s)" == Linux ]]; then
+    (unset RESTIC_STATION_DATA_DIR; XDG_STATE_HOME="$XDG_STATE" run_helper config show; expect_rc 0)
+    [[ -f "$XDG_STATE/restic-station/machine.json" ]] || fail "XDG_STATE_HOME does not pick the data directory"
+fi
+
+# restic's cache, as a restic started by the helper is told of it.
+CACHE_DATA="$WORK/cache-data"
+mkdir -p "$CACHE_DATA"
+cat > "$WORK/cache-restic" <<SH
+#!/bin/sh
+if [ "\$1" = "version" ]; then echo '{"version":"0.18.1","go_version":"go1","go_os":"any","go_arch":"any"}'; exit 0; fi
+printf '%s\n' "\$RESTIC_CACHE_DIR" > "$WORK/cache-dir-seen"
+echo '[]'
+SH
+chmod +x "$WORK/cache-restic"
+cp "$WORK/exported-config.json" "$CACHE_DATA/config.json"
+printf '{"version":1,"machineId":"cache-host","resticPath":"%s"}\n' "$WORK/cache-restic" > "$CACHE_DATA/machine.json"
+printf '%s' "$SECRET_PASSWORD" \
+    | RESTIC_STATION_DATA_DIR="$CACHE_DATA" RESTIC_STATION_SECRET_BACKEND=file \
+        "$HELPER" secret set --dest "$PRIMARY_ID" >>"$COMBINED_LOG" 2>&1 || fail "could not store the fixture password"
+RESTIC_STATION_DATA_DIR="$CACHE_DATA" RESTIC_STATION_SECRET_BACKEND=file XDG_CACHE_HOME="$WORK/xdg-cache" \
+    run_helper snapshots list --set "$SET_ID"
+expect_rc 0
+case "$(uname -s)" in
+    Linux) EXPECTED_CACHE="$WORK/xdg-cache/restic-station/restic" ;;
+    *) EXPECTED_CACHE="$HOME/Library/Caches/net.herila.ResticStation/restic" ;;
+esac
+[[ "$(cat "$WORK/cache-dir-seen")" == "$EXPECTED_CACHE" ]] \
+    || fail "restic was given the cache directory $(cat "$WORK/cache-dir-seen"), expected $EXPECTED_CACHE"
+ok "the data and cache directories come from the helper's own environment"
 
 # ─────────────────────────────────────────────────────────────────────────
 # 2. config validate: every set disabled here still exits 0, and says so.

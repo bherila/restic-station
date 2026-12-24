@@ -145,6 +145,11 @@ it was macOS-only, because on Linux a `/bin/sh -c` child's termination was
 not observed while a descendant lived (#149) and the scenario could not be
 set up.
 
+### Process environment
+A Core test never changes the process environment. Swift Testing runs suites in parallel in one process, and code under test reads `ProcessInfo.environment` from any of them; glibc's `setenv` can move the block of variables and free the old one during such a read, which crashed the Core suite on Linux (signal 11 in `strlen`). A lock between the tests that set variables is not enough, because the readers do not take it. Inject the environment instead (`MachineStore(paths:environment:)`, `AppPaths.default(environment:)`), and assert in `scripts/headless-cli-test.sh` §1c, against the real binary, that the process's own variables are what is used. `TestEnvironmentHygieneTests` fails if a Core test calls `setenv`.
+
+The Helper tests still set `RESTIC_STATION_DATA_DIR` in process, through `TestEnvironmentLock`. The same race is possible in principle, but glibc frees the block only when it has to grow, and setting and clearing one variable never makes it grow twice. Do not add a second variable there.
+
 ### Fixture conventions
 `Core/Tests/ResticStationCoreTests/Fixtures/` — restic output fixtures are copied verbatim from `docs/fixtures/` (captured from restic 0.18.1; see restic-cli.md). Load via `Bundle.module` (declare `resources: [.copy("Fixtures")]` in Package.swift). Every parser has a test decoding its fixture; NDJSON parsers additionally get a partial-line-buffering test (feed the fixture in random-sized chunks, expect identical parse) and an unknown-`message_type` tolerance test.
 

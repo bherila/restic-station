@@ -739,10 +739,22 @@ RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split status --json
 jq -e '.data | .notes == [] and .configMigration.fromVersion == 4 and .configMigration.toVersion == 5
         and (.configMigration.message | contains("reads v5")) and .health == "warning"' "$OUT_FILE" >/dev/null \
     || fail "status --json dropped the warning about hosts that read only v4 when the file went from v6 to v5"
+# Acknowledging is of that version, and nothing goes back to naming v6.
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split config acknowledge-migration --json
+expect_rc 0
+jq -e '.data | .hadMigration == true and .fromVersion == 4 and .toVersion == 5' "$OUT_FILE" >/dev/null \
+    || fail "config acknowledge-migration --json does not name the version status named: $(jq -c '.data' "$OUT_FILE")"
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split status --json
+jq -e '.data.configMigration | .acknowledged == true and .fromVersion == 4 and .toVersion == 5' "$OUT_FILE" >/dev/null \
+    || fail "status --json names another version once the migration is acknowledged: $(jq -c '.data.configMigration' "$OUT_FILE")"
 jq -n "$V6_RECORD | .fromVersion = 5" > "$V6_DIR/state/config-migration.json"
 RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split status --json
 jq -e '.data.configMigration == null' "$OUT_FILE" >/dev/null \
     || fail "status --json still warns hosts that read v5 after the file went back to v5"
+RESTIC_STATION_DATA_DIR="$V6_DIR" run_helper_split config acknowledge-migration --json
+expect_rc 0
+jq -e '.data | .hadMigration == false and .toVersion == null' "$OUT_FILE" >/dev/null \
+    || fail "config acknowledge-migration --json acknowledges a migration that status does not report"
 
 RESTIC_STATION_DATA_DIR="$FIXTURE" run_helper_split secret list --json
 expect_rc 0
