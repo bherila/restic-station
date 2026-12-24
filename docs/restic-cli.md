@@ -227,11 +227,13 @@ restic -r <secondaryRepo> snapshots --json --no-lock
 - If either answer fails, is cut short or cannot be parsed, the copy is recorded as failed without running, which also withholds that mirror's retention. Falling back to a plain copy could cause the loss this prevents.
 - A plain `copy` lists both repositories itself, under locks that keep other machines from removing snapshots. A copy that named snapshots acted on an earlier reading, so both are read again after it:
 
-  | What the second reading shows | Result |
+  | Copy and second reading | Result |
   |---|---|
-  | The mirror has every snapshot now on the primary | as after a plain copy |
-  | It lacks one that the first reading showed on the primary, or either repository cannot be read | the copy is a warning; `lastSyncedAt` stays, and retention is withheld on that mirror and on the primary |
-  | It lacks only snapshots that reached the primary since the first reading | the copy is a success; the rest as in the row above |
+  | The mirror has every snapshot that either reading showed on the primary | as after a plain copy |
+  | It lacks one that the first reading showed on the primary, or either repository cannot be read. This includes one that the second reading no longer shows, because before 0.20 `snapshots` leaves out an unreadable snapshot without an error | the copy is a warning; `lastSyncedAt` stays, and retention is withheld on that mirror and on the primary |
+  | restic exited 0 but its output was cut short, so there is no second reading | the copy is a warning; the rest as in the row above |
+  | It lacks only snapshots that reached the primary since the first reading | the copy is a success, and those are copied straight away, in up to three rounds per run, each with its own run record. If more keep arriving, or a later round fails: `lastSyncedAt` stays, and retention is withheld on that mirror and on the primary |
+  | The first copy failed | as after any failed copy: that mirror's retention is withheld, the primary's is not |
 - One copy names at most 8,000 ids. The rest follow with the next backups, and until then the same check withholds retention.
 - `--no-lock`, because nothing is deleted on this evidence, and a stale lock is for the copy's own `unlock` and retry to clear.
 - A snapshot removed from the primary after the reads is ignored by `copy` before 0.20 and fails it from 0.20.

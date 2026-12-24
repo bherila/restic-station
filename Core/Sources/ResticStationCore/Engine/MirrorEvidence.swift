@@ -268,14 +268,17 @@ enum MirrorCopySelection: Equatable, Sendable {
         case overtaken(Int)
     }
 
-    /// Whether both repositories, read again after the copy, agree. What has
-    /// left the primary since is not missed.
+    /// Whether the mirror, read again after the copy, has every snapshot of
+    /// either reading of the primary. One that the later reading lacks still
+    /// counts: before 0.20 restic leaves out a snapshot it cannot read without
+    /// an error, so its absence does not prove that it was removed.
     static func afterCopy(
         considered: Set<SnapshotRecord.Content>, primary: [SnapshotRecord], mirror: [SnapshotRecord]
     ) -> AfterCopy {
-        let missing = Set(primary.map(\.content)).subtracting(mirror.map(\.content))
-        let overlooked = missing.intersection(considered).count
+        let held = Set(mirror.map(\.content))
+        let overlooked = considered.subtracting(held).count
         if overlooked > 0 { return .incomplete(overlooked) }
-        return missing.isEmpty ? .complete : .overtaken(missing.count)
+        let new = Set(primary.map(\.content)).subtracting(held).count
+        return new == 0 ? .complete : .overtaken(new)
     }
 }

@@ -236,6 +236,10 @@ public final class BackupEngine: Sendable {
     /// check of the primary (`docs/scheduling.md` §Check scheduling).
     static let secondaryCheckEveryNChecks = 4
 
+    /// How often one run copies to a mirror while other machines keep adding
+    /// snapshots to the primary during the copy (#238).
+    static let maximumCopyRounds = 3
+
     /// Fallback for `CheckPolicy.readDataSubsetSlices` when a set has no
     /// `checkPolicy` (`docs/data-model.md`: default 20).
     static let defaultCheckSlices = 20
@@ -700,27 +704,44 @@ public final class BackupEngine: Sendable {
                 fromDestination: primary,
                 expectedExecutableIdentity: boundedCopyExecutable?.identity
             )
-            let copyResult = await performChild(
-                kind: .copy,
-                setId: set.id,
-                destination: secondary,
-                trigger: trigger,
-                groupId: groupId,
-                phase: "copying-\(secondary.id.uuidString)",
-                // `-r` is the DESTINATION, `--from-repo` is the SOURCE.
-                command: .copy(
-                    toRepo: secondary.repoURL,
-                    fromRepo: primary.repoURL,
-                    snapshotIDs: copySnapshotIDs
-                ),
-                invocation: copyInvocation,
-                streamProgress: false,
-                chooseCommand: { [self] in
-                    await copyCommand(
-                        from: primary, to: secondary, requested: copySnapshotIDs, invocation: copyInvocation
-                    )
-                }
-            )
+            func copyOnce() async -> RecordedChildResult {
+                await performChild(
+                    kind: .copy,
+                    setId: set.id,
+                    destination: secondary,
+                    trigger: trigger,
+                    groupId: groupId,
+                    phase: "copying-\(secondary.id.uuidString)",
+                    // `-r` is the DESTINATION, `--from-repo` is the SOURCE.
+                    command: .copy(
+                        toRepo: secondary.repoURL,
+                        fromRepo: primary.repoURL,
+                        snapshotIDs: copySnapshotIDs
+                    ),
+                    invocation: copyInvocation,
+                    streamProgress: false,
+                    chooseCommand: { [self] in
+                        await copyCommand(
+                            from: primary, to: secondary, requested: copySnapshotIDs, invocation: copyInvocation
+                        )
+                    }
+                )
+            }
+            var copyResult = await copyOnce()
+            // A success that left snapshots behind missed only ones that
+            // reached the primary during the copy. Another machine that backs
+            // up at the same time every day would then hold retention back
+            // every day, so copy those too. The next copy is short.
+            let behindOnOtherMirrors = snapshotsLeftBehind
+            for _ in 1..<Self.maximumCopyRounds {
+                guard case .completed(let earlier) = copyResult, earlier.child.status == .success,
+                      earlier.leftSnapshotsBehind, earlier.infrastructureFailureReason == nil
+                else { break }
+                children.append(earlier.child)
+                // Holds unless the last round ends with nothing left behind.
+                snapshotsLeftBehind = true
+                copyResult = await copyOnce()
+            }
             let copy: ChildRun
             switch copyResult {
             case .completed(let child):
@@ -773,11 +794,12 @@ public final class BackupEngine: Sendable {
             }
             if copy.leftSnapshotsBehind {
                 logWarning(
-                    "BackupEngine: the primary has new snapshots since the copy to \"\(secondary.label)\" was "
-                        + "prepared — withholding sync marker and retention"
+                    "BackupEngine: the primary keeps gaining snapshots during the copy to "
+                        + "\"\(secondary.label)\" — withholding sync marker and retention"
                 )
                 continue
             }
+            snapshotsLeftBehind = behindOnOtherMirrors
             markSynced(secondary)
 
             switch await forgetChild(
@@ -4699,8 +4721,7 @@ public final class BackupEngine: Sendable {
                             return .doubtful("After the copy, \(missing) of the primary's snapshots "
                                 + "\(missing == 1 ? "is" : "are") not on the mirror. The next backup copies what is missing.")
                         case .overtaken(let missing):
-                            return .overtaken("\(missing) new on the primary since this copy was prepared. "
-                                + "The next backup copies what is missing; until then nothing is pruned.")
+                            return .overtaken("\(missing) new on the primary since this copy was prepared.")
                         }
                     } catch {
                         return .doubtful(copyPreflightFailure(
@@ -5216,17 +5237,20 @@ public final class BackupEngine: Sendable {
                 status = .failed
                 errorSummary = outcome.status.userFacingMessage
             }
+            // Until confirmed, a copy that ran on an earlier choice is taken to
+            // have left some behind, also when restic's own answer is a
+            // warning. A failed one is like any failed copy: a broken mirror
+            // must not stop the primary's retention for good.
+            leftSnapshotsBehind = confirm != nil && status != .failed
             if status == .success, let confirm {
                 switch await confirm() {
                 case .complete:
-                    break
+                    leftSnapshotsBehind = false
                 case .doubtful(let reason):
-                    leftSnapshotsBehind = true
                     status = .warning
                     errorSummary = reason
                     logWriter?.appendLine(reason)
                 case .overtaken(let reason):
-                    leftSnapshotsBehind = true
                     logWriter?.appendLine(reason)
                 }
             }
