@@ -483,6 +483,11 @@ struct MirrorEvidenceTests {
                 reachableSecondaries: [true]
             )
             defer { env.cleanUp() }
+            // Answered before the lock: a running backup must not hide it.
+            try FileManager.default.createDirectory(at: env.paths.locksDir, withIntermediateDirectories: true)
+            let held = FileLock(path: env.paths.setLockFile(setId: T.setId))
+            #expect(held.acquire() == .acquired)
+            defer { held.release() }
 
             let result = await env.engine.runPruneRepository(set: env.set, destination: env.secondaries[0])
 
