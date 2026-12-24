@@ -837,7 +837,7 @@ extension CLIFailure {
         case .busy:
             return CLIFailure(
                 code: .setBusy,
-                message: "Another operation is using this backup set or removing data on this machine. "
+                message: "Another operation on this machine is using this backup set, removing data or saving a preview. "
                     + "Nothing was removed.",
                 details: details
             )

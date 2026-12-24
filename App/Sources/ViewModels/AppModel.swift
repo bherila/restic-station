@@ -92,6 +92,9 @@ final class AppModel: ObservableObject {
     /// acknowledging. Mirrored from `stateWatcher` so views observing only
     /// this model redraw when it appears or clears.
     @Published private(set) var unacknowledgedConfigMigration: ConfigMigrationRecord?
+    /// Why the last answer to that warning was not recorded. Shown in its
+    /// banner.
+    @Published private(set) var migrationAcknowledgementError: String?
     /// Set by `upgradeConfigSchema()`: from then on a reload may migrate.
     private var schemaUpgradeConfirmed = false
     /// True only when config.json itself failed to load or reload. Kept
@@ -398,16 +401,26 @@ final class AppModel: ObservableObject {
 
     /// Clears the post-migration warning once every machine sharing the
     /// config runs a build that reads it.
+    ///
+    /// Only the warning the banner showed. One that another process has
+    /// replaced since stays, and the banner says why.
     func acknowledgeConfigMigration() {
+        guard let shown = unacknowledgedConfigMigration else { return }
+        var failure: String?
         do {
-            // The version the banner named.
-            try stateStore.acknowledgeConfigMigration(forFileAt: unacknowledgedConfigMigration?.toVersion)
+            try configStore.acknowledgeMigration(shown: shown)
+        } catch ConfigStoreError.writeLockBusy {
+            failure = "Another process is changing config.json, so this was not recorded. Try again."
+        } catch ConfigStoreError.migrationWarningChanged {
+            failure = "config.json changed after this warning was shown, so your answer was not recorded. "
+                + "Read the warning again. If it still says the same, reload settings first."
         } catch {
-            lastConfigError = "Could not record the acknowledgement in "
-                + "\(paths.configMigrationFile.path): \(error)"
+            failure = "Could not record the acknowledgement in \(paths.configMigrationFile.path): \(error)"
         }
         stateWatcher.reloadNow()
         recomputeDerivedState()
+        // Last, because a changed warning clears it.
+        migrationAcknowledgementError = failure
     }
 
     // MARK: - Config
@@ -728,6 +741,7 @@ final class AppModel: ObservableObject {
             .flatMap { $0.needsAcknowledgement ? $0.current(forFileAt: onDiskVersion) : nil }
         if unacknowledgedConfigMigration != migration {
             unacknowledgedConfigMigration = migration
+            migrationAcknowledgementError = nil
         }
         let currentDate = now()
         // Resolved, not raw: a set this machine does not run has no health
