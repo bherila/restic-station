@@ -230,9 +230,9 @@ restic -r <secondaryRepo> snapshots --json --no-lock
   | What the second reading shows | Result |
   |---|---|
   | The mirror has every snapshot now on the primary | as after a plain copy |
-  | It lacks one that the first reading showed on the primary, or either repository cannot be read | the copy is a warning; `lastSyncedAt` stays and that mirror's retention is withheld |
-  | It lacks only snapshots that reached the primary since the first reading | the copy is a success; `lastSyncedAt` stays, and retention is withheld on that mirror and on the primary, as after a bounded copy |
-- One copy names at most 8,000 ids. The rest follow with the next backups, and until then the same check withholds that mirror's retention.
+  | It lacks one that the first reading showed on the primary, or either repository cannot be read | the copy is a warning; `lastSyncedAt` stays, and retention is withheld on that mirror and on the primary |
+  | It lacks only snapshots that reached the primary since the first reading | the copy is a success; the rest as in the row above |
+- One copy names at most 8,000 ids. The rest follow with the next backups, and until then the same check withholds retention.
 - `--no-lock`, because nothing is deleted on this evidence, and a stale lock is for the copy's own `unlock` and retry to clear.
 - A snapshot removed from the primary after the reads is ignored by `copy` before 0.20 and fails it from 0.20.
 - Nothing is removed from the mirror. Duplicates made by earlier versions are recognised by `copy` and age out as before.

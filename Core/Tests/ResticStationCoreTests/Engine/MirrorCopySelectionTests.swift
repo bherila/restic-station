@@ -218,16 +218,14 @@ struct MirrorCopySelectionTests {
         let copyArgv = T.copyArgv(to: mirror.repoURL, from: env.primary.repoURL, snapshotIDs: [Self.hash(23)])
         fake.script = Self.backup(env)
             + [.init(argvPrefix: [T.resticPath] + copyArgv, onRun: { fake.copyListings[mirror.repoURL] = after })]
-            + Self.forget(env.primary)
 
         guard case .completed(let status, _, let children) = await env.engine.runSet(env.set, trigger: .scheduled) else {
             Issue.record("the run did not complete")
             return
         }
         #expect(status == .warning)
-        #expect(children.map(\.kind) == [.backup, .copy, .prune])
+        #expect(children.map(\.kind) == [.backup, .copy])
         #expect(fake.script.isEmpty)
-        #expect(!env.resticArgvs.contains { $0.contains("forget") && $0.contains(mirror.repoURL) })
         #expect(env.repoStatus(mirror)?.lastSyncedAt == nil)
         #expect(env.entries(kind: .copy).first?.errorSummary?.contains(says) == true)
     }
@@ -369,9 +367,10 @@ struct MirrorCopySelectionTests {
         )
         fake.script = Self.backup(env)
             + [.init(argvPrefix: [T.resticPath] + copyArgv, onRun: { fake.copyListings[mirror.repoURL] = copied })]
-            + Self.forget(env.primary)
         _ = await env.engine.runSet(env.set, trigger: .scheduled)
         #expect(fake.script.isEmpty)
+        // What was not copied yet must stay on the primary.
+        #expect(!env.resticArgvs.contains { $0.contains("forget") })
         #expect(env.resticArgvs.first { $0.contains("copy") } == [T.resticPath] + copyArgv)
         #expect(env.entries(kind: .copy).first?.status == .warning)
         #expect(env.repoStatus(mirror)?.lastSyncedAt == nil)

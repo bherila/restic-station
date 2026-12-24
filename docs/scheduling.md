@@ -389,9 +389,9 @@ adding another layer of revalidation.
    because a peer snapshot omitted from the copy must stay recoverable at the
    source. Retention resuming is the signal that a run was unbounded. A later
    copy that names snapshots only to avoid duplicates is not pinned: both
-   repositories are read again after it, and if the primary has gained a
-   snapshot that the mirror lacks, retention is withheld on that mirror and
-   on the primary (`docs/restic-cli.md` §Copying after a purge).
+   repositories are read again after it, and unless the mirror then has every
+   snapshot of the primary, retention is withheld on that mirror and on the
+   primary (`docs/restic-cli.md` §Copying after a purge).
 3. **The watermark is asymmetric.** Losing one costs a single idempotent
    `rewrite --forget` that restic reports as a no-op. *Fabricating* one skips
    real work permanently. So a watermark may only be written from evidence
