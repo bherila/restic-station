@@ -20,6 +20,14 @@ import Foundation
 /// So ownership is explicit: ``AsyncGate`` holds a boolean and a queue of
 /// waiters, the caller's work runs *outside* the gate's isolation, and the
 /// gate is released only after the environment has been restored.
+///
+/// ## Only this one variable
+///
+/// The gate does not cover readers: code under test reads the environment
+/// from every suite. That is safe on glibc only while a single variable is
+/// set and cleared, which never makes the block of variables grow and move
+/// (`docs/testing.md` §Process environment). Prefer the CLI scripts, which
+/// run the real binary, for anything that needs another variable.
 private actor AsyncGate {
     private var isHeld = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
