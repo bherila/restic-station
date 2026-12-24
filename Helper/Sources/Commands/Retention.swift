@@ -5,7 +5,7 @@ import ResticStationCore
 /// `retention …` — read-only questions about a set's retention policy.
 ///
 /// There is no `retention apply`: manual retention apply is contained until
-/// #82 and #111 land (`docs/cli-json.md` §Confirmation capabilities), and
+/// #82 lands (`docs/cli-json.md` §Confirmation capabilities), and
 /// scheduled retention runs through `run-set --kind backup` and `tick`.
 struct Retention: AsyncParsableCommand {
     static let configuration = CommandConfiguration(

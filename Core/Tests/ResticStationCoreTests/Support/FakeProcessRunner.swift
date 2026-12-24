@@ -55,6 +55,7 @@ final class FakeProcessRunner: ProcessRunning, @unchecked Sendable {
     private var _script: [Expectation]
     private var _invocations: [(argv: [String], env: [String: String]?, stdin: Data?)] = []
     private var _datalessPolicies: [(argv: [String], policy: DatalessFileReads?)] = []
+    private var _timeouts: [TimeInterval?] = []
 
     init(script: [Expectation] = []) {
         self._script = script
@@ -68,6 +69,11 @@ final class FakeProcessRunner: ProcessRunning, @unchecked Sendable {
     private(set) var invocations: [(argv: [String], env: [String: String]?, stdin: Data?)] {
         get { withLock { _invocations } }
         set { withLock { _invocations = newValue } }
+    }
+
+    /// The wall-clock timeout each call was given, nil for none.
+    var timeouts: [TimeInterval?] {
+        withLock { _timeouts }
     }
 
     /// The ``DatalessFileReads`` each call asked for, nil for a call that
@@ -110,6 +116,7 @@ final class FakeProcessRunner: ProcessRunning, @unchecked Sendable {
         withLock {
             _invocations.append((argv, env, stdin))
             _datalessPolicies.append((argv, datalessFiles))
+            _timeouts.append(timeout)
         }
 
         guard let expectation = withLock({ () -> Expectation? in

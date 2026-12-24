@@ -5,35 +5,30 @@
 ///
 /// ## Why
 ///
-/// `BackupEngine.runPrune` is the manual path, and it carries two defects
-/// that the scheduled path does not:
+/// `BackupEngine.runPrune` is the manual path, and it carries a defect that
+/// the scheduled path does not: **no exact plan crosses the app/helper
+/// boundary.** The confirmation the operator reads is built from a dry run,
+/// but only the configuration fingerprint is forwarded; the helper then
+/// re-derives the policy against whatever repository state exists at apply
+/// time. A backup landing between preview and confirm changes the removal
+/// set from the one that was authorized — issue #82.
 ///
-/// 1. **Its mirror-safety proof is a persisted wall-clock comparison**
-///    (`mirrorSyncedAt >= primarySyncedAt`), which a clock rollback, a
-///    copied state directory, or an external repository change can satisfy
-///    while the mirror is genuinely behind — issue #111.
-/// 2. **No exact plan crosses the app/helper boundary.** The confirmation
-///    the operator reads is built from a dry run, but only the
-///    configuration fingerprint is forwarded; the helper then re-derives
-///    the policy against whatever repository state exists at apply time.
-///    A backup landing between preview and confirm changes the removal set
-///    from the one that was authorized — issue #82.
+/// It used to carry a second one: it judged a mirror caught up by comparing
+/// persisted wall-clock times. Since #111 it and reclaim space compare live
+/// listings of both repositories under the set lock instead
+/// (``RepositoryEvidence``), judge every mirror before changing anything,
+/// and prune the primary last. That removes an obstacle to re-enabling this;
+/// it does not re-enable it.
 ///
-/// Scheduled retention inside `runSet` has neither defect: it prunes a
-/// mirror only when *this run's* copy to it succeeded — a live proof, not a
-/// stored timestamp — and it orders secondaries before the primary. So
-/// disabling the manual path removes both defects from the shipping
-/// *retention* path rather than deferring them behind a flag.
-/// (`runPruneRepository` — reclaim space — keeps the same timestamp
-/// comparison, but there it is defense in depth rather than the load-bearing
-/// proof: reclaim only drops packs unreferenced within that one repository,
-/// so a behind mirror's extra snapshots keep their data. #111 tracks it.)
+/// Scheduled retention inside `runSet` does not have the remaining defect:
+/// there is no preview for its policy to drift from. It prunes a mirror only
+/// when *this run's* copy to it succeeded, and it orders secondaries before
+/// the primary.
 ///
 /// ## What this costs
 ///
-/// Timing, not capability. A mirror that is behind was already refused by
-/// the manual path's own freshness guard, so nothing that used to work
-/// stops working. A mirror that is caught up has its retention applied
+/// Timing, not capability. A mirror that is behind is refused by the manual
+/// path's own mirror check, so nothing that used to work stops working. A mirror that is caught up has its retention applied
 /// after the next successful backup run's copy to it, and the primary's is
 /// applied at the end of every backup run — scheduled tick and hand-started
 /// Back Up Now alike, since `runSet` applies retention regardless of
@@ -62,12 +57,12 @@
 /// `BackupEngine.runPruneUnchecked(_:expectedExecutableIdentity:)` through
 /// `@testable`, which is unreachable from any shipping caller.
 ///
-/// Re-enabling this is the acceptance criterion for #111 and #82 together.
+/// Re-enabling this is the acceptance criterion for #82.
 public enum ManualRetentionApplyAvailability {
-    /// Always `false` for now. When #111 and #82 land, this becomes a real
-    /// condition rather than a constant, and the two issues' proofs — live
-    /// repository synchronization and an exact plan token — become its
-    /// preconditions.
+    /// Always `false` for now. When #82 lands, this becomes a real condition
+    /// rather than a constant, with an exact plan token as its precondition.
+    /// The other one, live evidence that each mirror is caught up, is in
+    /// place (#111).
     public static let isEnabled = false
 
     /// Operator-facing explanation. Shared by the CLI refusal, the app's

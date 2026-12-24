@@ -81,7 +81,7 @@ struct RunSet: AsyncParsableCommand {
             // is `false` — the gate at the top of `run()` refuses first.
             // Kept intact rather than deleted: this is the authorization
             // half (--expected-config validation, executable pinning) that
-            // re-enablement (#111/#82) restores, and rewriting it from
+            // re-enablement (#82) restores, and rewriting it from
             // scratch then is riskier than carrying it dark now. The
             // ManualRunOutcome handler and `isLockBusy` below are reachable
             // only from here and are dark for the same reason.

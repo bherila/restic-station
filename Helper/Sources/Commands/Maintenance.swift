@@ -125,7 +125,7 @@ struct MaintenancePrune: AsyncParsableCommand, JSONRenderable {
         )
         let status = try Self.status(
             result,
-            setId: set,
+            set: backupSet,
             destination: destination,
             context: context
         )
@@ -230,10 +230,11 @@ struct MaintenancePrune: AsyncParsableCommand, JSONRenderable {
 
     private static func status(
         _ result: PruneRepositoryResult,
-        setId: UUID,
+        set: BackupSet,
         destination: Destination,
         context: HelperContext
     ) throws -> RunStatus {
+        let setId = set.id
         switch result {
         case .completed(let status):
             return status
@@ -255,12 +256,14 @@ struct MaintenancePrune: AsyncParsableCommand, JSONRenderable {
                 message: CLIFailure.bounded("The prune was refused: \(detail)"),
                 details: CLIErrorDetails(setId: setId, destinationId: destination.id)
             )
-        case .skipped(.staleMirror):
+        case .skipped(.staleMirror(let refusal)):
             throw CLIFailure(
                 code: .operationNotAllowed,
-                message: "Mirror \"\(destination.label)\" is behind its primary; sync it before pruning.",
+                message: CLIFailure.bounded(refusal.message(mirrorLabel: destination.label)),
                 details: CLIErrorDetails(setId: setId, destinationId: destination.id)
             )
+        case .skipped(.mirrorUnverified(let error)):
+            throw CLIFailure.classifyMirrorCheck(error, set: set, mirror: destination)
         case .skipped(.previewChanged):
             throw previewChangedFailure(setId: setId, destinationId: destination.id)
         case .skipped(.previewExpired):

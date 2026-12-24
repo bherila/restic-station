@@ -61,7 +61,7 @@ enum RetentionPresentation {
 ///   (`docs/architecture.md`'s read-only exception). It writes nothing and
 ///   produces no run record.
 /// - Apply is **contained in this build** and the control is disabled; the
-///   helper refuses `run-set --kind prune` outright (#111/#82). See
+///   helper refuses `run-set --kind prune` outright (#82). See
 ///   ``ManualRetentionApplyAvailability``. When it is re-enabled it runs a
 ///   **fresh** dry-run of its own, quotes those counts in the confirmation,
 ///   and then hands the real work to the helper — so the numbers the user
