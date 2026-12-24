@@ -108,6 +108,15 @@ READS=$("$APP/Contents/MacOS/restic-station-helper" version --json | jq -er '.da
     || die "the embedded helper does not report newestReadableConfigSchemaVersion"
 case $READS in ''|*[!0-9]*|0) die "newestReadableConfigSchemaVersion '$READS' is not a positive integer" ;; esac
 
+# Whether to write the extra entry for builds from main (see further down).
+# Those are numbered 6, and Sparkle offers only a higher number, so a release
+# at 6 or below would never reach them however it is declared.
+MAIN_ENTRY=no
+if [ "$SCHEMA" -lt 6 ] && [ "$READS" -ge 6 ]; then
+    MAIN_ENTRY=yes
+    [ "$BUILD" -gt 6 ] || die "build $BUILD would not be offered to builds from main, which are numbered 6 — set CURRENT_PROJECT_VERSION to 7 or higher"
+fi
+
 # Releases carry the pinned self-signed identity, never an ad-hoc signature:
 # its stable designated requirement is what keeps Full Disk Access across
 # updates (docs/release.md §3). The check lives in sign-release.sh.
@@ -186,7 +195,7 @@ EOF
 # 6 (sparkle:minimumUpdateVersion) and, between entries of the same version,
 # takes the first, so it must come first. docs/release.md §Updates.
 ITEMS=$(item "$SCHEMA")
-if [ "$SCHEMA" -lt 6 ] && [ "$READS" -ge 6 ]; then
+if [ "$MAIN_ENTRY" = yes ]; then
     MAIN_ONLY=$'\n      <sparkle:minimumUpdateVersion>6</sparkle:minimumUpdateVersion>'
     ITEMS="$(item 6 "$MAIN_ONLY")
 $ITEMS"

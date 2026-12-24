@@ -235,7 +235,8 @@ A `main` build numbered 6 takes the first. Later releases take it too, and
 their gate offers it normally. Two limits:
 
 - The release must have a build number of at least **7**. Sparkle does not
-  offer build 6 to a build that is already 6.
+  offer build 6 to a build that is already 6, so `make-appcast.sh` refuses to
+  write these entries for a lower one.
 - A `main` build made after schema 6 arrived but before the version was set to
   0.1.5 is numbered **5**. Sparkle cannot tell it from v0.1.4, so it refuses
   the update and has to be replaced by hand once.
