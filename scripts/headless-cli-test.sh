@@ -193,7 +193,7 @@ RESTIC_STATION_DATA_DIR="$MAC_DATA" run_helper config upgrade
 expect_rc 0
 RESTIC_STATION_DATA_DIR="$MAC_DATA" run_helper config export --out "$WORK/exported-config.json"
 expect_rc 0
-grep -q '"version" : 6' "$WORK/exported-config.json" || fail "exported config is not v6 after config upgrade"
+grep -q '"version" : 5' "$WORK/exported-config.json" || fail "exported config is not v5 after config upgrade"
 jq -e '.resticPath == null' "$WORK/exported-config.json" >/dev/null \
     || fail "the export after config upgrade still carries this host's resticPath"
 ok "after config upgrade, export writes a v5 config without the host-local resticPath to --out"
@@ -234,9 +234,46 @@ cat > "$WORK/incoming-v1.json" <<EOF
 EOF
 RESTIC_STATION_DATA_DIR="$V1_IMPORT_DATA" run_helper config import "$WORK/incoming-v1.json"
 expect_rc 0
-grep -q '"version" : 6' "$V1_IMPORT_DATA/config.json" || fail "v1 import was not migrated to v6 on disk"
+grep -q '"version" : 5' "$V1_IMPORT_DATA/config.json" || fail "v1 import was not migrated to v5 on disk"
 [[ -f "$V1_IMPORT_DATA/config.v1.backup.json" ]] || fail "v1 import did not write config.v1.backup.json"
-ok "importing a v1 file migrates it to v6 and writes config.v1.backup.json (T24's migration, reused)"
+ok "importing a v1 file migrates it to v5 and writes config.v1.backup.json (T24's migration, reused)"
+
+# A v6 file, which only builds from main ever wrote, is exported and imported
+# as v5, so an older host can read the result.
+V6_DATA="$WORK/v6-data"
+mkdir -p "$V6_DATA"
+jq '.version = 6' "$WORK/exported-config.json" > "$V6_DATA/config.json"
+cp "$V6_DATA/config.json" "$WORK/v6-config.before"
+RESTIC_STATION_DATA_DIR="$V6_DATA" run_helper config export --out "$WORK/exported-from-v6.json"
+expect_rc 0
+cmp -s "$WORK/exported-from-v6.json" "$WORK/exported-config.json" || fail "the export of a v6 config is not its v5 form"
+cmp -s "$V6_DATA/config.json" "$WORK/v6-config.before" || fail "exporting a v6 config rewrote it"
+RESTIC_STATION_DATA_DIR="$V6_DATA" run_helper config import "$WORK/v6-config.before"
+expect_rc 0
+[[ "$(jq -r '.version' "$V6_DATA/config.json")" == 5 ]] || fail "importing a v6 file did not install it as v5"
+cmp -s "$V6_DATA/config.v6.backup.json" "$WORK/v6-config.before" || fail "the replaced v6 file was not backed up"
+ok "a v6 config is exported and imported as v5"
+
+# Importing over a file this helper is too old to read says so: the settings it
+# can compare are the same, and "no changes" would hide what is being dropped.
+V7_DATA="$WORK/v7-data"
+mkdir -p "$V7_DATA"
+jq '.version = 7 | .newerSetting = "kept only in the backup"' "$WORK/exported-config.json" > "$V7_DATA/config.json"
+cp "$V7_DATA/config.json" "$WORK/v7-config.before"
+RESTIC_STATION_DATA_DIR="$V7_DATA" run_helper config import "$WORK/exported-config.json" --dry-run
+expect_rc 0
+grep -q "installed config.json is at schema v7, newer than this helper reads" "$OUT_FILE" \
+    || fail "config import --dry-run does not say it would replace a newer config"
+! grep -qx "no changes" "$OUT_FILE" || fail "config import --dry-run over a newer config says \"no changes\""
+cmp -s "$V7_DATA/config.json" "$WORK/v7-config.before" || fail "config import --dry-run changed a newer config"
+RESTIC_STATION_DATA_DIR="$V7_DATA" run_helper config import "$WORK/exported-config.json"
+expect_rc 0
+grep -q "installed config.json is at schema v7, newer than this helper reads" "$OUT_FILE" \
+    || fail "config import does not say it replaced a newer config"
+! grep -qx "no changes" "$OUT_FILE" || fail "config import over a newer config says \"no changes\""
+V7_BACKUP="$(sed -n 's/^backed up the existing config (schema v7) to //p' "$OUT_FILE")"
+cmp -s "$V7_BACKUP" "$WORK/v7-config.before" || fail "config import did not name a backup that holds the newer config"
+ok "importing over a newer config names it and where it is kept"
 
 # ─────────────────────────────────────────────────────────────────────────
 # 1b. excludes: the host-local global exclusion list, including the
@@ -369,7 +406,7 @@ ALL_DISABLED_DATA="$WORK/all-disabled-data"
 mkdir -p "$ALL_DISABLED_DATA"
 cat > "$ALL_DISABLED_DATA/config.json" <<EOF
 {
-  "version": 6,
+  "version": 5,
   "resticPath": null,
   "showMenuBarIcon": true,
   "sets": [
@@ -441,7 +478,7 @@ make_status_fixture() {
     mkdir -p "$dir/state" "$dir/runs"
     cat > "$dir/config.json" <<EOF
 {
-  "version": 6,
+  "version": 5,
   "resticPath": null,
   "showMenuBarIcon": true,
   "sets": [
@@ -809,7 +846,7 @@ else
     echo "hello" > "$WORK/real-source/a.txt"
     cat > "$REAL_DATA/config.json" <<EOF
 {
-  "version": 6,
+  "version": 5,
   "resticPath": "$RESTIC_BIN",
   "showMenuBarIcon": true,
   "sets": [
@@ -873,6 +910,21 @@ EOF
     echo "$(cat "$OUT_FILE")" | jq -e '.data | .sets[0].lastBackup.status == "success"' >/dev/null \
         || fail "status did not reflect the real backup that just ran"
     ok "a real run-set backup is reflected by status --json"
+
+    # Neither a backup nor a tick rewrites a file at the retired v6.
+    jq '.version = 6' "$REAL_DATA/config.json" > "$WORK/real-v6.json"
+    cp "$WORK/real-v6.json" "$REAL_DATA/config.json"
+    BACKUPS_BEFORE="$(grep -c '"kind":"backup"' "$REAL_DATA/runs/index.jsonl")"
+    RESTIC_STATION_DATA_DIR="$REAL_DATA" run_helper run-set --set "$SET_ID" --kind backup
+    expect_rc 0
+    RESTIC_STATION_DATA_DIR="$REAL_DATA" run_helper tick
+    expect_rc 0
+    [[ "$(grep -c '"kind":"backup"' "$REAL_DATA/runs/index.jsonl")" -gt "$BACKUPS_BEFORE" ]] \
+        || fail "no backup was recorded with a v6 config"
+    cmp -s "$REAL_DATA/config.json" "$WORK/real-v6.json" || fail "a backup or a tick rewrote a v6 config.json"
+    [[ ! -e "$REAL_DATA/config.v6.backup.json" && ! -e "$REAL_DATA/state/config-migration.json" ]] \
+        || fail "a backup or a tick treated a v6 config as a migration"
+    ok "a v6 config backs up and ticks without being rewritten"
 
     RESTIC_STATION_DATA_DIR="$REAL_DATA" run_helper config export --out "$WORK/real-exported.json"
     if grep -qF -- "$SECRET_PASSWORD" "$WORK/real-exported.json"; then

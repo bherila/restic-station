@@ -473,7 +473,7 @@ struct AppModelMachineOverrideTests {
         // confirmed upgrade does, through the same migrating reload.
         await model.upgradeConfigSchema()
 
-        #expect(model.config.version == AppConfig.currentVersion)
+        #expect(model.config.version == AppConfig.baselineVersion)
         #expect(model.config.resticPath == nil)
         #expect(model.machine.resticPath == migratedPath)
         #expect(model.resticPath == migratedPath)
@@ -557,7 +557,7 @@ struct AppModelMachineOverrideTests {
 
         await model.upgradeConfigSchema()
 
-        #expect(model.config.version == AppConfig.currentVersion)
+        #expect(model.config.version == AppConfig.baselineVersion)
         #expect(model.pendingSchemaUpgrade == nil)
         #expect(model.machine.resticPath == migratedPath)
         #expect(model.configLoadError == nil)

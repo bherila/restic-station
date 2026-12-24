@@ -110,8 +110,8 @@ struct ConfigImportTests {
         let store = ConfigStore(paths: paths)
         let migration = store.migrateToCurrentVersion(decoded, originalBytes: v1JSON)
 
-        #expect(migration.backupWritten)
-        #expect(migration.config.version == AppConfig.currentVersion)
+        #expect(migration.backup == paths.configV1BackupFile)
+        #expect(migration.config.version == AppConfig.baselineVersion)
         #expect(migration.config.resticPath == nil)
         #expect(try MachineStore.persistentIdentity(paths: paths).load().resticPath == "/opt/homebrew/bin/restic")
         #expect(FileManager.default.fileExists(atPath: paths.configV1BackupFile.path))
@@ -221,7 +221,7 @@ struct ConfigImportTests {
 
         let preview = ConfigStore.previewMigration(decoded)
 
-        #expect(preview.version == AppConfig.currentVersion)
+        #expect(preview.version == AppConfig.baselineVersion)
         #expect(!FileManager.default.fileExists(atPath: paths.root.path))
     }
 }
@@ -248,9 +248,9 @@ struct ConfigExportTests {
     }
 
     @Test func aCurrentOrAbsentFileIsExported() {
-        let current = config(version: AppConfig.currentVersion, resticPath: "/usr/local/bin/restic")
+        let current = config(version: AppConfig.baselineVersion, resticPath: "/usr/local/bin/restic")
         #expect(ConfigExport.refusal(
-            for: ConfigInspection(config: current, onDiskVersion: AppConfig.currentVersion)
+            for: ConfigInspection(config: current, onDiskVersion: AppConfig.baselineVersion)
         ) == nil)
         #expect(ConfigExport.refusal(for: ConfigInspection(config: AppConfig(), onDiskVersion: nil)) == nil)
     }

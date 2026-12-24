@@ -52,6 +52,7 @@ import Testing
             "capabilitiesVersion", "application", "platform", "configSchema", "restic",
             "features", "scheduler", "secretBackend", "safetyClasses", "commands",
         ])
+        #expect(object["configSchema"] as? [String: Int] == ["current": 5, "newestReadable": 6])
         let classes = object["safetyClasses"] as? [String]
         #expect(classes == ["readOnly", "localStateWrite", "configurationWrite", "repositoryWrite", "destructive"])
     }

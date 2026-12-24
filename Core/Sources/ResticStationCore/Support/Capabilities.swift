@@ -164,9 +164,12 @@ public struct CapabilityDocument: Sendable, Encodable {
     }
 
     public struct ConfigSchema: Sendable, Encodable {
-        /// The newest `config.json` schema this binary reads and writes.
-        /// Older ones are migrated on load; a newer one is refused.
+        /// The schema this binary writes a config at unless its contents need
+        /// a newer one. Older files are migrated to it on load.
         public let current: Int
+        /// The newest `config.json` schema this binary reads. A newer one is
+        /// refused.
+        public let newestReadable: Int
     }
 
     public struct Restic: Sendable, Encodable {
@@ -360,7 +363,10 @@ public struct CapabilityDocument: Sendable, Encodable {
             capabilitiesVersion: currentVersion,
             application: Application(name: applicationName, version: applicationVersion),
             platform: platform,
-            configSchema: ConfigSchema(current: AppConfig.currentVersion),
+            configSchema: ConfigSchema(
+                current: AppConfig.baselineVersion,
+                newestReadable: AppConfig.newestReadableVersion
+            ),
             restic: restic,
             features: features,
             scheduler: isMacOS

@@ -17,6 +17,13 @@ struct UpdateSchemaGateTests {
         #expect(UpdateSchemaGate.decision(declared: "5", feedVerified: true, running: 4) == .confirm(.upgrade(from: 4, to: 5)))
     }
 
+    @Test("the entry for builds that wrote the retired v6 does not prompt this app")
+    func retiredSchemaProceeds() {
+        #expect(UpdateSchemaGate.decision(declared: "6", feedVerified: true, running: 5) == .proceed)
+        #expect(UpdateSchemaGate.decision(declared: "7", feedVerified: true, running: 5) == .confirm(.upgrade(from: 5, to: 7)))
+        #expect(UpdateSchemaGate.decision(declared: "6", feedVerified: true, running: 7) == .refuse(.olderSchema(declared: 6)))
+    }
+
     @Test("an update that couldn't read the current config is refused")
     func olderSchemaRefuses() {
         #expect(UpdateSchemaGate.decision(declared: "3", feedVerified: true, running: 4) == .refuse(.olderSchema(declared: 3)))

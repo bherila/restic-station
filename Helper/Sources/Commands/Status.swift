@@ -191,8 +191,10 @@ struct Status: AsyncParsableCommand, JSONRenderable {
             LockingHealthFailure(scope: .machine, failure: $0)
         }
         // Only an unacknowledged record is a warning; an acknowledged one is
-        // still reported, so the last migration stays discoverable.
-        let configMigration = stateStore.readConfigMigration()
+        // still reported, so the last migration stays discoverable. Once the
+        // file is back at the version it was raised from it is neither: its
+        // message would tell the operator to upgrade hosts that are working.
+        let configMigration = stateStore.readConfigMigration()?.current(forFileAt: inspection.onDiskVersion)
         let migrationUnacknowledged = configMigration?.needsAcknowledgement == true
         let health = HealthDerivation.appHealth(
             setHealths: setHealths,
@@ -289,6 +291,7 @@ struct Status: AsyncParsableCommand, JSONRenderable {
         report.auditFailures = auditFailures.map(StatusReport.AuditFailure.init)
         report.configMigration = configMigration.map(StatusReport.ConfigMigration.init)
         report.pendingConfigMigration = StatusReport.PendingConfigMigration(inspection)
+        report.notes = [inspection.loweringNote].compactMap { $0 }
 
         if json {
             CLIJSON.print(report)
@@ -800,11 +803,14 @@ struct StatusReport: Encodable {
     let sets: [SetStatus]
     var auditFailures: [AuditFailure] = []
     /// The last schema migration this host wrote to the shared config
-    /// (`state/config-migration.json`), or `null` if there has been none.
+    /// (`state/config-migration.json`) as it holds for the file now, or `null`
+    /// if there has been none or the file is back at the version it had.
     var configMigration: ConfigMigration?
     /// `config.json` is an older schema that this command read without
     /// rewriting (#191), or `null` when it is current or absent.
     var pendingConfigMigration: PendingConfigMigration?
+    /// Worth knowing, with no effect on `health` or the exit code.
+    var notes: [String] = []
     let unattributedRuns: [UnattributedRun]
     let excludedHere: [Exclusion]
 
@@ -856,14 +862,14 @@ struct StatusReport: Encodable {
                 return nil
             }
             fromVersion = from
-            toVersion = AppConfig.currentVersion
+            toVersion = inspection.config.version
             self.message = message
         }
     }
 
     private enum CodingKeys: String, CodingKey {
         case machineId, generatedAt, health, fullDiskAccessDenied, locking, scheduler, sets, auditFailures
-        case configMigration, pendingConfigMigration, unattributedRuns, excludedHere
+        case configMigration, pendingConfigMigration, notes, unattributedRuns, excludedHere
     }
 
     // Explicit `null` for `scheduler` — see
@@ -882,6 +888,7 @@ struct StatusReport: Encodable {
         try container.encode(auditFailures, forKey: .auditFailures)
         try container.encode(configMigration, forKey: .configMigration)
         try container.encode(pendingConfigMigration, forKey: .pendingConfigMigration)
+        try container.encode(notes, forKey: .notes)
         try container.encode(unattributedRuns, forKey: .unattributedRuns)
         try container.encode(excludedHere, forKey: .excludedHere)
     }
@@ -908,6 +915,9 @@ struct StatusReport: Encodable {
         if let pending = pendingConfigMigration {
             lines.append("config: schema v\(pending.fromVersion) on disk, not yet upgraded to v\(pending.toVersion)")
             lines.append("  - \(pending.message)")
+        }
+        for note in notes {
+            lines.append("note: \(note)")
         }
         // Ahead of the scheduler line: if this is broken, the scheduler
         // firing perfectly on time changes nothing.

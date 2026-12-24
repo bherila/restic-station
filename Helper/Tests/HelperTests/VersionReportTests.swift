@@ -11,8 +11,10 @@ struct VersionReportTests {
     @Test("configSchemaVersion is the schema this binary writes")
     func reportsCurrentConfigSchema() throws {
         let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Version.report)) as? [String: Any]
-        #expect(object?["configSchemaVersion"] as? Int == AppConfig.currentVersion)
-        #expect(Set(object?.keys ?? [:].keys) == ["name", "version", "platform", "configSchemaVersion"])
+        #expect(object?["configSchemaVersion"] as? Int == AppConfig.baselineVersion)
+        #expect(object?["newestReadableConfigSchemaVersion"] as? Int == AppConfig.newestReadableVersion)
+        #expect(Set(object?.keys ?? [:].keys)
+            == ["name", "version", "platform", "configSchemaVersion", "newestReadableConfigSchemaVersion"])
     }
 
     /// The macOS app reports `MARKETING_VERSION`; the helper (including the

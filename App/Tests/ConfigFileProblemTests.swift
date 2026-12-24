@@ -43,13 +43,13 @@ struct ConfigFileProblemTests {
         let (paths, root) = makePaths()
         defer { try? FileManager.default.removeItem(at: root) }
         try ConfigStore(paths: paths).save(AppConfig())
-        try writeNewerSchema(oneSetConfig(), to: paths, version: AppConfig.currentVersion + 1)
+        try writeNewerSchema(oneSetConfig(), to: paths, version: AppConfig.newestReadableVersion + 1)
 
         let model = AppModel(paths: paths)
 
         #expect(model.config.sets.isEmpty)
         #expect(model.configFileProblem
-            == .newerSchema(found: AppConfig.currentVersion + 1, supported: AppConfig.currentVersion))
+            == .newerSchema(found: AppConfig.newestReadableVersion + 1, supported: AppConfig.newestReadableVersion))
         #expect(model.configFileProblem?.offersUpdateCheck == true)
         #expect(model.configLoadError != nil)
     }
@@ -93,11 +93,11 @@ struct ConfigFileProblemTests {
         let model = AppModel(paths: paths)
         #expect(model.configFileProblem == nil)
 
-        try writeNewerSchema(config, to: paths, version: AppConfig.currentVersion + 1)
+        try writeNewerSchema(config, to: paths, version: AppConfig.newestReadableVersion + 1)
         await model.reloadConfigFromDisk()
         #expect(model.config.sets.map(\.name) == ["Documents"])
         #expect(model.configFileProblem
-            == .newerSchema(found: AppConfig.currentVersion + 1, supported: AppConfig.currentVersion))
+            == .newerSchema(found: AppConfig.newestReadableVersion + 1, supported: AppConfig.newestReadableVersion))
 
         try ConfigStore(paths: paths).save(config)
         await model.reloadConfigFromDisk()

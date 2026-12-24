@@ -661,7 +661,7 @@ private func backupSetJSON(purgeExcludesField: String) -> String {
 /// every pre-existing config, `purgeExcludes` is a non-optional `[String]`
 /// and `BackupSet.encode(to:)` writes it unconditionally — an empty array
 /// still encodes as `"purgeExcludes": []`, never an absent key. That
-/// asymmetry is deliberate (see `Models.swift`'s `AppConfig.currentVersion`
+/// asymmetry is deliberate (see `Models.swift`'s `AppConfig.baselineVersion`
 /// doc comment) and is exactly what the third test below pins down.
 @Suite struct BackupSetPurgeExcludesCompatibilityTests {
     @Test func decodesLegacySetWithoutTheKey() throws {

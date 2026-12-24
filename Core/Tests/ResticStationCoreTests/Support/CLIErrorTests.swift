@@ -318,11 +318,11 @@ struct CLIErrorMappingTests {
     @Test("a newer-schema config reports the versions rather than only prose")
     func newerVersionCarriesVersions() {
         let failure = CLIFailure.configInvalid(
-            underlying: ConfigError.newerVersion(found: 9, supported: AppConfig.currentVersion)
+            underlying: ConfigError.newerVersion(found: 9, supported: AppConfig.newestReadableVersion)
         )
         #expect(failure.code == .configInvalid)
         #expect(failure.details.versionFound == "9")
-        #expect(failure.details.versionSupported == String(AppConfig.currentVersion))
+        #expect(failure.details.versionSupported == String(AppConfig.newestReadableVersion))
         // Classified *and* still prefixed. The prefix is what the
         // `HelperExit.fail` call sites this replaced printed, and it is the
         // only thing in the envelope that says which of the two files
