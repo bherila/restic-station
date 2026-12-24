@@ -723,9 +723,8 @@ final class AppModel: ObservableObject {
         let onDiskVersion = configFileProblem == nil && stateWatcher.configFileFingerprint == configFingerprint
             ? config.version
             : nil
-        let migration = stateWatcher.configMigration.flatMap {
-            $0.needsAcknowledgement && $0.applies(toFileAt: onDiskVersion) ? $0 : nil
-        }
+        let migration = stateWatcher.configMigration
+            .flatMap { $0.needsAcknowledgement ? $0.current(forFileAt: onDiskVersion) : nil }
         if unacknowledgedConfigMigration != migration {
             unacknowledgedConfigMigration = migration
         }
@@ -1056,7 +1055,7 @@ struct SchemaUpgradeOffer: Equatable {
 
     var confirmationMessage: String {
         "Restic Station rewrites config.json at schema v\(toVersion) and keeps the current file as "
-            + "config.v\(fromVersion).backup.json. Every machine that shares this config, including Linux "
+            + "config.v\(fromVersion).backup.json (numbered if that name is taken). Every machine that shares this config, including Linux "
             + "hosts, must run a Restic Station that reads v\(toVersion), or backups stop there. "
             + "The background helper on this Mac may upgrade it on its next run even if you don't."
     }

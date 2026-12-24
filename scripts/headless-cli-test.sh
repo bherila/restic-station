@@ -254,6 +254,27 @@ expect_rc 0
 cmp -s "$V6_DATA/config.v6.backup.json" "$WORK/v6-config.before" || fail "the replaced v6 file was not backed up"
 ok "a v6 config is exported and imported as v5"
 
+# Importing over a file this helper is too old to read says so: the settings it
+# can compare are the same, and "no changes" would hide what is being dropped.
+V7_DATA="$WORK/v7-data"
+mkdir -p "$V7_DATA"
+jq '.version = 7 | .newerSetting = "kept only in the backup"' "$WORK/exported-config.json" > "$V7_DATA/config.json"
+cp "$V7_DATA/config.json" "$WORK/v7-config.before"
+RESTIC_STATION_DATA_DIR="$V7_DATA" run_helper config import "$WORK/exported-config.json" --dry-run
+expect_rc 0
+grep -q "installed config.json is at schema v7, newer than this helper reads" "$OUT_FILE" \
+    || fail "config import --dry-run does not say it would replace a newer config"
+! grep -qx "no changes" "$OUT_FILE" || fail "config import --dry-run over a newer config says \"no changes\""
+cmp -s "$V7_DATA/config.json" "$WORK/v7-config.before" || fail "config import --dry-run changed a newer config"
+RESTIC_STATION_DATA_DIR="$V7_DATA" run_helper config import "$WORK/exported-config.json"
+expect_rc 0
+grep -q "installed config.json is at schema v7, newer than this helper reads" "$OUT_FILE" \
+    || fail "config import does not say it replaced a newer config"
+! grep -qx "no changes" "$OUT_FILE" || fail "config import over a newer config says \"no changes\""
+V7_BACKUP="$(sed -n 's/^backed up the existing config (schema v7) to //p' "$OUT_FILE")"
+cmp -s "$V7_BACKUP" "$WORK/v7-config.before" || fail "config import did not name a backup that holds the newer config"
+ok "importing over a newer config names it and where it is kept"
+
 # ─────────────────────────────────────────────────────────────────────────
 # 1b. excludes: the host-local global exclusion list, including the
 #     fail-closed refusal an unusable file produces.

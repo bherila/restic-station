@@ -1,5 +1,12 @@
 import Foundation
 import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 @testable import ResticStationCore
 
 /// A config is written at the lowest schema version that covers what is in
@@ -117,19 +124,49 @@ import Testing
     @Test func rewritingAtTheRequiredVersionIsTheSameSaveWithoutAnEdit() throws {
         let (store, paths, cleanup) = try makeStore()
         defer { cleanup() }
-        #expect(try store.rewriteAtRequiredVersion() == nil, "an absent file is not created")
+        #expect(try store.rewriteAtRequiredVersion()?.backup == nil, "an absent file is not created")
         #expect(!FileManager.default.fileExists(atPath: paths.configFile.path))
 
         let source = config(version: 6)
         let original = try v6Bytes(source)
         try original.write(to: paths.configFile)
 
-        let backup = try store.rewriteAtRequiredVersion()
+        let replaced = try #require(try store.rewriteAtRequiredVersion())
 
-        #expect(backup == paths.configBackupFile(fromVersion: 6))
+        #expect(replaced.fromVersion == 6)
+        #expect(replaced.backup == paths.configBackupFile(fromVersion: 6))
         #expect(try store.load() == store.asWritten(source))
         #expect(try onDiskVersion(paths) == 5)
-        #expect(try store.rewriteAtRequiredVersion() == nil)
+        #expect(try store.rewriteAtRequiredVersion()?.backup == nil)
+    }
+
+    /// The path v0.1.1 and v0.1.2 configs take.
+    @Test func upgradingAnOlderFileNamesTheBackupThatHoldsItsBytes() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        let original = try ConfigStore.makeEncoder().encode(config(version: 4))
+        try original.write(to: paths.configFile)
+        try original.prefix(20).write(to: paths.configBackupFile(fromVersion: 4))
+
+        let replaced = try #require(try store.rewriteAtRequiredVersion())
+
+        #expect(replaced.fromVersion == 4)
+        #expect(replaced.backup == paths.configBackupFile(fromVersion: 4, copy: 2))
+        #expect(try Data(contentsOf: replaced.backup) == original)
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 4)) == original.prefix(20))
+        #expect(try onDiskVersion(paths) == 5)
+    }
+
+    @Test func onlyAFileNewerThanItsContentsNeedIsNoted() throws {
+        let (store, paths, cleanup) = try makeStore()
+        defer { cleanup() }
+        #expect(try store.inspect().loweringNote == nil)
+        for version in 1...6 {
+            try ConfigStore.makeEncoder().encode(config(version: version)).write(to: paths.configFile)
+            let note = try store.inspect().loweringNote
+            #expect((note != nil) == (version == 6))
+            #expect(note?.contains("config upgrade") ?? true)
+        }
     }
 
     /// A build from `main` sharing the file turns v5 back into v6, so a
@@ -279,22 +316,116 @@ import Testing
         #expect(record.fromVersion == 5)
         #expect(record.toVersion == 7)
         #expect(record.needsAcknowledgement)
-        #expect(record.applies(toFileAt: 7))
+        #expect(record.current(forFileAt: 7) == record)
 
         // Removing the feature lets those hosts back in, and ends the warning.
         try store.save(without)
         #expect(try today.load() == without)
-        #expect(!record.applies(toFileAt: try onDiskVersion(paths)))
+        #expect(record.current(forFileAt: try onDiskVersion(paths)) == nil)
         #expect(StateStore(paths: paths).readConfigMigration() == record, "lowering records nothing")
     }
 
-    @Test func theMigrationWarningHoldsUntilTheFileIsLowered() {
+    // MARK: - The fleet warning
+
+    /// A tick of a build from `main` raised a v4 file to v6. Written as v5, it
+    /// still locks out the hosts that read only v4.
+    @Test func aWarningFromV4HoldsWhileTheFileIsAboveV4() throws {
         let record = ConfigMigrationRecord(
-            fromVersion: 5, toVersion: 6, migratedAt: Date(), process: "test", machineId: nil
+            fromVersion: 4, toVersion: 6, migratedAt: Date(), process: "test", machineId: nil
         )
-        #expect(record.applies(toFileAt: 6))
-        #expect(record.applies(toFileAt: 7))
-        #expect(record.applies(toFileAt: nil))
-        #expect(!record.applies(toFileAt: 5))
+        #expect(record.current(forFileAt: nil) == record)
+        #expect(record.current(forFileAt: 6) == record)
+        #expect(record.current(forFileAt: 7)?.toVersion == 7)
+        let lowered = try #require(record.current(forFileAt: 5))
+        #expect(lowered.fromVersion == 4)
+        #expect(lowered.toVersion == 5)
+        #expect(record.current(forFileAt: 4) == nil)
+
+        var acknowledged = record
+        acknowledged.acknowledgedAt = Date()
+        #expect(acknowledged.current(forFileAt: 7)?.toVersion == 6, "nobody acknowledged v7")
+        #expect(acknowledged.current(forFileAt: 4) == nil)
+    }
+
+    @Test func raisingAgainKeepsTheHostsAnUnacknowledgedWarningIsAbout() throws {
+        let (store, paths, cleanup) = try makeStore(Self.future)
+        defer { cleanup() }
+        let state = StateStore(paths: paths)
+        try ConfigStore.makeEncoder().encode(config(version: 4)).write(to: paths.configFile)
+
+        _ = try store.load()
+        #expect(state.readConfigMigration()?.fromVersion == 4)
+        try store.save(config(version: 5, named: "needs 7"))
+        #expect(state.readConfigMigration()?.fromVersion == 4)
+        #expect(state.readConfigMigration()?.toVersion == 7)
+
+        // Turning the feature off lets v5 hosts back in, not v4 ones.
+        try store.save(config(version: 5))
+        let left = try #require(state.readConfigMigration()?.current(forFileAt: try onDiskVersion(paths)))
+        #expect(left.fromVersion == 4)
+        #expect(left.toVersion == 5)
+
+        // Once somebody says every host was upgraded, that is over.
+        try state.acknowledgeConfigMigration()
+        try store.save(config(version: 5, named: "needs 7"))
+        #expect(state.readConfigMigration()?.fromVersion == 5)
+        #expect(state.readConfigMigration()?.needsAcknowledgement == true)
+    }
+
+    /// The record has to be on disk before the file it is about: a crash
+    /// between the two must not leave a raised file that nothing warns about.
+    @Test(arguments: [false, true])
+    func theWarningIsRecordedBeforeTheFileIsRaised(migrating: Bool) throws {
+        let (store, paths, cleanup) = try makeStore(Self.future)
+        defer { cleanup() }
+        let from = migrating ? 4 : 5
+        try ConfigStore.makeEncoder().encode(config(version: from)).write(to: paths.configFile)
+        let recordedWhenRaised = Box<Bool?>(nil)
+
+        try DurableFile.$sync.withValue({ descriptor in
+            // The first sync that sees the raised file.
+            if recordedWhenRaised.value == nil, (try? self.onDiskVersion(paths)) != from {
+                let record = StateStore(paths: paths).readConfigMigration()
+                recordedWhenRaised.value = record?.fromVersion == from
+            }
+            return fsync(descriptor)
+        }) {
+            if migrating {
+                _ = try store.load()
+            } else {
+                try store.save(config(version: 5, named: "needs 7"))
+            }
+        }
+
+        #expect(recordedWhenRaised.value == true)
+    }
+
+    /// Syncs of a raising save: backup, its directory, record, its directory,
+    /// then the config.
+    @Test func aRaiseThatNeverHappenedLeavesNoWarningAndNoLostOne() throws {
+        let (store, paths, cleanup) = try makeStore(Self.future)
+        defer { cleanup() }
+        let state = StateStore(paths: paths)
+        let original = try ConfigStore.makeEncoder().encode(config(version: 5))
+        try original.write(to: paths.configFile)
+        func failToRaise(atSync failing: Int) {
+            #expect(throws: LockFailure.self) {
+                try DurableFile.$sync.withValue(DurableFileTests.SyncProbe(failing: [failing]).hook) {
+                    try store.save(config(version: 5, named: "needs 7"))
+                }
+            }
+        }
+
+        failToRaise(atSync: 5)
+        #expect(try Data(contentsOf: paths.configFile) == original)
+        #expect(state.readConfigMigration() == nil)
+
+        let earlier = ConfigMigrationRecord(
+            fromVersion: 3, toVersion: 5, migratedAt: Date(timeIntervalSince1970: 0), process: "test",
+            machineId: nil, acknowledgedAt: Date(timeIntervalSince1970: 1)
+        )
+        try state.writeConfigMigration(earlier)
+        failToRaise(atSync: 4) // the backup is there already, and only its directory is synced
+        #expect(state.readConfigMigration() == earlier)
     }
 }

@@ -412,7 +412,12 @@ public struct FdaCheckResult: Codable, Equatable, Sendable {
 /// `config.json` at a newer schema. Every host sharing the file must now
 /// run a build that reads `toVersion`, or its backups stop; the record
 /// keeps that visible (app health, `status --json`) until acknowledged.
+///
+/// Written before `config.json` is replaced, so a record can be left by a
+/// change that never happened. Read it through ``current(forFileAt:)``.
 public struct ConfigMigrationRecord: Codable, Equatable, Sendable {
+    /// The newest version every host was known to read: the version the file
+    /// had, or the lower one of an earlier change nobody acknowledged.
     public var fromVersion: Int
     public var toVersion: Int
     public var migratedAt: Date
@@ -440,12 +445,19 @@ public struct ConfigMigrationRecord: Codable, Equatable, Sendable {
 
     public var needsAcknowledgement: Bool { acknowledgedAt == nil }
 
-    /// Whether the fleet warning still holds for a `config.json` that is at
-    /// `version` now. A file written at a lower version since (v6 back to v5)
-    /// no longer stops the hosts the warning is about. `nil`, for a file
-    /// whose version is not known, keeps the warning.
-    public func applies(toFileAt version: Int?) -> Bool {
-        version.map { $0 >= toVersion } ?? true
+    /// The record as it holds for a `config.json` that is at `version` now,
+    /// or `nil` when it no longer does. The hosts it is about read up to
+    /// `fromVersion`, so it holds for as long as the file is above that, and
+    /// what they have to read is the version the file has now, not the one it
+    /// was raised to (v4 to v6, and since then written as v5).
+    /// `version: nil`, for a file whose version is not known, changes nothing.
+    public func current(forFileAt version: Int?) -> ConfigMigrationRecord? {
+        guard let version else { return self }
+        guard version > fromVersion else { return nil }
+        var record = self
+        // An acknowledgement is of the version named then, not of a later one.
+        if needsAcknowledgement { record.toVersion = version }
+        return record
     }
 
     /// The one sentence every surface uses for the fleet consequence.
@@ -1614,8 +1626,21 @@ public struct StateStore: Sendable {
         read(ConfigMigrationRecord.self, from: paths.configMigrationFile)
     }
 
+    /// Durable, unlike the rest of `state/`: `ConfigStore` replaces
+    /// `config.json` durably right after, and a power cut must not keep that
+    /// and lose the warning about it.
     public func writeConfigMigration(_ record: ConfigMigrationRecord) throws {
-        try write(record, to: paths.configMigrationFile)
+        try paths.ensureDirectories()
+        let file = paths.configMigrationFile
+        try DurableFile.write(
+            Self.makeEncoder().encode(record), to: file, via: file.appendingPathExtension("tmp")
+        )
+        postStateChangedNotification()
+    }
+
+    public func removeConfigMigration() throws {
+        try FileManager.default.removeItem(at: paths.configMigrationFile)
+        postStateChangedNotification()
     }
 
     /// Marks the current record acknowledged. Returns it, or `nil` when

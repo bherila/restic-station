@@ -110,7 +110,7 @@ struct ConfigImportTests {
         let store = ConfigStore(paths: paths)
         let migration = store.migrateToCurrentVersion(decoded, originalBytes: v1JSON)
 
-        #expect(migration.backupWritten)
+        #expect(migration.backup == paths.configV1BackupFile)
         #expect(migration.config.version == AppConfig.baselineVersion)
         #expect(migration.config.resticPath == nil)
         #expect(try MachineStore.persistentIdentity(paths: paths).load().resticPath == "/opt/homebrew/bin/restic")

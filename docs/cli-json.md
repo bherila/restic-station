@@ -51,10 +51,10 @@ itself, unwrapped, because its output is meant to be fed straight back into
 | `runs list` | ✅ | array of `RunIndexEntry` |
 | `runs show <id>` | ✅ | `RunMetadata` |
 | `config show` | ✅ | effective-config report |
-| `config validate` | ✅ | `{ machineId, errors, warnings, effective, nothingRunsHere }` |
+| `config validate` | ✅ | `{ machineId, errors, warnings, notes, effective, nothingRunsHere }` — `notes` are remarks that need no action on this machine, such as a `config.json` at a newer schema than its contents need |
 | `excludes show` | ✅ | this host's global exclusion list — `data-model.md` §`excludes show --json` |
-| `config upgrade` | ✅ | `{ fromVersion, toVersion, migrated, backupFile, message }` — writes `config.json` at this binary's schema now; `migrated: false` (with `backupFile`/`message` `null`) when it was already current. `message` is also `null` when the version went down (a retired v6 file written as v5), because no other machine has to change. A rewrite that could not be written is `internal_error` |
-| `config acknowledge-migration` | ✅ | `{ hadMigration, fromVersion, toVersion, acknowledgedAt }` — clears the warning `status` raises for this machine's last schema migration (`configMigration`, `null` once the file is back at a lower version); `hadMigration: false` and nulls when none was recorded |
+| `config upgrade` | ✅ | `{ fromVersion, toVersion, migrated, backupFile, message }` — writes `config.json` at this binary's schema now; `migrated: false` (with `backupFile`/`message` `null`) when this command replaced nothing. `backupFile` is the copy that holds the replaced bytes, numbered (`config.v<N>.backup-2.json`) when another file has the usual name. `message` is also `null` when the version went down (a retired v6 file written as v5), because no other machine has to change. A rewrite that could not be written is `internal_error` |
+| `config acknowledge-migration` | ✅ | `{ hadMigration, fromVersion, toVersion, acknowledgedAt }` — clears the warning `status` raises for this machine's last schema migration (`configMigration`, whose `toVersion` is the version the file has now while unacknowledged, and which is `null` once the file is back at `fromVersion`); `hadMigration: false` and nulls when none was recorded |
 | `probe-repo` | ✅ | `{ setId, destinationId, label, outcome, reachable, reason }` |
 | `snapshots list` | ✅ | `{ setId, destination, totalCount, limit, pathsIncluded, snapshots }` — see §`snapshots list` below |
 | `retention preview` | ✅ | `{ setId, destination, previewedAt, policy, keepCount, removeCount, pathsIncluded, groups, mirror, fingerprint, warnings }` — see §`retention preview` below |

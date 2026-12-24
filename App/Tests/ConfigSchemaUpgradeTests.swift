@@ -151,6 +151,22 @@ struct ConfigSchemaUpgradeTests {
         #expect(model.unacknowledgedConfigMigration == nil)
     }
 
+    @Test("a warning raised from v4 stays, naming v5, when v6 is written as v5")
+    func warningStaysForHostsThatReadOnlyV4() async throws {
+        let (paths, root) = try legacyPaths(version: 6)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try StateStore(paths: paths).writeConfigMigration(ConfigMigrationRecord(
+            fromVersion: 4, toVersion: 6, migratedAt: Date(), process: "test", machineId: nil
+        ))
+
+        let model = AppModel(paths: paths)
+        try model.updateConfig { $0.showMenuBarIcon.toggle() }
+        model.refresh()
+
+        #expect(model.unacknowledgedConfigMigration?.fromVersion == 4)
+        #expect(model.unacknowledgedConfigMigration?.toVersion == 5)
+    }
+
     @Test("the offer only exists for an older schema")
     func offerOnlyForOlderSchema() {
         #expect(SchemaUpgradeOffer(fileVersion: AppConfig.baselineVersion) == nil)

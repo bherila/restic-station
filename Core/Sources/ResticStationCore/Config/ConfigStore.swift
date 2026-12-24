@@ -190,7 +190,7 @@ public struct ConfigStore: Sendable {
     /// `AppConfig.resolved(for:)` to get the effective one for this host.
     public func load() throws -> AppConfig {
         try withConfigReadLock { migrationAllowed in
-            try loadLocked(migrationAllowed: migrationAllowed)
+            try loadLocked(migrationAllowed: migrationAllowed).config
         }
     }
 
@@ -251,10 +251,13 @@ public struct ConfigStore: Sendable {
     /// of the original schema. Keeping migrations and ordinary readers on the
     /// same lock as writers means a rejected Darwin exchange can never expose
     /// its candidate to a helper between swap and rollback.
-    private func loadLocked(migrationAllowed: Bool) throws -> AppConfig {
+    ///
+    /// `replaced` is what a persisted migration replaced; `nil` when the file
+    /// was left as it is.
+    private func loadLocked(migrationAllowed: Bool) throws -> (config: AppConfig, replaced: ReplacedVersion?) {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: paths.configFile.path) else {
-            return AppConfig()
+            return (AppConfig(), nil)
         }
 
         let data = try Data(contentsOf: paths.configFile)
@@ -271,25 +274,26 @@ public struct ConfigStore: Sendable {
         // load, a retired version included; the next save writes it at the
         // version it requires.
         guard config.version < AppConfig.baselineVersion else {
-            return config
+            return (config, nil)
         }
-        guard migrationAllowed else { return config }
+        guard migrationAllowed else { return (config, nil) }
         let migration = migrateToCurrentVersion(config, originalBytes: data)
         // Mirrors the original single-function behavior exactly: config.json
-        // is never overwritten unless the v1 backup is confirmed on disk —
+        // is never overwritten unless its backup is confirmed on disk —
         // see the ordering note on `migrateToCurrentVersion`.
-        guard migration.backupWritten else {
-            return migration.config
+        guard let backup = migration.backup else {
+            return (migration.config, nil)
         }
+        let replaced = ReplacedVersion(version: config.version, bytes: data, backup: backup)
         do {
             try migration.config.validate()
-            try persist(Self.makeEncoder().encode(migration.config))
+            let migrated = try Self.makeEncoder().encode(migration.config)
+            try recordingRaise(from: replaced, to: migration.config.version) { try persist(migrated) }
         } catch {
             Self.warn("could not write the migrated config.json: \(error)")
-            return migration.config
+            return (migration.config, nil)
         }
-        recordMigration(from: config.version, to: migration.config.version)
-        return migration.config
+        return (migration.config, replaced)
     }
 
     // MARK: - Migration
@@ -329,9 +333,10 @@ public struct ConfigStore: Sendable {
     ///    clear it from the returned config **only once that write
     ///    succeeded**.
     /// 2. Copy `originalBytes` to the source-versioned
-    ///    `config.v<from>.backup.json` — never
+    ///    `config.v<from>.backup.json` (``preserve(_:version:)``) — never
     ///    overwriting an existing backup, so a second migration cannot
-    ///    clobber the first one's copy.
+    ///    clobber the first one's copy, and never taking one that holds other
+    ///    bytes for this copy.
     ///
     /// Every step is best-effort: a data directory that cannot be written
     /// must not stop the helper from *running* backups, and the in-memory
@@ -340,7 +345,7 @@ public struct ConfigStore: Sendable {
     ///
     /// **Deliberately stops short of installing the result as this store's
     /// `config.json`.** `load()` does that itself, immediately, and only
-    /// when `backupWritten` is `true` — mirroring exactly what the
+    /// when there is a `backup` — mirroring exactly what the
     /// pre-refactor single function did (see below). `config import` (T27)
     /// is the other caller: it needs to back up any config already
     /// installed *before* overwriting it, and `--dry-run` must not install
@@ -349,19 +354,18 @@ public struct ConfigStore: Sendable {
     /// sanctioned way to reuse this migration outside `ConfigStore` itself,
     /// per `docs/data-model.md` §Versioning — "do not reimplement it".
     ///
-    /// - Returns: the migrated value, and whether the source-versioned
-    ///   migration backup is confirmed on disk (already existing, or just
-    ///   written). **Every
+    /// - Returns: the migrated value, and the file confirmed on disk to hold
+    ///   exactly `originalBytes` (already existing, or just written). **Every
     ///   caller must skip installing `config` as `config.json` when this is
-    ///   `false`** — that is the property "the source file is never overwritten
+    ///   `nil`** — that is the property "the source file is never overwritten
     ///   unless a backup of it exists" (`docs/data-model.md` §Versioning)
-    ///   actually rests on. `false` leaves `machine.json` however far the
+    ///   actually rests on. `nil` leaves `machine.json` however far the
     ///   `resticPath` adoption above got (best-effort, already durable if it
     ///   happened); only the final config.json install is gated.
     public func migrateToCurrentVersion(
         _ loaded: AppConfig,
         originalBytes: Data
-    ) -> (config: AppConfig, backupWritten: Bool) {
+    ) -> (config: AppConfig, backup: URL?) {
         var migrated = asWritten(loaded)
 
         if let configResticPath = loaded.resticPath, !configResticPath.isEmpty {
@@ -391,14 +395,12 @@ public struct ConfigStore: Sendable {
         }
 
         do {
-            try writeBackupIfAbsent(originalBytes, fromVersion: loaded.version)
+            return (migrated, try preserve(originalBytes, version: loaded.version))
         } catch {
-            Self.warn("could not write \(paths.configBackupFile(fromVersion: loaded.version).lastPathComponent): "
-                + "\(error). Leaving config.json at version \(loaded.version).")
-            return (migrated, false)
+            Self.warn("could not back up the version \(loaded.version) file: \(error). "
+                + "Leaving config.json at version \(loaded.version).")
+            return (migrated, nil)
         }
-
-        return (migrated, true)
     }
 
     /// A pure, side-effect-free **preview** of what
@@ -417,45 +419,66 @@ public struct ConfigStore: Sendable {
         return migrated
     }
 
-    /// Copies the pre-migration bytes verbatim. `O_EXCL` is what makes
-    /// "never overwrite an existing backup" a property of the filesystem
-    /// rather than of a check-then-write race: a second migration finds the
-    /// file there and leaves it alone.
-    private func writeBackupIfAbsent(_ original: Data, fromVersion version: Int) throws {
-        let backupFile = paths.configBackupFile(fromVersion: version)
-        guard !FileManager.default.fileExists(atPath: backupFile.path) else {
-            // An existing backup may be one an interrupted run left with its
-            // directory entry unsynced; confirm it before it licenses
-            // overwriting the source.
-            try DurableFile.syncDirectory(of: backupFile)
-            return
-        }
-        try paths.ensureDirectories()
-        // Durable before the source is overwritten (#159): a crash must not
-        // leave a migrated config.json whose backup never reached the disk.
-        // `false` = lost an O_EXCL race; that copy is just as good.
-        _ = try DurableFile.createExclusive(original, at: backupFile)
+    /// The file a change of version replaces, and the copy kept of it.
+    private struct ReplacedVersion {
+        let version: Int
+        let bytes: Data
+        let backup: URL
     }
 
-    /// A persisted schema bump is a fleet event (#161): say so on stderr —
-    /// which reaches the terminal for a CLI edit and the log for a scheduled
-    /// tick — and leave `state/config-migration.json` so app health and
-    /// `status --json` keep saying it until someone acknowledges it. Both are
-    /// best-effort: the migration itself has already succeeded.
-    private func recordMigration(from: Int, to: Int) {
-        Self.warn(ConfigMigrationRecord.fleetWarning(from: from, to: to))
+    /// Runs `install`, which replaces `config.json`, and when that raises the
+    /// file's version tells the fleet (#161): on stderr, which reaches the
+    /// terminal for a CLI edit and the log for a scheduled tick, and in
+    /// `state/config-migration.json`, so app health and `status --json` keep
+    /// saying it until someone acknowledges it. Only a raised version needs
+    /// anything of the other hosts. What reads the replaced version also reads
+    /// a lower one.
+    ///
+    /// The record is written **first**. A crash after it leaves a record that
+    /// says nothing while the file is still at the old version
+    /// (`ConfigMigrationRecord.current(forFileAt:)`); the other order would
+    /// leave a raised file that nothing warns about, and no later load would
+    /// raise it again. It replaces an unacknowledged record without losing
+    /// the hosts that one is about. Best-effort: a record that cannot be
+    /// written does not stop the change.
+    private func recordingRaise<T>(
+        from replaced: ReplacedVersion?,
+        to version: Int,
+        install: () throws -> T
+    ) throws -> T {
+        guard let replaced, replaced.version < version else { return try install() }
+        let state = StateStore(paths: paths)
+        let previous = state.readConfigMigration()
         let record = ConfigMigrationRecord(
-            fromVersion: from,
-            toVersion: to,
+            fromVersion: previous.map {
+                $0.needsAcknowledgement ? min($0.fromVersion, replaced.version) : replaced.version
+            } ?? replaced.version,
+            toVersion: version,
             migratedAt: Date(),
             process: ProcessInfo.processInfo.processName,
             machineId: (try? machineStore.load())?.machineId
         )
         do {
-            try StateStore(paths: paths).writeConfigMigration(record)
+            try state.writeConfigMigration(record)
         } catch {
             Self.warn("could not record the migration in \(paths.configMigrationFile.path): \(error)")
         }
+        let result: T
+        do {
+            result = try install()
+        } catch {
+            // Only when the file is known not to have changed.
+            if (try? readConfigBytes()) == replaced.bytes {
+                if let previous {
+                    try? state.writeConfigMigration(previous)
+                } else {
+                    try? state.removeConfigMigration()
+                }
+            }
+            throw error
+        }
+        Self.warn(ConfigMigrationRecord.fleetWarning(from: replaced.version, to: version))
+        return result
     }
 
     private static func warn(_ message: String) {
@@ -477,21 +500,29 @@ public struct ConfigStore: Sendable {
         let data = try Self.makeEncoder().encode(written)
         try withConfigWriteLock {
             let replaced = try backUpIfVersionChanges(try readConfigBytes(), to: written.version)
-            try persist(data)
-            recordIfRaised(from: replaced?.version, to: written.version)
+            try recordingRaise(from: replaced, to: written.version) { try persist(data) }
         }
     }
 
-    /// Writes a readable file at the version its contents require, as the
-    /// next save would: a retired v6 file becomes v5. For `config upgrade`,
-    /// after a migrating load.
+    /// Writes a readable file at the version its contents require: an older
+    /// one by migrating it, a retired v6 one as the next save would. For
+    /// `config upgrade`.
     ///
-    /// - Returns: the backup of the replaced bytes, or `nil` when the file
-    ///   already has that version and nothing was written.
-    public func rewriteAtRequiredVersion() throws -> URL? {
+    /// - Returns: the version replaced and the backup of its bytes, or `nil`
+    ///   when nothing was written: the file already has that version, or it
+    ///   is an older one whose migration could not be written, which is
+    ///   reported on stderr as for any load.
+    public func rewriteAtRequiredVersion() throws -> (fromVersion: Int, backup: URL)? {
+        let migrated = try withConfigReadLock { migrationAllowed in
+            try loadLocked(migrationAllowed: migrationAllowed).replaced
+        }
+        if let migrated { return (migrated.version, migrated.backup) }
         let onDisk = try reconciliationSnapshot()
-        guard onDisk.config.version != asWritten(onDisk.config).version else { return nil }
-        return try saveIfUnchanged(onDisk.config, from: onDisk.fingerprint).backup
+        guard onDisk.config.version >= AppConfig.baselineVersion,
+              onDisk.config.version != asWritten(onDisk.config).version,
+              let replaced = try saveIfUnchanged(onDisk.config, from: onDisk.fingerprint).replaced
+        else { return nil }
+        return (replaced.version, replaced.backup)
     }
 
     /// A save that changes the file's version keeps the replaced bytes, for
@@ -502,13 +533,13 @@ public struct ConfigStore: Sendable {
     /// Bytes with no readable version have no versioned backup. The only
     /// caller that replaces such a file is `config import`, which has already
     /// copied it.
-    private func backUpIfVersionChanges(_ bytes: Data?, to version: Int) throws -> (version: Int, backup: URL)? {
+    private func backUpIfVersionChanges(_ bytes: Data?, to version: Int) throws -> ReplacedVersion? {
         struct Versioned: Decodable { let version: Int }
         guard let bytes,
               let onDisk = try? Self.makeDecoder().decode(Versioned.self, from: bytes).version,
               onDisk != version
         else { return nil }
-        return (onDisk, try preserve(bytes, version: onDisk))
+        return ReplacedVersion(version: onDisk, bytes: bytes, backup: try preserve(bytes, version: onDisk))
     }
 
     /// Copies `bytes` to `config.v<version>.backup.json`, or to the first free
@@ -516,7 +547,11 @@ public struct ConfigStore: Sendable {
     /// else. Never overwrites: the existing backup may be from an earlier
     /// change of version (a `main` build sharing the file writes v6 again), or
     /// be one that a crash cut short.
+    ///
+    /// Durable before the source is overwritten (#159): a crash must not leave
+    /// a rewritten `config.json` whose backup never reached the disk.
     private func preserve(_ bytes: Data, version: Int) throws -> URL {
+        try paths.ensureDirectories()
         var copy = 1
         while true {
             let backup = paths.configBackupFile(fromVersion: version, copy: copy)
@@ -527,13 +562,6 @@ public struct ConfigStore: Sendable {
             }
             copy += 1
         }
-    }
-
-    /// Only a raised version needs anything of the other hosts sharing the
-    /// file. What reads the replaced version also reads a lower one.
-    private func recordIfRaised(from replaced: Int?, to version: Int) {
-        guard let replaced, replaced < version else { return }
-        recordMigration(from: replaced, to: version)
     }
 
     /// Saves only when `config.json` is still the exact byte revision the
@@ -557,7 +585,7 @@ public struct ConfigStore: Sendable {
     private func saveIfUnchanged(
         _ config: AppConfig,
         from expectedFingerprint: String
-    ) throws -> (fingerprint: String, backup: URL?) {
+    ) throws -> (fingerprint: String, replaced: ReplacedVersion?) {
         let written = asWritten(config)
         try written.validate()
         try paths.ensureDirectories()
@@ -572,23 +600,24 @@ public struct ConfigStore: Sendable {
             // The candidate's bytes reach the disk before it can become
             // visible, and the directory after, as in `persist` (#159).
             try DurableFile.writeSynced(data, to: tempConfigFile, exclusive: false)
-            let installed = try AtomicFile.replaceIfMatches(
-                from: tempConfigFile,
-                to: paths.configFile,
-                expectedFingerprint: expectedFingerprint,
-                candidateFingerprint: SHA256Digest.hex(data)
-            )
-            guard installed else {
-                try? FileManager.default.removeItem(at: tempConfigFile)
-                // A rollback restored some other revision; make that durable
-                // too. Best-effort, like any post-install sync: reported, and
-                // this save has failed either way.
+            try recordingRaise(from: replaced, to: written.version) {
+                let installed = try AtomicFile.replaceIfMatches(
+                    from: tempConfigFile,
+                    to: paths.configFile,
+                    expectedFingerprint: expectedFingerprint,
+                    candidateFingerprint: SHA256Digest.hex(data)
+                )
+                guard installed else {
+                    try? FileManager.default.removeItem(at: tempConfigFile)
+                    // A rollback restored some other revision; make that durable
+                    // too. Best-effort, like any post-install sync: reported, and
+                    // this save has failed either way.
+                    DurableFile.syncDirectoryAfterInstall(of: paths.configFile)
+                    throw ConfigStoreError.changedOnDisk
+                }
                 DurableFile.syncDirectoryAfterInstall(of: paths.configFile)
-                throw ConfigStoreError.changedOnDisk
             }
-            DurableFile.syncDirectoryAfterInstall(of: paths.configFile)
-            recordIfRaised(from: replaced?.version, to: written.version)
-            return (SHA256Digest.hex(data), replaced?.backup)
+            return (SHA256Digest.hex(data), replaced)
         }
     }
 
@@ -1078,6 +1107,20 @@ public struct ConfigInspection: Sendable {
             + "purge apply, configuration and secret changes), and the next scheduled run, upgrades "
             + "the file to v\(to). Every machine that shares it must then run a Restic Station that "
             + "reads v\(to), or backups stop there."
+    }
+
+    /// What `config validate` and `status` note about a file at a newer
+    /// version than its contents need (a retired v6), or `nil`. Not a
+    /// warning: this host works, and an older host that does not may not
+    /// exist. Nothing else would name the remedy once the migration warning
+    /// is acknowledged, or on a host that never had one.
+    public var loweringNote: String? {
+        guard let version = onDiskVersion, version > config.requiredVersion else { return nil }
+        let needed = config.requiredVersion
+        return "config.json is at schema v\(version), but nothing in it needs more than v\(needed). "
+            + "This machine reads it. A machine whose Restic Station reads only up to v\(needed) does not "
+            + "back up with it. To let such a machine back in, run `restic-station-helper config upgrade`, "
+            + "which writes the file as v\(needed) and keeps a copy of this one."
     }
 }
 

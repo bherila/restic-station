@@ -229,9 +229,8 @@ import Musl
 
         _ = try DurableFile.$sync.withValue(probe.hook) { try ConfigStore(paths: paths).load() }
 
-        // backup file + its directory, then config temp + its directory
-        // (the migration record in state/ has its own durable writer).
-        #expect(probe.calls >= 4)
+        // backup file, migration record, config: each with its directory.
+        #expect(probe.calls == 6)
         #expect(FileManager.default.fileExists(
             atPath: paths.configBackupFile(fromVersion: AppConfig.baselineVersion - 1).path
         ))
@@ -269,8 +268,9 @@ import Musl
         try ConfigStore.makeEncoder().encode(AppConfig(version: from)).write(to: paths.configFile)
         try MachineStore(paths: paths, environment: [:]).save(MachineConfig(machineId: "studio-mac"))
 
-        // backup file, backup directory, config temp, config directory ← fails
-        _ = try DurableFile.$sync.withValue(SyncProbe(failing: [4]).hook) {
+        // backup file, backup directory, migration record, state directory,
+        // config temp, config directory ← fails
+        _ = try DurableFile.$sync.withValue(SyncProbe(failing: [6]).hook) {
             try ConfigStore(paths: paths).load()
         }
 

@@ -196,11 +196,12 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
     }
 
     /// Even a *hand-made* backup file is sacred: a user who put their own
-    /// copy there must get it back untouched.
+    /// copy there must get it back untouched. It is not a copy of this file
+    /// either, so this one goes beside it.
     @Test func aPreExistingBackupIsLeftAlone() throws {
         let (store, paths, cleanup) = try makeStore()
         defer { cleanup() }
-        try installV1Fixture(at: paths)
+        let original = try installV1Fixture(at: paths)
         try installMachine(at: paths)
 
         let sentinel = Data("{\"this\":\"was here first\"}".utf8)
@@ -209,6 +210,7 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
         _ = try store.load()
 
         #expect(try Data(contentsOf: paths.configV1BackupFile) == sentinel)
+        #expect(try Data(contentsOf: paths.configBackupFile(fromVersion: 1, copy: 2)) == original)
         // The migration still happened.
         let onDisk = try ConfigStore.makeDecoder().decode(AppConfig.self, from: Data(contentsOf: paths.configFile))
         #expect(onDisk.version == AppConfig.baselineVersion)
@@ -478,14 +480,14 @@ private func installMachine(at paths: AppPaths, resticPath: String? = nil) throw
 
         let result = store.migrateToCurrentVersion(decoded, originalBytes: original)
 
-        #expect(result.backupWritten)
+        #expect(result.backup == paths.configV1BackupFile)
         #expect(result.config.version == AppConfig.baselineVersion)
         #expect(result.config.resticPath == nil)
         // Side effects (v1 backup, machine.json adoption) happened...
         #expect(FileManager.default.fileExists(atPath: paths.configV1BackupFile.path))
         #expect(try MachineStore(paths: paths, environment: [:]).load().resticPath == "/opt/homebrew/bin/restic")
         // ...but config.json itself was never written by this call. This is
-        // the property `load()`'s `guard migration.backupWritten else { return … }`
+        // the property `load()`'s `guard let backup = migration.backup else { return … }`
         // depends on: since this call is the *only* way `config.json` could
         // be installed as a side effect of migrating, and it provably never
         // does that, the guard is the only remaining code path that can.
