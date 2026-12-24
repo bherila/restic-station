@@ -10,8 +10,10 @@ public struct Snapshot: Decodable, Equatable, Sendable {
     public let shortId: String
     public let time: Date
     public let parent: String?
-    /// Present only on snapshots produced by `restic copy` — the snapshot
-    /// id in the *source* repository.
+    /// The id this snapshot was derived from. Set by `restic copy` (the
+    /// source's own `original` if it has one, otherwise the source's id) and
+    /// by `tag` and `rewrite`. Not proof that two snapshots hold the same
+    /// content; see ``SnapshotRecord/Content``.
     public let original: String?
     public let paths: [String]
     public let hostname: String

@@ -175,6 +175,13 @@ struct ResticCommandTests {
         #expect(cmd.argv == ["-r", Self.repo, "snapshots", "--json"])
     }
 
+    @Test("list snapshots: names only, and never --json, which restic ignores here")
+    func listSnapshotIDs() {
+        // restic -r <repo> list snapshots
+        let cmd = ResticCommand.listSnapshotIDs(repo: Self.repo)
+        #expect(cmd.argv == ["-r", Self.repo, "list", "snapshots"])
+    }
+
     @Test("rewrite dry-run: forget/dry-run before repeated excludes and explicit ids")
     func rewriteDryRun() {
         // restic -r <repo> rewrite [--forget] [--dry-run] [--exclude <pat>]... <id>...
@@ -425,6 +432,7 @@ struct ResticCommandTests {
             .backup(repo: Self.repo, sources: ["/a"], excludes: ["b"]),
             .copy(toRepo: Self.secondary, fromRepo: Self.repo),
             .snapshots(repo: Self.repo),
+            .listSnapshotIDs(repo: Self.repo),
             .ls(repo: Self.repo, snapshotID: "id", path: "/"),
             .find(repo: Self.repo, pattern: "p", snapshotID: "id"),
             .stats(repo: Self.repo, mode: .rawData),
