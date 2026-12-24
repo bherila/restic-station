@@ -1140,15 +1140,21 @@ assert_purge_noop_self_heals() {
     [[ $BACKUP_RC -eq 0 ]] || fail "$step" "seed run-set exited $BACKUP_RC: $BACKUP_OUT"
 
     # purgeExcludes is a v3 key; assert_migration has already upgraded config.
-    local patch_out
-    if ! patch_out="$(python3 - "$DATA_DIR/config.json" "$SET_ID" 2>&1 <<'PATCH'
+    # RESTIC_HOST: 0.20 refuses it next to the ids a purge names (#240), so
+    # the preview, the apply and the scheduled purge below all run with it set.
+    local patch_out purge_host
+    purge_host="$(restic_primary snapshots --json | jq -r '.[-1].hostname')"
+    [[ -n "$purge_host" ]] || fail "$step" "the seed snapshot has no hostname"
+    if ! patch_out="$(python3 - "$DATA_DIR/config.json" "$SET_ID" "$purge_host" 2>&1 <<'PATCH'
 import json, sys
-path, set_id = sys.argv[1], sys.argv[2]
+path, set_id, host = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(path) as handle:
     config = json.load(handle)
 for entry in config.get("sets", []):
     if entry.get("id") == set_id:
         entry["purgeExcludes"] = ["*/purgeable/*"]
+        for destination in entry["destinations"]:
+            destination.setdefault("nonSecretEnv", {})["RESTIC_HOST"] = host
         break
 else:
     sys.exit(f"set {set_id} not found in config")
@@ -1237,6 +1243,10 @@ CLEAR
         *purgeable*) : ;;
         *) fail "$step" "the watermark was not re-established by the healing tick: $healed" ;;
     esac
+
+    jq 'del(.sets[].destinations[].nonSecretEnv.RESTIC_HOST)' "$DATA_DIR/config.json" > "$WORK/config-no-host.json" \
+        || fail "$step" "could not remove RESTIC_HOST from the config"
+    cp "$WORK/config-no-host.json" "$DATA_DIR/config.json"
 
     log "$step OK (applied $changed, watermark lost and self-healed via a no-op rewrite)"
 }

@@ -31,14 +31,25 @@ public struct ResticCommand: Equatable, Sendable {
     /// The `--from-repo` repository, when the command reads from a second
     /// repository (`copy`, `init --from-repo`).
     public let fromRepoURL: String?
+    /// The command picks its snapshots by id. restic 0.20 refuses that next
+    /// to `RESTIC_HOST` ("explicit snapshot ids are given", exit 1), and
+    /// older versions ignore the variable for those ids, so `ResticRunner`
+    /// drops it. `ls` and `restore` also take an id but accept the variable.
+    public let namesSnapshots: Bool
 
     /// Prefer the static builders below; this initializer exists for tests
     /// and for callers that must construct an argv restic-cli.md does not
     /// cover yet.
-    public init(argv: [String], repoURL: String? = nil, fromRepoURL: String? = nil) {
+    public init(
+        argv: [String],
+        repoURL: String? = nil,
+        fromRepoURL: String? = nil,
+        namesSnapshots: Bool = false
+    ) {
         self.argv = argv
         self.repoURL = repoURL
         self.fromRepoURL = fromRepoURL
+        self.namesSnapshots = namesSnapshots
     }
 
     // MARK: - Option types
@@ -158,7 +169,8 @@ public struct ResticCommand: Equatable, Sendable {
         return ResticCommand(
             argv: argv,
             repoURL: toRepo,
-            fromRepoURL: fromRepo
+            fromRepoURL: fromRepo,
+            namesSnapshots: !snapshotIDs.isEmpty
         )
     }
 
@@ -208,7 +220,7 @@ public struct ResticCommand: Equatable, Sendable {
             argv.append(exclude)
         }
         argv.append(contentsOf: snapshotIDs)
-        return ResticCommand(argv: argv, repoURL: repo)
+        return ResticCommand(argv: argv, repoURL: repo, namesSnapshots: true)
     }
 
     /// `restic -r <repo> prune [--dry-run]`
@@ -241,7 +253,7 @@ public struct ResticCommand: Equatable, Sendable {
             argv.append(snapshotID)
         }
         argv.append(pattern)
-        return ResticCommand(argv: argv, repoURL: repo)
+        return ResticCommand(argv: argv, repoURL: repo, namesSnapshots: snapshotID != nil)
     }
 
     /// `restic -r <repo> stats --json [--mode <mode>]`
@@ -347,7 +359,8 @@ public struct ResticCommand: Equatable, Sendable {
         precondition(problem == nil, "ResticCommand.forgetSnapshots: \(problem ?? "")")
         return ResticCommand(
             argv: ["-r", repo, "forget", "--json", "--prune"] + snapshotIDs.sorted(),
-            repoURL: repo
+            repoURL: repo,
+            namesSnapshots: true
         )
     }
 

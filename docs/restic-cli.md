@@ -192,6 +192,8 @@ One complete id per line, no JSON. Any difference between the two refuses.
 
 `snapshots` also takes a default `--host` filter from `RESTIC_HOST`, which `list snapshots` ignores. A destination may set that variable, so reads that need every snapshot run without it. (An empty `--host` is no substitute: 0.17.0 then matches nothing.)
 
+**`RESTIC_HOST` next to snapshot ids.** 0.20 refuses the combination (`explicit snapshot ids are given`, exit 1, nothing done) for `rewrite`, `find --snapshot`, `forget`, `copy`, `stats`, `tag` and `snapshots <id>`. 0.17 and 0.19 ignore the variable for those ids. `ls`, `restore`, `dump` and `diff` accept both in every version. So `ResticCommand` marks each command that picks its snapshots by id (`namesSnapshots`), and `ResticRunner` starts those without the variable, for a purge, its preview, a search inside one snapshot, a copy or deletion by id. The listing that a purge attributes snapshots from keeps the variable: a destination that sets it limits its purge to that machine's snapshots, as before.
+
 ### Matching a mirror's snapshots to its primary's
 Restic Station prunes a mirror outside a backup run (`maintenance prune`) only when every primary snapshot has a counterpart on the mirror (#111). Checked against restic 0.19.1:
 
@@ -250,6 +252,7 @@ changing the repository (`rewrite-dry-run.txt`); `--forget` replaces the old
 snapshots and forgets them (`rewrite-forget.txt`). `--forget` does not reclaim
 pack space — only a later repository-wide `prune` does. Exit 0 means the
 requested rewrite completed (including a no-op); nonzero is a restic failure.
+It runs without `RESTIC_HOST` (§snapshots).
 
 **Summary lines.** `rewrite` ends with exactly one summary, and a parser must
 keep the counted, no-op, and unrecognized cases distinct:
