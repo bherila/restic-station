@@ -85,7 +85,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/restic-station-contract.XXXXXX")"
+# macOS ends TMPDIR with a slash. A "//" in the repository path would not match
+# what the helper runs where it normalizes that path first (retention plan).
+TMP_BASE="${TMPDIR:-/tmp}"
+WORK="$(mktemp -d "${TMP_BASE%/}/restic-station-contract.XXXXXX")"
 COMBINED_LOG="$WORK/combined.log"
 touch "$COMBINED_LOG" "$WORK/marked-codes" "$WORK/marked-cmds"
 
