@@ -199,17 +199,18 @@ struct SnapshotRecord: Decodable, Equatable, Sendable {
 enum MirrorCopySelection: Equatable, Sendable {
     /// Nothing would be duplicated: copy as asked.
     case asRequested
-    /// Name exactly these. The mirror listed the content of the others,
-    /// `held`, which is therefore true only of the moment it was read.
-    case only([String], held: Set<SnapshotRecord.Content>)
+    /// Name exactly these, because the mirror listed the other `held`. That
+    /// is true only of the moment it was read, so `expected` is what the
+    /// mirror has to list after the copy.
+    case only([String], held: Int, expected: Set<SnapshotRecord.Content>)
     /// The mirror holds everything, and `copy` would recognise none of it,
     /// so there is no id that could be named without duplicating it.
     case nothingToName
 
     /// - Parameters:
     ///   - requested: the ids `copy` was to be given; empty for all.
-    ///   - host: `RESTIC_HOST` as `copy` will see it. It limits a copy of
-    ///     all snapshots, and has no effect once ids are named.
+    ///   - host: `RESTIC_HOST` as a copy of all snapshots would see it. A
+    ///     copy that names ids has to run without it.
     init(requested: [String], host: String?, primary: [SnapshotRecord], mirror: [SnapshotRecord]) {
         let candidates: [SnapshotRecord]
         /// Requested, but no longer listed: still named, so that restic
@@ -228,14 +229,12 @@ enum MirrorCopySelection: Equatable, Sendable {
         let onMirror = Dictionary(grouping: mirror, by: \.content)
         var missing: [String] = []
         var recognised: [String] = []
-        var held: Set<SnapshotRecord.Content> = []
         var unrecognised = 0
         for snapshot in candidates {
             guard let same = onMirror[snapshot.content] else {
                 missing.append(snapshot.id)
                 continue
             }
-            held.insert(snapshot.content)
             let origin = snapshot.original ?? snapshot.id
             if same.contains(where: { $0.id == origin || $0.original == origin }) {
                 recognised.append(snapshot.id)
@@ -251,10 +250,12 @@ enum MirrorCopySelection: Equatable, Sendable {
         // Without any id `copy` takes every snapshot, so with nothing to
         // copy it is given one that it will skip.
         let named = missing + unlisted
+        let held = candidates.count - missing.count
+        let expected = Set(candidates.map(\.content))
         if named.isEmpty {
-            self = recognised.last.map { .only([$0], held: held) } ?? .nothingToName
+            self = recognised.last.map { .only([$0], held: held, expected: expected) } ?? .nothingToName
         } else {
-            self = .only(named, held: held)
+            self = .only(named, held: held, expected: expected)
         }
     }
 }

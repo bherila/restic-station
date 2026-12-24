@@ -49,7 +49,7 @@ struct MirrorCopySelectionTests {
         switch selection {
         case .asRequested: return .asRequested
         case .nothingToName: return .nothingToName
-        case .only(let ids, let held): return .only(ids, held: held.count)
+        case .only(let ids, let held, _): return .only(ids, held: held)
         }
     }
 
@@ -140,6 +140,13 @@ struct MirrorCopySelectionTests {
         T.resticCall(T.backupArgv(env.primary.repoURL), dest: T.primaryId, stdoutLines: T.backupStream())
     }
 
+    /// A copy of ``new``, after which the mirror lists it.
+    private static func copying(_ argv: [String], _ env: T.Env) -> FakeProcessRunner.Expectation {
+        let (fake, mirror) = (env.fake, env.secondaries[0].repoURL)
+        let after = listing(json(purgedMirror + [Listed(id: 43, content: 3, original: 23)]))
+        return .init(argvPrefix: [T.resticPath] + argv, onRun: { fake.copyListings[mirror] = after })
+    }
+
     private static func forget(_ destination: Destination) -> [FakeProcessRunner.Expectation] {
         T.resticCall(T.forgetArgv(destination.repoURL), dest: destination.id)
     }
@@ -155,7 +162,7 @@ struct MirrorCopySelectionTests {
         ]
         let copyArgv = T.copyArgv(to: mirror.repoURL, from: env.primary.repoURL, snapshotIDs: [Self.hash(23)])
         env.fake.script = Self.backup(env)
-            + T.resticCall(copyArgv, dest: mirror.id, from: T.primaryId)
+            + [Self.copying(copyArgv, env)]
             + Self.forget(mirror) + Self.forget(env.primary)
 
         guard case .completed(let status, _, let children) = await env.engine.runSet(env.set, trigger: .scheduled) else {
@@ -174,10 +181,27 @@ struct MirrorCopySelectionTests {
         #expect(log.contains("$ " + ([T.resticPath] + copyArgv).joined(separator: " ")))
     }
 
+    @Test("a copy that names nothing keeps RESTIC_HOST")
+    func plainCopyKeepsHostFilter() async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        env.secrets.store(secretEnv: ["RESTIC_HOST": "one"], for: mirror.id)
+        env.fake.script = Self.backup(env)
+            + T.resticCall(T.copyArgv(to: mirror.repoURL, from: env.primary.repoURL), dest: mirror.id)
+            + Self.forget(mirror) + Self.forget(env.primary)
+        _ = await env.engine.runSet(env.set, trigger: .scheduled)
+        #expect(env.fake.script.isEmpty)
+        #expect(env.fake.invocations.first { $0.argv.contains("copy") }?.env?["RESTIC_HOST"] == "one")
+        #expect(env.fake.copyListingCalls.count == 2)
+    }
+
     @Test(
-        "a snapshot left out because the mirror held it must still be there after the copy",
+        "every primary snapshot has to be on the mirror after a copy that named some",
         arguments: [
             (after: listing(json([purgedMirror[0], Listed(id: 43, content: 3, original: 23)])), says: "1 of the primary's"),
+            // Before 0.20 restic ignores a named snapshot it cannot find.
+            (after: listing(json(purgedMirror)), says: "1 of the primary's"),
             (after: listing("[]", exitCode: 1), says: "could not be checked"),
         ]
     )
@@ -222,15 +246,17 @@ struct MirrorCopySelectionTests {
             mirror.repoURL: Self.listing(Self.json(Self.purgedMirror)),
         ]
         env.fake.script = Self.backup(env)
-            + T.resticCall(
-                T.copyArgv(to: mirror.repoURL, from: env.primary.repoURL, snapshotIDs: [Self.hash(23)]), dest: mirror.id
-            )
+            + [Self.copying(T.copyArgv(to: mirror.repoURL, from: env.primary.repoURL, snapshotIDs: [Self.hash(23)]), env)]
             + Self.forget(mirror) + Self.forget(env.primary)
         _ = await env.engine.runSet(env.set, trigger: .scheduled)
 
         #expect(env.fake.script.isEmpty)
         #expect(env.fake.copyListingCalls.count == 3)
         #expect(env.fake.copyListingCalls.allSatisfy { $0.env?["RESTIC_HOST"] == nil })
+        // Restic 0.20 refuses the variable together with ids.
+        let copy = try #require(env.fake.invocations.first { $0.argv.contains("copy") })
+        #expect(copy.env?["RESTIC_HOST"] == nil)
+        #expect(env.fake.invocations.first { $0.argv.contains("forget") }?.env?["RESTIC_HOST"] == "one")
     }
 
     @Test(
@@ -292,18 +318,29 @@ struct MirrorCopySelectionTests {
         #expect(env.entries(kind: .copy).first?.errorSummary?.contains("already holds every snapshot") == true)
     }
 
-    @Test("more missing snapshots than one command can name is a failure, not a plain copy")
+    @Test("more missing snapshots than one command can name are copied over several runs")
     func tooManyToName() async throws {
         let env = T.makeEnv(script: [], reachableSecondaries: [true])
         defer { env.cleanUp() }
-        let many = (0...ResticCommand.maximumSnapshotIDs).map { Listed(id: 1_000 + $0, content: 3, host: "h\($0)") }
-        env.fake.copyListings = [
+        let limit = ResticCommand.maximumSnapshotIDs
+        let many = (0...limit).map { Listed(id: 1_000 + $0, content: 3, host: "h\($0)") }
+        let mirror = env.secondaries[0]
+        let fake = env.fake
+        fake.copyListings = [
             env.primary.repoURL: Self.listing(Self.json(Self.purgedPrimary + many)),
-            env.secondaries[0].repoURL: Self.listing(Self.json(Self.purgedMirror)),
+            mirror.repoURL: Self.listing(Self.json(Self.purgedMirror)),
         ]
-        env.fake.script = Self.backup(env) + Self.forget(env.primary)
+        let copied = Self.listing(Self.json(Self.purgedMirror + many.prefix(limit)))
+        let copyArgv = T.copyArgv(
+            to: mirror.repoURL, from: env.primary.repoURL, snapshotIDs: many.prefix(limit).map { Self.hash($0.id) }
+        )
+        fake.script = Self.backup(env)
+            + [.init(argvPrefix: [T.resticPath] + copyArgv, onRun: { fake.copyListings[mirror.repoURL] = copied })]
+            + Self.forget(env.primary)
         _ = await env.engine.runSet(env.set, trigger: .scheduled)
-        #expect(env.fake.script.isEmpty)
-        #expect(env.entries(kind: .copy).first?.errorSummary?.contains("8001 snapshots") == true)
+        #expect(fake.script.isEmpty)
+        #expect(env.resticArgvs.first { $0.contains("copy") } == [T.resticPath] + copyArgv)
+        #expect(env.entries(kind: .copy).first?.status == .warning)
+        #expect(env.repoStatus(mirror)?.lastSyncedAt == nil)
     }
 }

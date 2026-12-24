@@ -223,9 +223,10 @@ restic -r <secondaryRepo> snapshots --json --no-lock
 | The same, and it lacks nothing | `copy … <id>` with one snapshot restic will skip, because no id means all |
 | The same, and restic would skip none | no copy; the run is recorded as failed and the next backup, which is new to the mirror, copies normally |
 
-- Naming ids turns off the `RESTIC_HOST` filter, so Restic Station applies it to the ids itself. The two reads run without it.
-- If either answer fails, is cut short or cannot be parsed, or more than 8,000 snapshots would have to be named, the copy is recorded as failed without running, which also withholds that mirror's retention. Falling back to a plain copy could cause the loss this prevents.
-- After a copy that named snapshots, the mirror is read once more. If one that was left out because the mirror held it is gone, or the mirror cannot be read, the copy is recorded as a warning, `lastSyncedAt` stays, and that mirror's retention is withheld. A plain `copy` needs no such check: its lock keeps other machines from removing snapshots while it runs.
+- A copy that names ids runs without `RESTIC_HOST`, and Restic Station applies that filter to the ids itself. 0.20 refuses to combine the two (exit 1, nothing copied). Before 0.20 the filter does not limit the ids, but it hides other machines' snapshots on the mirror from `copy`, which then copies them again. The reads run without it too.
+- If either answer fails, is cut short or cannot be parsed, the copy is recorded as failed without running, which also withholds that mirror's retention. Falling back to a plain copy could cause the loss this prevents.
+- After a copy that named snapshots, the mirror is read once more. If it does not list every snapshot the primary did, or cannot be read, the copy is recorded as a warning, `lastSyncedAt` stays, and that mirror's retention is withheld. A plain `copy` needs no such check: its lock keeps other machines from removing snapshots while it runs.
+- One copy names at most 8,000 ids. The rest follow with the next backups, and until then the same check withholds that mirror's retention.
 - `--no-lock`, because nothing is deleted on this evidence, and a stale lock is for the copy's own `unlock` and retry to clear.
 - A snapshot removed from the primary after the reads is ignored by `copy` before 0.20 and fails it from 0.20.
 - Nothing is removed from the mirror. Duplicates made by earlier versions are recognised by `copy` and age out as before.
@@ -350,7 +351,7 @@ The only deletion manual retention may run (#82). It names the snapshots a perso
 
 **Which snapshots a dry run saw.** 0.19 leaves a snapshot it cannot read out of `forget --dry-run` and `snapshots`, says so only on stderr, and exits 0. 0.20 fails. An empty repository, or a `RESTIC_HOST` that matches nothing, prints nothing and exits 0. So a dry run is a plan only if its keep and remove ids together are exactly `list snapshots`. It must also run with `--no-cache`: both versions otherwise read a snapshot file they have seen before from the local cache, and do not notice that the copy in the repository has been damaged since. Forgetting the good snapshots around a damaged one would leave only the damaged one.
 
-**Equal times.** Two snapshots with the same `time` are ordered differently from one dry run to the next, so a policy that keeps one of the two may name either. A mirror gets such pairs after a purge. Comparing two dry runs therefore compares how many are removed at each time, not which. For the same reason a policy can keep one of the pair on the primary and the other on a mirror. The mirror is then behind the primary until the next copy, and retention by hand leaves it out until that has run.
+**Equal times.** Two snapshots with the same `time` are ordered differently from one dry run to the next, so a policy that keeps one of the two may name either. A mirror got such pairs after a purge before #238. Comparing two dry runs therefore compares how many are removed at each time, not which. For the same reason a policy can keep one of the pair on the primary and the other on a mirror. The mirror is then behind the primary until the next copy, and retention by hand leaves it out until that has run.
 
 **`list snapshots` and locks.** It answers while a backup is running. After a restic was killed during `forget` its exclusive lock stays behind and the command exits 11; `list snapshots --no-lock` still answers. That variant is only used to report what a finished command did.
 

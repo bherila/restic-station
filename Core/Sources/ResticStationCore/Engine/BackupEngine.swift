@@ -4611,7 +4611,9 @@ public final class BackupEngine: Sendable {
     /// a moment later anyway. The exception is a snapshot left out because the
     /// mirror held it: a plain `copy` decides that under a lock that keeps
     /// other machines from removing it, so here the mirror is read again
-    /// after the copy, before the run may count as synced or be pruned.
+    /// after the copy, before the run may count as synced or be pruned. A
+    /// failure of that last read makes the copy a warning even when the
+    /// mirror's own secret is the cause, because restic did run (#172).
     private func copyCommand(
         from primary: Destination,
         to mirror: Destination,
@@ -4642,29 +4644,35 @@ public final class BackupEngine: Sendable {
             return .abort(copyPreflightFailure(error))
         }
 
+        // Restic 0.20 refuses RESTIC_HOST together with ids. Older versions
+        // still apply it to the mirror's snapshots, and so copy again what
+        // the mirror has from another machine.
+        let naming = ResticInvocation(
+            destination: invocation.destination,
+            fromDestination: invocation.fromDestination,
+            destinationSecretEnv: invocation.destinationSecretEnv,
+            resticPathOverride: invocation.resticPathOverride,
+            expectedExecutableIdentity: invocation.expectedExecutableIdentity,
+            ignoresHostFilter: true
+        )
         func copy(_ snapshotIDs: [String]) -> ResticCommand {
             .copy(toRepo: mirror.repoURL, fromRepo: primary.repoURL, snapshotIDs: snapshotIDs)
         }
         switch selection {
         case .asRequested:
-            return .run(copy(requested), note: nil, confirm: nil)
-        case .only(let snapshotIDs, let held):
-            guard snapshotIDs.count <= ResticCommand.maximumSnapshotIDs else {
-                return .abort(.reason(
-                    "The mirror lacks \(snapshotIDs.count) snapshots, more than one copy can name "
-                        + "(\(ResticCommand.maximumSnapshotIDs))."
-                ))
-            }
+            return .run(copy(requested), requested.isEmpty ? invocation : naming)
+        case .only(let snapshotIDs, let held, let expected):
+            // Past the limit the rest waits for the next backup, and the
+            // check below keeps this one from counting as complete.
             return .run(
-                copy(snapshotIDs),
-                note: "naming snapshots, because \(held.count) are already on the mirror "
-                    + "and restic would copy some again",
+                copy(Array(snapshotIDs.prefix(ResticCommand.maximumSnapshotIDs))),
+                naming,
+                note: "naming snapshots, because \(held) are already on the mirror and restic would copy some again",
                 confirm: { [self] in
                     do {
-                        let now = Set(try await snapshots(mirror).map(\.content))
-                        let gone = held.subtracting(now).count
-                        return gone == 0 ? nil : "\(gone) of the primary's snapshots left the mirror during the copy. "
-                            + "The next backup copies what is missing."
+                        let missing = expected.subtracting(try await snapshots(mirror).map(\.content)).count
+                        return missing == 0 ? nil : "After the copy, \(missing) of the primary's snapshots "
+                            + "\(missing == 1 ? "is" : "are") not on the mirror. The next backup copies what is missing."
                     } catch {
                         return copyPreflightFailure(error, "The copy finished, but the mirror could not be checked.").message
                     }
@@ -4793,7 +4801,9 @@ public final class BackupEngine: Sendable {
         /// `note` goes to the run log, above the command. `confirm` is asked
         /// once the command succeeded; its answer, if any, is why the run
         /// cannot vouch for what was decided before, and makes it a warning.
-        case run(ResticCommand, note: String?, confirm: (@Sendable () async -> String?)?)
+        case run(
+            ResticCommand, ResticInvocation, note: String? = nil, confirm: (@Sendable () async -> String?)? = nil
+        )
         case abort(PreflightFailure)
     }
 
@@ -5006,12 +5016,14 @@ public final class BackupEngine: Sendable {
         defer { reporter.stopHeartbeat() }
 
         var command = command
+        var invocation = invocation
         var confirm: (@Sendable () async -> String?)?
         var failure: PreflightFailure?
         switch await chooseCommand?() {
         case nil: break
-        case .run(let chosen, let note, let confirmation):
+        case .run(let chosen, let chosenInvocation, let note, let confirmation):
             command = chosen
+            invocation = chosenInvocation
             confirm = confirmation
             run.argvRedacted = restic.redactedArgv(chosen, for: invocation)
             if let note { logWriter?.appendLine(note) }

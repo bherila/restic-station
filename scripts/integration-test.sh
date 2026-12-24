@@ -896,10 +896,15 @@ STATUS
     # The helper names only what the mirror lacks, so both repositories hold
     # the same snapshots once each and retention keeps the same ones.
     stash_repos
-    local group_id copy_run id
+    local group_id copy_run id host
     restic_primary rewrite --forget --exclude a.txt >/dev/null
     restic_secondary_at "$SECONDARY_REPO" rewrite --forget --exclude a.txt >/dev/null
+    host="$(restic_primary snapshots --json | jq -r '.[0].hostname')"
+    cp "$DATA_DIR/config.json" "$WORK/config-before-host.json"
     for id in 1 2; do
+        # The second time with RESTIC_HOST, which 0.20 refuses next to ids.
+        [[ $id -eq 1 ]] || jq --arg h "$host" '.sets[0].destinations[].nonSecretEnv.RESTIC_HOST = $h' \
+            "$WORK/config-before-host.json" > "$DATA_DIR/config.json"
         mutate_source
         run_backup
         [[ $BACKUP_RC -eq 0 ]] || fail "$step" "run-set $id after a purge exited $BACKUP_RC: $BACKUP_OUT"
@@ -908,6 +913,7 @@ STATUS
     done
     group_id="$(idx_select backup "" "$SET_ID" "$PRIMARY_DEST_ID" "" | tail -n1 | jq -r .groupId)"
     copy_run="$(idx_select copy success "$SET_ID" "$SECONDARY_DEST_ID" "$group_id" | tail -n1 | jq -r .runId)"
+    cp "$WORK/config-before-host.json" "$DATA_DIR/config.json"
     grep -q "are already on the mirror" "$DATA_DIR/runs/$copy_run/log.txt" \
         || fail "$step" "the copy after a purge did not name snapshots, so this proves nothing"
     restic_secondary_at "$SECONDARY_REPO" forget --keep-last 3 --prune >/dev/null
