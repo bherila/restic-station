@@ -32,15 +32,25 @@ struct MirrorCopySelectionTests {
         "[" + snapshots.map(\.json).joined(separator: ",") + "]"
     }
 
+    private enum Selected: Equatable {
+        case asRequested, nothingToName
+        case only([String], held: Int)
+    }
+
     private static func select(
         _ primary: [Listed], _ mirror: [Listed], requested: [Int] = [], host: String? = nil
-    ) throws -> MirrorCopySelection {
+    ) throws -> Selected {
         func records(_ snapshots: [Listed]) throws -> [SnapshotRecord] {
             try JSONDecoder().decode([SnapshotRecord].self, from: Data(json(snapshots).utf8))
         }
-        return MirrorCopySelection(
+        let selection = MirrorCopySelection(
             requested: requested.map(hash), host: host, primary: try records(primary), mirror: try records(mirror)
         )
+        switch selection {
+        case .asRequested: return .asRequested
+        case .nothingToName: return .nothingToName
+        case .only(let ids, let held): return .only(ids, held: held.count)
+        }
     }
 
     /// Ids 21 and 22 replaced 1 and 2 on the primary, 41 and 42 replaced
@@ -87,7 +97,7 @@ struct MirrorCopySelectionTests {
     @Test("with nothing missing, copy is given one snapshot it will skip")
     func namesOneRecognised() throws {
         let mirror = Self.purgedMirror + [Listed(id: 43, content: 3, original: 23)]
-        #expect(try Self.select(Self.purgedPrimary + [Self.new], mirror) == .only([Self.hash(23)], held: 2))
+        #expect(try Self.select(Self.purgedPrimary + [Self.new], mirror) == .only([Self.hash(23)], held: 3))
         #expect(try Self.select(Self.purgedPrimary, Self.purgedMirror) == .nothingToName)
     }
 
@@ -164,6 +174,40 @@ struct MirrorCopySelectionTests {
         #expect(log.contains("$ " + ([T.resticPath] + copyArgv).joined(separator: " ")))
     }
 
+    @Test(
+        "a snapshot left out because the mirror held it must still be there after the copy",
+        arguments: [
+            (after: listing(json([purgedMirror[0], Listed(id: 43, content: 3, original: 23)])), says: "1 of the primary's"),
+            (after: listing("[]", exitCode: 1), says: "could not be checked"),
+        ]
+    )
+    func heldSnapshotLeavesDuringCopy(after: FakeProcessRunner.Expectation, says: String) async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        let fake = env.fake
+        fake.copyListings = [
+            env.primary.repoURL: Self.listing(Self.json(Self.purgedPrimary + [Self.new])),
+            mirror.repoURL: Self.listing(Self.json(Self.purgedMirror)),
+        ]
+        // Another machine's cleanup, while the copy runs.
+        let copyArgv = T.copyArgv(to: mirror.repoURL, from: env.primary.repoURL, snapshotIDs: [Self.hash(23)])
+        fake.script = Self.backup(env)
+            + [.init(argvPrefix: [T.resticPath] + copyArgv, onRun: { fake.copyListings[mirror.repoURL] = after })]
+            + Self.forget(env.primary)
+
+        guard case .completed(let status, _, let children) = await env.engine.runSet(env.set, trigger: .scheduled) else {
+            Issue.record("the run did not complete")
+            return
+        }
+        #expect(status == .warning)
+        #expect(children.map(\.kind) == [.backup, .copy, .prune])
+        #expect(fake.script.isEmpty)
+        #expect(!env.resticArgvs.contains { $0.contains("forget") && $0.contains(mirror.repoURL) })
+        #expect(env.repoStatus(mirror)?.lastSyncedAt == nil)
+        #expect(env.entries(kind: .copy).first?.errorSummary?.contains(says) == true)
+    }
+
     @Test("the comparison sees every machine's snapshots and applies the mirror's RESTIC_HOST itself")
     func runHonoursHostFilter() async throws {
         let env = T.makeEnv(script: [], reachableSecondaries: [true])
@@ -185,7 +229,7 @@ struct MirrorCopySelectionTests {
         _ = await env.engine.runSet(env.set, trigger: .scheduled)
 
         #expect(env.fake.script.isEmpty)
-        #expect(env.fake.copyListingCalls.count == 2)
+        #expect(env.fake.copyListingCalls.count == 3)
         #expect(env.fake.copyListingCalls.allSatisfy { $0.env?["RESTIC_HOST"] == nil })
     }
 

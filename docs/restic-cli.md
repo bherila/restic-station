@@ -225,6 +225,7 @@ restic -r <secondaryRepo> snapshots --json --no-lock
 
 - Naming ids turns off the `RESTIC_HOST` filter, so Restic Station applies it to the ids itself. The two reads run without it.
 - If either answer fails, is cut short or cannot be parsed, or more than 8,000 snapshots would have to be named, the copy is recorded as failed without running, which also withholds that mirror's retention. Falling back to a plain copy could cause the loss this prevents.
+- After a copy that named snapshots, the mirror is read once more. If one that was left out because the mirror held it is gone, or the mirror cannot be read, the copy is recorded as a warning, `lastSyncedAt` stays, and that mirror's retention is withheld. A plain `copy` needs no such check: its lock keeps other machines from removing snapshots while it runs.
 - `--no-lock`, because nothing is deleted on this evidence, and a stale lock is for the copy's own `unlock` and retry to clear.
 - A snapshot removed from the primary after the reads is ignored by `copy` before 0.20 and fails it from 0.20.
 - Nothing is removed from the mirror. Duplicates made by earlier versions are recognised by `copy` and age out as before.

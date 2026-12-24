@@ -4608,14 +4608,17 @@ public final class BackupEngine: Sendable {
     /// Read without a lock: this deletes nothing, and a lock left behind by a
     /// killed restic is for the copy itself to clear. A snapshot that appears
     /// or goes between these reads and the copy is what `copy` could have met
-    /// a moment later anyway.
+    /// a moment later anyway. The exception is a snapshot left out because the
+    /// mirror held it: a plain `copy` decides that under a lock that keeps
+    /// other machines from removing it, so here the mirror is read again
+    /// after the copy, before the run may count as synced or be pruned.
     private func copyCommand(
         from primary: Destination,
         to mirror: Destination,
         requested: [String],
         invocation: ResticInvocation
     ) async -> CommandChoice {
-        func snapshots(_ destination: Destination) async throws -> [SnapshotRecord] {
+        @Sendable func snapshots(_ destination: Destination) async throws -> [SnapshotRecord] {
             let outcome = try await readOnlyQuery(
                 .snapshots(repo: destination.repoURL, noLock: true),
                 invocation: ResticInvocation(
@@ -4644,7 +4647,7 @@ public final class BackupEngine: Sendable {
         }
         switch selection {
         case .asRequested:
-            return .run(copy(requested), note: nil)
+            return .run(copy(requested), note: nil, confirm: nil)
         case .only(let snapshotIDs, let held):
             guard snapshotIDs.count <= ResticCommand.maximumSnapshotIDs else {
                 return .abort(.reason(
@@ -4654,7 +4657,18 @@ public final class BackupEngine: Sendable {
             }
             return .run(
                 copy(snapshotIDs),
-                note: "naming snapshots, because \(held) are already on the mirror and restic would copy some again"
+                note: "naming snapshots, because \(held.count) are already on the mirror "
+                    + "and restic would copy some again",
+                confirm: { [self] in
+                    do {
+                        let now = Set(try await snapshots(mirror).map(\.content))
+                        let gone = held.subtracting(now).count
+                        return gone == 0 ? nil : "\(gone) of the primary's snapshots left the mirror during the copy. "
+                            + "The next backup copies what is missing."
+                    } catch {
+                        return copyPreflightFailure(error, "The copy finished, but the mirror could not be checked.").message
+                    }
+                }
             )
         case .nothingToName:
             return .abort(.reason(
@@ -4665,7 +4679,10 @@ public final class BackupEngine: Sendable {
 
     /// Why the snapshots could not be compared, as the copy's own failure. A
     /// secret problem keeps its classification, as if the copy had met it.
-    private func copyPreflightFailure(_ error: any Error) -> PreflightFailure {
+    private func copyPreflightFailure(
+        _ error: any Error,
+        _ consequence: String = "Could not compare the snapshots of the primary and the mirror, so nothing was copied."
+    ) -> PreflightFailure {
         if let secretError = postPreflightSecretError(error) { return secretError.preflightFailure }
         let detail: String
         switch error as? RepositoryQueryError {
@@ -4682,7 +4699,7 @@ public final class BackupEngine: Sendable {
         case .busy, .lockUnusable, .noRetentionPolicy, .offline, .probeFailed, .notAPreview, nil:
             detail = "\(error)"
         }
-        return .reason("Could not compare the snapshots of the primary and the mirror, so nothing was copied. \(detail)")
+        return .reason("\(consequence) \(detail)")
     }
 
     private func label(_ destinationId: UUID) -> String {
@@ -4773,8 +4790,10 @@ public final class BackupEngine: Sendable {
 
     /// What `chooseCommand` of ``performChild`` decided.
     private enum CommandChoice: Sendable {
-        /// `note` goes to the run log, above the command.
-        case run(ResticCommand, note: String?)
+        /// `note` goes to the run log, above the command. `confirm` is asked
+        /// once the command succeeded; its answer, if any, is why the run
+        /// cannot vouch for what was decided before, and makes it a warning.
+        case run(ResticCommand, note: String?, confirm: (@Sendable () async -> String?)?)
         case abort(PreflightFailure)
     }
 
@@ -4987,11 +5006,13 @@ public final class BackupEngine: Sendable {
         defer { reporter.stopHeartbeat() }
 
         var command = command
+        var confirm: (@Sendable () async -> String?)?
         var failure: PreflightFailure?
         switch await chooseCommand?() {
         case nil: break
-        case .run(let chosen, let note):
+        case .run(let chosen, let note, let confirmation):
             command = chosen
+            confirm = confirmation
             run.argvRedacted = restic.redactedArgv(chosen, for: invocation)
             if let note { logWriter?.appendLine(note) }
         case .abort(let reason): failure = reason
@@ -5137,6 +5158,11 @@ public final class BackupEngine: Sendable {
                 // recording `.failed`.
                 status = .failed
                 errorSummary = outcome.status.userFacingMessage
+            }
+            if status == .success, let doubt = await confirm?() {
+                status = .warning
+                errorSummary = doubt
+                logWriter?.appendLine(doubt)
             }
             if let settleOutcome {
                 (status, errorSummary) = await settleOutcome(outcome)
