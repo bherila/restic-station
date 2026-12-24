@@ -926,18 +926,25 @@ struct ManualRetentionTests {
         let report = try await harness.apply(token)
         let failure = try #require(CLIFailure.classifyRetention(report, set: harness.set))
         let replay = try #require(await harness.refusal(token))
-        var texts = harness.fake.calls.map { $0.argv.joined(separator: " ") }
+        var texts = harness.fake.calls.map { (source: "argv", text: $0.argv.joined(separator: " ")) }
         texts += [
-            "\(report)", failure.message, "\(failure)", "\(replay)",
-            CLIFailure.classifyRetention(replay, set: harness.set).message,
+            ("report", "\(report)"), ("failure message", failure.message), ("failure", "\(failure)"),
+            ("replay", "\(replay)"),
+            ("replay message", CLIFailure.classifyRetention(replay, set: harness.set).message),
         ]
         let files = FileManager.default.enumerator(at: harness.paths.root, includingPropertiesForKeys: nil)
         while let url = files?.nextObject() as? URL {
-            guard url != harness.paths.previewTokensFile, let data = try? Data(contentsOf: url) else { continue }
-            texts.append(String(decoding: data, as: UTF8.self))
+            // The one file that holds the token. By name, because on macOS the
+            // enumerator answers /private/var for a root given as /var.
+            guard url.lastPathComponent != harness.paths.previewTokensFile.lastPathComponent,
+                  let data = try? Data(contentsOf: url) else { continue }
+            texts.append((url.lastPathComponent, String(decoding: data, as: UTF8.self)))
         }
-        for canary in [token, Harness.secret, "CANARY-PASSWORD"] {
-            #expect(!texts.contains { $0.contains(canary) })
+        for (name, canary) in [
+            ("token", token), ("secret", Harness.secret), ("password", "CANARY-PASSWORD"),
+        ] {
+            let leaks = texts.filter { $0.text.contains(canary) }.map(\.source)
+            #expect(leaks.isEmpty, "the \(name) is in: \(leaks.joined(separator: ", "))")
         }
         let index = try String(contentsOf: harness.paths.previewTokensFile, encoding: .utf8)
         #expect(!index.contains(Harness.secret) && !index.contains("CANARY-PASSWORD"))
