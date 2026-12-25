@@ -223,9 +223,11 @@ restic -r <secondaryRepo> snapshots --json --no-lock
 | Nothing that `copy` would duplicate | the copy as described in §copy |
 | Something it would duplicate | `copy … <id>...` with only the requested snapshots the mirror lacks |
 | The same, and it lacks nothing | `copy … <id>` with one snapshot restic will skip, because no id means all |
-| The same, and restic would skip none | no copy; the run is recorded as failed and the next backup, which is new to the mirror, copies normally |
+| Anything, but `RESTIC_HOST` excludes some of the requested ids | `copy … <id>...` without those |
+| Anything, but `RESTIC_HOST` excludes all of them | no copy; the run is recorded as failed and says to check the variable |
+| Something it would duplicate, it lacks nothing, and restic would skip none | no copy; the run is recorded as failed and the next backup, which is new to the mirror, copies normally |
 
-- A copy that names ids runs without `RESTIC_HOST`, and Restic Station applies that filter to the ids itself. 0.20 refuses to combine the two (exit 1, nothing copied). Before 0.20 the filter does not limit the ids, but it hides other machines' snapshots on the mirror from `copy`, which then copies them again. The reads run without it too.
+- A copy that names ids runs without `RESTIC_HOST`, and Restic Station applies that filter to the ids itself, including the ids a purge of the primary bounded the copy to (#242). 0.20 refuses to combine the two (exit 1, nothing copied). Before 0.20 the filter does not limit the ids, but it hides other machines' snapshots on the mirror from `copy`, which then copies them again. The reads run without it too.
 - If either answer fails, is cut short or cannot be parsed, the copy is recorded as failed without running, which also withholds that mirror's retention. Falling back to a plain copy could cause the loss this prevents.
 - A plain `copy` lists both repositories itself, under locks that keep other machines from removing snapshots. A copy that named snapshots acted on an earlier reading, so both are read again after it:
 

@@ -1244,6 +1244,48 @@ CLEAR
         *) fail "$step" "the watermark was not re-established by the healing tick: $healed" ;;
     esac
 
+    # --- a mirror whose snapshots RESTIC_HOST hides (#242) -----------------
+    # restic lists none, which is not an empty repository: the new rule must
+    # stay due there, and be applied once the snapshots are visible again.
+    # Meanwhile the primary's rewritten snapshots must not land next to the
+    # unpurged originals: retention would count both.
+    local seen rules mirror_before mirror_ids distinct left
+    mkdir -p "$SOURCE_DIR/hidden-rule"
+    echo "more payload that must leave history" > "$SOURCE_DIR/hidden-rule/drop-me.txt"
+    run_backup
+    [[ $BACKUP_RC -eq 0 ]] || fail "$step" "second seed run-set exited $BACKUP_RC: $BACKUP_OUT"
+    mirror_before="$(restic_secondary_at "$SECONDARY_REPO" list snapshots | sort)"
+    cp "$DATA_DIR/config.json" "$WORK/config-visible.json"
+    rules='["*/purgeable/*", "*/hidden-rule/*"]'
+    for seen in hidden visible; do
+        jq --argjson rules "$rules" --arg primary "$PRIMARY_DEST_ID" --arg seen "$seen" \
+            '.sets[0].purgeExcludes = $rules
+             | if $seen == "hidden" then
+                 (.sets[0].destinations[] | select((.id | ascii_downcase) != ($primary | ascii_downcase))
+                     | .nonSecretEnv.RESTIC_HOST) = "nobody"
+               else . end' \
+            "$WORK/config-visible.json" > "$DATA_DIR/config.json" || fail "$step" "could not write the $seen config"
+        mutate_source
+        run_backup
+        healed="$(jq -r --arg s "$SET_ID" --arg d "$SECONDARY_DEST_ID" \
+            '.sets[$s].appliedPurgeExcludes | to_entries | map(select((.key | tostring | ascii_downcase) == ($d | ascii_downcase))) | tostring' \
+            "$DATA_DIR/state/schedule-state.json")"
+        mirror_ids="$(restic_secondary_at "$SECONDARY_REPO" list snapshots | sort)"
+        if [[ "$seen" == hidden ]]; then
+            [[ $BACKUP_RC -eq 1 ]] || fail "$step" "a mirror that may take nothing must fail its copy, got $BACKUP_RC: $BACKUP_OUT"
+            [[ "$healed" != *hidden-rule* ]] || fail "$step" "a purge the mirror never had was recorded as applied: $healed"
+            [[ "$mirror_ids" == "$mirror_before" ]] || fail "$step" "the copy ignored the mirror's RESTIC_HOST"
+        else
+            [[ $BACKUP_RC -eq 0 ]] || fail "$step" "run-set with the mirror's snapshots visible exited $BACKUP_RC: $BACKUP_OUT"
+            [[ "$healed" == *hidden-rule* ]] || fail "$step" "the purge was not applied once the snapshots were visible: $healed"
+        fi
+    done
+    distinct="$(restic_secondary_at "$SECONDARY_REPO" snapshots --json | jq '[.[] | .time + .tree] | unique | length')"
+    [[ "$(printf '%s\n' "$mirror_ids" | wc -l)" -eq "$distinct" ]] \
+        || fail "$step" "the mirror holds duplicates: $distinct different snapshots in $mirror_ids"
+    left="$(restic_secondary_at "$SECONDARY_REPO" find --json drop-me.txt)"
+    [[ "$left" != *drop-me.txt* ]] || fail "$step" "a purged file is still in the mirror's history: $left"
+
     jq 'del(.sets[].destinations[].nonSecretEnv.RESTIC_HOST)' "$DATA_DIR/config.json" > "$WORK/config-no-host.json" \
         || fail "$step" "could not remove RESTIC_HOST from the config"
     cp "$WORK/config-no-host.json" "$DATA_DIR/config.json"
