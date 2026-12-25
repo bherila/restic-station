@@ -136,7 +136,7 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 | `computer` | hash of this computer's own id |
 | `connectedAt`, `confirmed`, `ended` | |
 | `sentRuns`, `lastSentRunId` | how far the history was sent |
-| `lastAttempt`, `lastSuccess`, `problem` | the last check-in; `problem` is `unfinished` while it runs, which isn't shown as a problem for its first two minutes, and otherwise one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied`, `noIdentity` |
+| `lastAttempt`, `lastSuccess`, `problem`, `problemBefore` | the last check-in; `problem` is `unfinished` while it runs, and for its first two minutes `problemBefore`, the one from before it, is shown instead; otherwise it is one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied`, `noIdentity` |
 
 `secret list` doesn't show the console's key, because it lists destinations.
 

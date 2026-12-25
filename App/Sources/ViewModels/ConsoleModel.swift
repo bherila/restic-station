@@ -44,6 +44,9 @@ final class ConsoleModel: ObservableObject {
     }
 
     @Published private(set) var connection: ConsoleConnection?
+    /// What to say about the last check-in. Kept apart from the connection,
+    /// because it also changes with the time alone.
+    @Published private(set) var checkInProblem: ConsoleConnection.Problem?
     @Published private(set) var step = Step.idle
     /// Why the last action or reading the connection didn't work.
     @Published private(set) var problem: String?
@@ -58,13 +61,15 @@ final class ConsoleModel: ObservableObject {
 
     /// Also called every few seconds while the pane is open: check-ins happen
     /// in other processes, and so can `connect` and `disconnect`.
-    func reload(_ actions: Actions) {
+    func reload(_ actions: Actions, now: Date = Date()) {
         guard step == .idle else { return }
         do {
             let current = try actions.load()
             // What was said about another connection isn't true of this one.
             if current?.secretId != connection?.secretId || current?.ended != connection?.ended { clearMessages() }
             if current != connection { connection = current }
+            let shown = current?.shownProblem(now: now)
+            if shown != checkInProblem { checkInProblem = shown }
             if loadProblem {
                 loadProblem = false
                 problem = nil
@@ -89,6 +94,7 @@ final class ConsoleModel: ObservableObject {
                 )
                 if let result {
                     connection = result.connection
+                    checkInProblem = result.connection.shownProblem()
                     notice = result.hourlyProblem.map {
                         "The hourly check-in couldn’t be set up. \($0) This Mac still reports after scheduled backups."
                     }
@@ -102,7 +108,7 @@ final class ConsoleModel: ObservableObject {
             } catch is CancellationError {
                 // Cancel was clicked.
             } catch {
-                problem = Task.isCancelled ? nil : error.localizedDescription
+                if !Task.isCancelled { failed(error, actions) }
             }
             step = .idle
         }
@@ -166,10 +172,20 @@ final class ConsoleModel: ObservableObject {
                 ].compactMap { $0 }
                 notice = notices.isEmpty ? nil : notices.joined(separator: " ")
             } catch {
-                problem = error.localizedDescription
+                failed(error, actions)
             }
             step = .idle
         }
+    }
+
+    /// An action that fails can still have changed the connection. That is
+    /// read first, so that the next reload doesn't take it for someone
+    /// else's change and clear the reason.
+    private func failed(_ error: Error, _ actions: Actions) {
+        step = .idle
+        reload(actions)
+        loadProblem = false
+        problem = error.localizedDescription
     }
 
     private func begin(_ next: Step) {

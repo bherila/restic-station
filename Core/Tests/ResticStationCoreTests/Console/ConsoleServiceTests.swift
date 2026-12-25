@@ -402,8 +402,12 @@ import Testing
         #expect(connection.shownProblem(now: clock.now + 119) == nil)
         #expect(connection.shownProblem(now: clock.now + 121) == .unfinished)
         #expect(connection.shownProblem(now: clock.now - 1) == .unfinished)
-        connection.problem = .refused
+        // It goes on being one while it is tried again.
+        connection.problemBefore = .refused
         #expect(connection.shownProblem(now: clock.now) == .refused)
+        #expect(connection.shownProblem(now: clock.now + 121) == .unfinished)
+        connection.problem = nil
+        #expect(connection.shownProblem(now: clock.now) == nil)
     }
 
     /// Killed in the middle of sending, for example by the time limit.
@@ -416,6 +420,12 @@ import Testing
         }
         _ = try await checkIn()
         #expect(seen.statusAsked == 1)
+        #expect(try self.connection().problemBefore == nil)
+        console.replace = { _ in .curl(7) }
+        _ = try await checkIn()
+        console.replace = nil
+        _ = try await checkIn()
+        #expect(try self.connection().problem == nil && self.connection().problemBefore == .unreachable)
     }
 
     @Test(arguments: [

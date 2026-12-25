@@ -294,6 +294,7 @@ public struct ConsoleService: Sendable {
         // process isn't tried again every two minutes.
         let started = now()
         connection.lastAttempt = started
+        connection.problemBefore = connection.problem
         connection.problem = .unfinished
         try store.save(connection)
         guard let identity else { throw CheckInFailure(problem: .noIdentity) }

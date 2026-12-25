@@ -65,11 +65,13 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     public var lastAttempt: Date?
     public var lastSuccess: Date?
     public var problem: Problem?
+    /// What it was when the last check-in started.
+    public var problemBefore: Problem?
 
-    /// The problem to show to a person: not the one of a check-in that is
-    /// still running, which takes less than two minutes.
+    /// The problem to show to a person. While a check-in runs, which takes
+    /// less than two minutes, that is the one from before it.
     public func shownProblem(now: Date = Date()) -> Problem? {
-        if problem == .unfinished, let lastAttempt, (0..<120).contains(now.timeIntervalSince(lastAttempt)) { return nil }
+        if problem == .unfinished, let lastAttempt, (0..<120).contains(now.timeIntervalSince(lastAttempt)) { return problemBefore }
         return problem
     }
 

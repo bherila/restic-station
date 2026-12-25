@@ -55,7 +55,7 @@ struct WebConsoleSettings: View {
 
     @ViewBuilder
     private func account(_ connection: ConsoleConnection) -> some View {
-        let problem = connection.shownProblem()
+        let problem = console.checkInProblem
         Section {
             StatusRow(
                 title: connection.owner.name,

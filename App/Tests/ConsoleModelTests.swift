@@ -96,6 +96,41 @@ struct ConsoleModelTests {
         #expect(!model.isConnected && model.step == .idle && model.problem == nil)
     }
 
+    @Test("a check-in that broke off shows after two minutes, though nothing else changed")
+    func brokenOffCheckIn() {
+        let world = World(), model = ConsoleModel()
+        var started = Self.connection
+        started.problem = .unfinished
+        started.lastAttempt = Self.checkedIn
+        world.connection = started
+        model.reload(actions(world), now: Self.checkedIn + 5)
+        #expect(model.isConnected && model.checkInProblem == nil)
+        model.reload(actions(world), now: Self.checkedIn + 125)
+        #expect(model.checkInProblem == .unfinished)
+        started.problem = nil
+        world.connection = started
+        model.reload(actions(world), now: Self.checkedIn + 130)
+        #expect(model.checkInProblem == nil)
+    }
+
+    @Test("the reason stays when an action that fails has changed the connection itself")
+    func reasonSurvivesItsOwnChange() async {
+        let world = World(), model = ConsoleModel()
+        var ended = Self.connection
+        ended.ended = true
+        world.connection = ended
+        var failing = actions(world)
+        failing.connect = { _, _, _ in
+            await MainActor.run { world.connection = nil }
+            throw Failed()
+        }
+        model.reload(failing)
+        await model.connect(to: "https://console.example.com", failing)?.value
+        #expect(model.connection == nil && model.step == .idle)
+        model.reload(failing)
+        #expect(model.problem == "It failed.")
+    }
+
     @Test("a message goes when the connection it was about does", arguments: [true, false])
     func messagesDoNotOutliveTheirConnection(_ endedThere: Bool) async throws {
         let world = World(), model = ConsoleModel()
