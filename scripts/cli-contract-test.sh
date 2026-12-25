@@ -176,6 +176,9 @@ excludes set|nojson|live
 excludes reset|nojson|live
 cli install|nojson|live
 cli uninstall|nojson|live
+connect|nojson|live
+disconnect|nojson|live
+check-in|nojson|live
 timer install|nojson|env
 timer uninstall|nojson|env'
 
@@ -1491,6 +1494,9 @@ secret set-env
 secret rm
 cli install
 cli uninstall
+connect
+disconnect
+check-in
 timer status
 timer install
 timer uninstall
@@ -1502,7 +1508,7 @@ while IFS= read -r cmd; do
     assert_error_envelope "invalid_arguments"
     mark_cmd "$cmd"
 done <<< "$NOJSON_CMDS"
-ok "all 16 human-only commands refuse --json at exit 64 with an invalid_arguments envelope"
+ok "all 19 human-only commands refuse --json at exit 64 with an invalid_arguments envelope"
 
 # ─────────────────────────────────────────────────────────────────────────
 # PART 3 — coverage reconciliation and the secret-leak sweep.

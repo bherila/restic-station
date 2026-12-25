@@ -19,10 +19,26 @@ struct Tick: AsyncParsableCommand {
         #else
         let calendarJob = false
         #endif
-        try await Self.runPasses(calendarJob: calendarJob, pass: runPass) {
-            try await Task.sleep(for: .seconds(120))
+        let reporting = ConsoleReporting(paths: .default())
+        do {
+            try await Self.runPasses(calendarJob: calendarJob) { work in
+                // A calendar job has the hourly one beside it, and must not
+                // wait for a check-in before it looks for more work.
+                if calendarJob { return try await runPass(&work) }
+                try await reporting.during { try await runPass(&work) }
+            } report: {
+                await reporting.report()
+            } wait: {
+                try await Task.sleep(for: .seconds(120))
+            }
+        } catch let failure as Failure {
+            HelperExit.fail(failure.message)
         }
     }
+
+    /// A message for stderr and exit 1. Thrown rather than exited on the
+    /// spot, so that a connected computer still reports a broken host.
+    private struct Failure: Error { let message: String }
 
     struct PassResult {
         private(set) var completed = false
@@ -45,18 +61,39 @@ struct Tick: AsyncParsableCommand {
         }
     }
 
+    /// - Parameter report: tells a web console, and returns whether that took
+    ///   any time.
     static func runPasses(
         calendarJob: Bool, pass: (inout PassResult) async throws -> Void,
-        wait: () async throws -> Void
+        report: () async -> Bool = { false }, wait: () async throws -> Void
     ) async throws {
+        var reported = false
         while true {
             var work = PassResult()
-            try await pass(&work)
-            guard calendarJob else { return }
+            do {
+                try await pass(&work)
+            } catch {
+                // A calendar job exits at once, as launchd starts no second
+                // one for a slot that comes meanwhile. Its hourly job reports.
+                if !calendarJob { _ = await report() }
+                throw error
+            }
+            guard calendarJob else {
+                _ = await report()
+                return
+            }
             // launchd can coalesce slots while the helper is running.
             // Completion advances the attempt timestamp. Read it back
             // with a new clock snapshot before declaring the job idle.
-            if work.completed { continue }
+            if work.completed {
+                reported = false
+                continue
+            }
+            if !reported {
+                reported = true
+                // Another slot can have come while this went on.
+                if await report() { continue }
+            }
             guard work.deferred else { return }
             // No tick lock or config snapshot survives this wait. Removal
             // and schedule edits can unload the sleeping job safely.
@@ -73,7 +110,7 @@ struct Tick: AsyncParsableCommand {
         do {
             try paths.ensureDirectories()
         } catch {
-            HelperExit.fail("tick: could not create the data directories under \(paths.root.path): \(error)")
+            throw Failure(message: "tick: could not create the data directories under \(paths.root.path): \(error)")
         }
 
         // ── Step 1: tick.lock — busy means a previous tick is still
@@ -95,7 +132,7 @@ struct Tick: AsyncParsableCommand {
             // symlink at the lock path. Nothing this tick could do would
             // work, and reporting success would leave launchd/systemd — and
             // `status` — believing the schedule is being kept.
-            HelperExit.fail("tick: could not acquire the tick lock: \(failure)")
+            throw Failure(message: "tick: could not acquire the tick lock: \(failure)")
         }
         defer { lock.release() }
 
@@ -139,7 +176,7 @@ struct Tick: AsyncParsableCommand {
         do {
             views = try HelperContext.loadViews(paths: paths, configStore: configStore, access: .migrating)
         } catch {
-            HelperExit.fail("tick: could not load configuration: \(error)")
+            throw Failure(message: "tick: could not load configuration: \(error)")
         }
         // The scheduling view throughout: tick decides what to *back up*.
         let scheduled = views.scheduled
@@ -248,7 +285,7 @@ struct Tick: AsyncParsableCommand {
         // exact shape of the silent stoppage this whole change is about: the
         // set never runs again, and launchd/systemd keeps seeing success.
         guard infrastructureFailures.isEmpty else {
-            HelperExit.fail(
+            throw Failure(message:
                 "tick: this machine could not run "
                     + "\(infrastructureFailures.count) scheduled operation(s):\n  "
                     + infrastructureFailures.joined(separator: "\n  ")

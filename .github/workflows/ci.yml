@@ -24,7 +24,7 @@ jobs:
           # config/status/sets/runs (T27) are on every platform — the
           # headless CLI surface is identical macOS/Linux by design.
           for sub in tick run-set init-secondary restore probe-repo unlock fda-check secret \
-                     config status sets runs timer version; do
+                     config status sets runs connect disconnect check-in timer version; do
             echo "$OUT" | grep -qE "^  $sub( |$)" || { echo "missing subcommand: $sub"; exit 1; }
           done
           # print-password is registered but deliberately hidden: it is the

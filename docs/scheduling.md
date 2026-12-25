@@ -264,8 +264,12 @@ scheduling information.
      if isDue(schedule, lastBackupStart, now) → BackupEngine.runSet(set, trigger: .scheduled)
      if checkPolicy.enabled && checkIsDue(lastCheckStart, now) → BackupEngine.runCheck(set)
 7. for each destination of each set: if last probe older than 30 min → Reachability.probe → write repo-status state
-8. release tick.lock; exit 0
+8. release tick.lock
+9. if this computer reports to a web console: start `check-in --if-due` as a separate process, ignore its result, and on a calendar job go back to step 1 once, as another slot can have come meanwhile
+10. exit 0
 ```
+
+Step 9 also happens every 15 minutes while a tick works, and when an earlier step ends the tick with exit 1. A calendar job does neither: the hourly job beside it reports, and it must not wait. It changes neither the exit code nor any lock (`web-console.md`). On a Mac that is connected, a second LaunchAgent, `net.herila.ResticStation.check-in`, runs `check-in` once an hour. It isn't part of the backup schedule.
 
 Sets run **sequentially** within a tick (restic saturates I/O; parallel sets thrash). The tick holds `tick.lock` for the whole duration including long backups; that is intentional — the per-set lock (below) exists so `Back Up Now` from the app still works for *other* sets while a scheduled run is in flight.
 
@@ -538,6 +542,7 @@ The operation-exclusion locks use `flock(2)` `LOCK_EX | LOCK_NB` on files under 
 | `set-<setId>.lock` | any run touching that set (scheduled or manual, incl. restore & prune) | one operation per set at a time |
 | `health.lock` | a live health probe | exercise the backing filesystem's actual `flock(2)` support without contending with production work |
 | `state/health.lock`, `runs/health.lock` | a live health probe | exercise `flock(2)` on state/run filesystems when they are separate mounts |
+| `console.lock` | `connect`, `check-in` or `disconnect` | one at a time; never taken by a backup, and not part of locking health (`web-console.md`) |
 | `secrets.lock` | any secret-store mutation | serialize file-backend read-modify-write and keychain capture/update/conditional rollback across app and helper CLI |
 | `state/schedule-state.lock` | a schedule-state mutation; for purge, the trusted read through rewrite completion and watermark commit | serialize schedule timestamps, check cursors, and purge watermarks across sets; bind destructive state evidence through use |
 | `state/preview-tokens.lock` | a preview-token mutation | preserve single-use destructive capabilities across sets |

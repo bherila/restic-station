@@ -169,6 +169,10 @@ struct HelperMain: AsyncParsableCommand {
             Status.self,
             Sets.self,
             Runs.self,
+            // #246: the web console this computer reports to.
+            Connect.self,
+            Disconnect.self,
+            CheckIn.self,
             // T28 (issue #30): the `restic-station` PATH symlink itself —
             // install/uninstall/status. Available on every platform for the
             // same "identical CLI surface" reason as the four above it, even

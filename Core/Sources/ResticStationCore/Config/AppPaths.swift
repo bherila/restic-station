@@ -164,6 +164,12 @@ public struct AppPaths: Equatable, Sendable {
 
     // MARK: - global-excludes.json
 
+    /// `console.json` — the web console this computer reports to
+    /// (`docs/web-console.md`). **Host-local**, absent when it isn't connected.
+    public var consoleFile: URL {
+        root.appendingPathComponent("console.json", isDirectory: false)
+    }
+
     /// `global-excludes.json` — this host's adjustments to the built-in
     /// exclusion catalogue (`docs/data-model.md` §global-excludes.json).
     ///
@@ -356,6 +362,12 @@ public struct AppPaths: Equatable, Sendable {
     /// and nothing that edits it touches `config.json`.
     public var globalExcludesLockFile: URL {
         locksDir.appendingPathComponent("global-excludes.lock", isDirectory: false)
+    }
+
+    /// `locks/console.lock` — one connect, check-in or disconnect at a time.
+    /// Nothing that backs up ever takes it.
+    public var consoleLockFile: URL {
+        locksDir.appendingPathComponent("console.lock", isDirectory: false)
     }
 
     public var secretsLockFile: URL {

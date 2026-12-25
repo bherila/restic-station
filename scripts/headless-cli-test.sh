@@ -1632,6 +1632,48 @@ else
 fi
 
 # ─────────────────────────────────────────────────────────────────────────
+# 6d. Reporting to a web console can't change what `tick` does.
+#
+# Nothing listens at this address, and the key isn't in the secret store, so
+# every check-in fails one way or another. `tick` must not notice.
+# ─────────────────────────────────────────────────────────────────────────
+log "6d. a web console that can't be reached never affects tick"
+CONSOLE_DATA="$WORK/console-data"
+mkdir -p "$CONSOLE_DATA"
+chmod 700 "$CONSOLE_DATA"
+write_console() {
+    cat > "$CONSOLE_DATA/console.json" <<'JSON'
+{"version":1,"address":"http://127.0.0.1:1","owner":{"name":"Alex","email":"alex@example.com"},
+ "secretId":"6F9619FF-8B86-D011-B42D-00C04FC964AA","connectedAt":"2026-01-01T00:00:00.000Z","confirmed":true,"ended":false,"sentRuns":0}
+JSON
+}
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split tick
+TICK_RC=$RC
+[[ ! -e "$CONSOLE_DATA/locks/console.lock" ]] || fail "tick started a check-in on a computer that isn't connected"
+write_console
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split tick
+[[ "$RC" -eq "$TICK_RC" ]] || fail "tick exits $RC with an unreachable console and $TICK_RC without one"
+[[ "$(jq -r '.problem' "$CONSOLE_DATA/console.json")" != "null" ]] \
+    || fail "tick didn't start a check-in: $(cat "$CONSOLE_DATA/console.json")"
+FIRST_ATTEMPT="$(jq -r '.lastAttempt' "$CONSOLE_DATA/console.json")"
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split tick
+[[ "$(jq -r '.lastAttempt' "$CONSOLE_DATA/console.json")" == "$FIRST_ATTEMPT" ]] \
+    || fail "tick tried again right after a failure"
+
+# A host whose tick is broken is the one its owner most needs to hear about.
+write_console
+echo '{' > "$CONSOLE_DATA/config.json"
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split tick
+[[ "$RC" -eq 1 ]] || fail "tick with a broken config exited $RC"
+[[ "$(jq -r '.problem' "$CONSOLE_DATA/console.json")" != "null" ]] || fail "a failing tick didn't start a check-in"
+
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split disconnect
+[[ "$RC" -eq 0 && ! -e "$CONSOLE_DATA/console.json" ]] || fail "disconnect needs the console (exit $RC)"
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split connect "http://console.example.com"
+[[ "$RC" -eq 1 && ! -e "$CONSOLE_DATA/console.json" ]] || fail "connect accepted an address without HTTPS"
+ok "tick keeps its exit code, starts one check-in, waits after a failure, and disconnect works alone"
+
+# ─────────────────────────────────────────────────────────────────────────
 # 7. THE secret-leak check: every byte this script's helper invocations
 #    produced, grepped for the fixture secret value.
 # ─────────────────────────────────────────────────────────────────────────

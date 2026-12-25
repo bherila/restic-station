@@ -141,6 +141,7 @@ Repository passwords and secret environment variables (e.g. S3 keys) live in the
 | [restic-cli.md](docs/restic-cli.md) | Exact restic invocations, exit codes, captured `--json` output fixtures |
 | [scheduling.md](docs/scheduling.md) | Tick model, due-computation rules, locking, staleness (both platforms) |
 | [keychain-and-fda.md](docs/keychain-and-fda.md) | Keychain ACL strategy (macOS), file secret store (Linux), Full Disk Access / TCC, calendar agent setup |
+| [web-console.md](docs/web-console.md) | Reporting several computers to one web page: connecting, what is sent, safety rules |
 | [ui-spec.md](docs/ui-spec.md) | Screen-by-screen UI specification — **macOS app only** |
 | [testing.md](docs/testing.md) | Test strategy, fakes, fixtures, integration script contract, CI job table |
 | [tasks/](docs/tasks/) | The implementation task breakdown (mirrored as GitHub issues) |

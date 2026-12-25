@@ -287,6 +287,30 @@ import Musl
         #expect(flock(contender, LOCK_EX | LOCK_NB) == 0, "the lock stayed held after the child exited")
     }
 
+    /// A console's check-in runs beside a backup, and must not go on holding
+    /// the set's lock when the helper dies.
+    @Test("a runner without locks hands none on", arguments: [true, false])
+    func runnerWithoutLocks(handsOn: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lease-lock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("set.lock")
+        let lock = FileLock(path: path, leaseToChildren: true)
+        #expect(lock.acquire() == .acquired)
+        defer { lock.release() }
+        let runner = handsOn ? DefaultProcessRunner() : DefaultProcessRunner.withoutLocks
+        // By inode, because other tests hold locks of their own meanwhile.
+        var info = stat()
+        #expect(stat(path.path, &info) == 0)
+        let result = try await runner.run(
+            ["/bin/sh", "-c", "for f in /dev/fd/*; do ls -Lid \"$f\" 2>/dev/null; done; true"],
+            env: nil, currentDirectory: nil, onStdoutLine: nil, onStderrLine: nil, timeout: 20
+        )
+        let inodes = String(decoding: result.stdout, as: UTF8.self).split(separator: "\n").compactMap { $0.split(separator: " ").first }
+        #expect(inodes.contains(Substring(String(info.st_ino))) == handsOn)
+    }
+
     @Test("a lease-holding FileLock registers while held and unregisters on release")
     func fileLockRegistersLease() throws {
         let root = FileManager.default.temporaryDirectory
