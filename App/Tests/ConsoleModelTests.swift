@@ -28,7 +28,7 @@ struct ConsoleModelTests {
         connectedAt: Date(timeIntervalSince1970: 1_772_359_200)
     )
 
-    private func actions(_ world: World, hourlyProblem: String? = nil, consoleKnows: Bool = true) -> ConsoleModel.Actions {
+    private func actions(_ world: World, hourlyProblem: String? = nil, told: ConsoleService.ConsoleTold = .yes) -> ConsoleModel.Actions {
         ConsoleModel.Actions(
             load: { world.connection },
             connect: { address, show, agree in
@@ -42,7 +42,7 @@ struct ConsoleModelTests {
             disconnect: {
                 world.note("disconnect")
                 world.connection = nil
-                return .init(consoleKnows: consoleKnows, hourlyProblem: hourlyProblem)
+                return .init(told: told, hourlyProblem: hourlyProblem)
             },
             checkIn: { world.note("check-in"); world.connection?.lastSuccess = Self.checkedIn }
         )
@@ -89,8 +89,30 @@ struct ConsoleModelTests {
         let work = model.connect(to: "a", actions(world))
         try await wait(model) { if case .waiting = $0 { true } else { false } }
         model.cancel()
+        // At once, though telling the console can take a while.
+        #expect(model.step == .connecting)
+        model.cancel()
         await work?.value
         #expect(!model.isConnected && model.step == .idle && model.problem == nil)
+    }
+
+    @Test("a message goes when the connection it was about does", arguments: [true, false])
+    func messagesDoNotOutliveTheirConnection(_ endedThere: Bool) async throws {
+        let world = World(), model = ConsoleModel()
+        world.connection = Self.connection
+        var failing = actions(world)
+        failing.disconnect = { throw Failed() }
+        model.reload(failing)
+        await model.logOut(failing)?.value
+        var later = Self.connection
+        later.lastSuccess = Self.checkedIn
+        world.connection = later
+        model.reload(failing)
+        #expect(model.problem == "It failed.")
+        later.ended = true
+        world.connection = endedThere ? later : nil
+        model.reload(failing)
+        #expect(model.problem == nil)
     }
 
     @Test("a failure is shown, and the next try clears it")
@@ -118,18 +140,27 @@ struct ConsoleModelTests {
         #expect(model.notice?.contains("hourly check-in couldn’t be set up. It failed.") == true)
     }
 
-    @Test("logging out removes the connection, and says what went wrong", arguments: [true, false])
-    func logOut(_ consoleKnows: Bool) async throws {
-        let world = World(), model = ConsoleModel()
-        world.connection = Self.connection
-        let actions = actions(world, hourlyProblem: consoleKnows ? nil : "It failed.", consoleKnows: consoleKnows)
-        model.reload(actions)
-        #expect(model.isConnected)
-        await model.logOut(actions)?.value
-        #expect(!model.isConnected && model.step == .idle)
-        #expect(world.events == ["disconnect"])
-        #expect((model.notice == nil) == consoleKnows)
-        #expect(model.notice?.contains("couldn’t be told") != false && model.notice?.contains("couldn’t be removed. It failed.") != false)
+    @Test("logging out removes the connection, and says what went wrong")
+    func logOut() async throws {
+        for (told, hourly, words) in [
+            (ConsoleService.ConsoleTold.yes, nil, []),
+            (.couldNot, "It failed.", ["Disconnect this Mac there too", "couldn’t be removed. It failed."]),
+            // Disconnecting there would end the other computer's connection.
+            (.leftAlone, nil, ["leave it on the console"]),
+        ] as [(ConsoleService.ConsoleTold, String?, [String])] {
+            let world = World(), model = ConsoleModel()
+            world.connection = Self.connection
+            let actions = actions(world, hourlyProblem: hourly, told: told)
+            model.reload(actions)
+            #expect(model.isConnected)
+            await model.logOut(actions)?.value
+            model.reload(actions)
+            #expect(!model.isConnected && model.step == .idle)
+            #expect(world.events == ["disconnect"])
+            #expect((model.notice == nil) == words.isEmpty)
+            #expect(words.allSatisfy { model.notice?.contains($0) == true })
+            #expect(told == .couldNot || model.notice?.contains("Disconnect") != true)
+        }
     }
 
     @Test("a failed logout keeps the connection on the screen")

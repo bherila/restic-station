@@ -39,7 +39,7 @@ final class ConsoleModel: ObservableObject {
 
     struct Disconnected: Sendable {
         /// nil when there was no connection.
-        let consoleKnows: Bool?
+        let told: ConsoleService.ConsoleTold?
         let hourlyProblem: String?
     }
 
@@ -62,6 +62,8 @@ final class ConsoleModel: ObservableObject {
         guard step == .idle else { return }
         do {
             let current = try actions.load()
+            // What was said about another connection isn't true of this one.
+            if current?.secretId != connection?.secretId || current?.ended != connection?.ended { clearMessages() }
             if current != connection { connection = current }
             if loadProblem {
                 loadProblem = false
@@ -126,10 +128,20 @@ final class ConsoleModel: ObservableObject {
         answer.resume(returning: yes)
     }
 
+    private var canBeCancelled: Bool {
+        switch step {
+        case .starting, .waiting: return true
+        case .idle, .asking, .connecting, .loggingOut: return false
+        }
+    }
+
     func cancel() {
         if answer != nil {
             reply(false)
-        } else if step != .connecting {
+        } else if canBeCancelled {
+            // The console is told that the code is useless, which can take
+            // a moment.
+            step = .connecting
             work?.cancel()
         }
     }
@@ -143,8 +155,11 @@ final class ConsoleModel: ObservableObject {
                 let result = try await actions.disconnect()
                 connection = nil
                 let notices = [
-                    result.consoleKnows == false
+                    result.told == .couldNot
                         ? "The console couldn’t be told. Disconnect this Mac there too, on its Computers page." : nil,
+                    result.told == .leftAlone
+                        ? "This data folder may be a copy of another computer’s. That computer stays connected, so leave it on the console."
+                        : nil,
                     result.hourlyProblem.map {
                         "The hourly check-in couldn’t be removed. \($0) It does nothing while this Mac isn’t connected."
                     },
@@ -159,6 +174,11 @@ final class ConsoleModel: ObservableObject {
 
     private func begin(_ next: Step) {
         step = next
+        clearMessages()
+    }
+
+    /// Also when the pane is left: what was said there has been read then.
+    func clearMessages() {
         problem = nil
         loadProblem = false
         notice = nil

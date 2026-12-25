@@ -34,7 +34,7 @@ extension AppModel {
             disconnect: {
                 let problem = HourlyProblem()
                 let ended = try await service(problem).disconnect()
-                return ConsoleModel.Disconnected(consoleKnows: ended?.consoleKnows, hourlyProblem: problem.text)
+                return ConsoleModel.Disconnected(told: ended?.told, hourlyProblem: problem.text)
             },
             checkIn: { _ = await helper.run(.checkIn) }
         )

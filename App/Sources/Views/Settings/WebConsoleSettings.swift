@@ -43,6 +43,7 @@ struct WebConsoleSettings: View {
                 try? await Task.sleep(for: .seconds(5))
             }
         }
+        .onDisappear { if console.step == .idle { console.clearMessages() } }
         .confirmationDialog("Log out of the web console?", isPresented: $confirmsLogOut) {
             Button("Log Out", role: .destructive) { console.logOut(model.consoleActions) }
         } message: {
@@ -54,11 +55,12 @@ struct WebConsoleSettings: View {
 
     @ViewBuilder
     private func account(_ connection: ConsoleConnection) -> some View {
+        let problem = connection.shownProblem()
         Section {
             StatusRow(
                 title: connection.owner.name,
-                tone: connection.problem == nil ? .ok : .warning,
-                badgeLabel: connection.problem == nil ? "Connected" : "Not reporting",
+                tone: problem == nil ? .ok : .warning,
+                badgeLabel: problem == nil ? "Connected" : "Not reporting",
                 detail: connection.owner.email
             )
             LabeledContent("Console") {
@@ -79,7 +81,7 @@ struct WebConsoleSettings: View {
                     Text("None yet")
                 }
             }
-            if let problem = connection.problem {
+            if let problem {
                 Text(problem == .copied
                     ? "This data folder was copied from another computer. Log out, then connect again to report this Mac as a computer of its own."
                     : problem.explanation)

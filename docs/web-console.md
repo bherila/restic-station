@@ -114,7 +114,7 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 | A stop between storing the key and writing `console.json` | An unused key stays in the secret store. The console never connected it. |
 | A stop between the console storing runs and recording that here | They are sent again and matched by id. |
 | A stop in the middle of `disconnect` | The key goes before the file. `disconnect` can be run again. The console may still list the computer, which then becomes silent. |
-| The data folder is copied to another computer | `console.json` holds a hash of the computer's own id. A copy sends nothing and can't end the original's connection. Two computers whose own ids are equal, such as cloned virtual machines, aren't told apart. A computer without an id of its own can't connect. |
+| The data folder is copied to another computer | `console.json` holds a hash of the computer's own id. A copy sends nothing and can't end the original's connection, and disconnecting it says to leave that one on the console. Two computers whose own ids are equal, such as cloned virtual machines, aren't told apart. A computer without an id of its own can't connect. |
 | The clock is wrong or changed | A last contact in the future counts as due. The console measures silence with its own clock. |
 | An entry in the history can't be read or sent | It is left out. The ones after it still go. |
 | Work ends while a check-in runs | That one finishes first. The one after it sends the result. |
@@ -136,7 +136,7 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 | `computer` | hash of this computer's own id |
 | `connectedAt`, `confirmed`, `ended` | |
 | `sentRuns`, `lastSentRunId` | how far the history was sent |
-| `lastAttempt`, `lastSuccess`, `problem` | the last check-in; `problem` is one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied`, `noIdentity` |
+| `lastAttempt`, `lastSuccess`, `problem` | the last check-in; `problem` is `unfinished` while it runs, which isn't shown as a problem for its first two minutes, and otherwise one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied`, `noIdentity` |
 
 `secret list` doesn't show the console's key, because it lists destinations.
 

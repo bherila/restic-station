@@ -111,6 +111,7 @@ Per set (picker or sections):
   - Not connected: an address field and "Connect…", with what is sent and what never is.
   - Connecting: a link to the console, the code in large type, and "Cancel", which makes the code useless. When someone has typed it in: their name and email address, with "Connect" and "Don't Connect". Neither is the default button.
   - Connected: whose account it is (name and email address) with a "Connected" or "Not reporting" badge, the console's address as a link, this Mac's name there, connected since, last check-in, and the last problem in one sentence. "Log Out…" asks first, and says that backups go on.
+  - Messages about the last action go when the pane is left, or when the connection they were about does.
   - Ended at the console: says so, with the address field to connect again.
   - The pane reads the connection again every 5 seconds while it is open, because check-ins run in other processes.
 

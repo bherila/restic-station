@@ -68,7 +68,7 @@ struct Connect: AsyncParsableCommand {
             return
         }
         say("Last check-in: \(connection.lastSuccess.map { $0.formatted(.iso8601) } ?? "none yet").")
-        if let problem = connection.problem {
+        if let problem = connection.shownProblem() {
             say("The last try didn't work. \(problem.explanation)")
         }
     }
@@ -84,13 +84,16 @@ struct Disconnect: AsyncParsableCommand {
     func run() async throws {
         let service = try ConsoleReporting.service(paths: .default())
         do {
-            guard let (connection, consoleKnows) = try await service.disconnect() else {
+            guard let (connection, told) = try await service.disconnect() else {
                 say("This computer isn't connected to a web console.")
                 return
             }
             say("Disconnected from \(connection.address).")
-            if !consoleKnows {
-                say("The console couldn't be told. Disconnect this computer there too, on its Computers page.")
+            switch told {
+            case .yes: break
+            case .couldNot: say("The console couldn't be told. Disconnect this computer there too, on its Computers page.")
+            case .leftAlone:
+                say("This data folder may be a copy of another computer's. That computer stays connected, so leave it on the console.")
             }
         } catch let error as ConsoleError {
             HelperExit.fail("disconnect: \(error.localizedDescription)")
