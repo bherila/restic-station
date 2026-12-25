@@ -1,0 +1,9 @@
+pack b9bd0cffe8a43d7374ec70a598d0e0cab36e57e16314dfc0a769d34d37d5ffbc contains 2 errors: [blob 441786b0cc4812c7fb3aedaa385292641c36ad84721282539e32787b5039df6f: decrypting blob <data/441786b0> from pack b9bd0cffe8a43d7374ec70a598d0e0cab36e57e16314dfc0a769d34d37d5ffbc failed: ciphertext verification failed unexpected pack id 1f0a9c29ac96449456854f367794466ca3f42af8e928b33ab482917e5d1f90b8]
+
+The repository contains damaged pack files. These damaged files must be removed to repair the repository. This can be done using the following commands. Please read the troubleshooting guide at https://restic.readthedocs.io/en/stable/077_troubleshooting.html first.
+
+restic repair packs b9bd0cffe8a43d7374ec70a598d0e0cab36e57e16314dfc0a769d34d37d5ffbc
+restic repair snapshots --forget
+
+Damaged pack files can be caused by backend problems, hardware problems or bugs in restic. Please open an issue at https://github.com/restic/restic/issues/new/choose for further troubleshooting!
+Fatal: repository contains errors

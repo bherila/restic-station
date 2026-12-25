@@ -225,6 +225,11 @@ enum ConsoleProblem: String, CaseIterable {
         func exit(_ error: ResticExitClass) -> String { error.userFacingMessage.lowercased() }
         func start(_ error: ResticRunnerError) -> String { error.userFacingMessage.lowercased() }
         return [
+            // How `restic check` ends when it found damage, or could not read
+            // something in the repository. It doesn't say which. First,
+            // because the details before it can hold any of the words below.
+            // The other two are about files that restic reads before that.
+            (.repositoryErrors, ["repository contains errors", "ciphertext verification failed", "invalid data returned"]),
             (.interrupted, ["interrupted"]),
             (.storageFull, ["no space left", "not enough space", "disk full", "quota exceeded", "insufficient storage", "quotaexceeded"]),
             (.passwordWrong, [exit(.wrongPassword), "wrong password or no key found"]),
@@ -234,9 +239,6 @@ enum ConsoleProblem: String, CaseIterable {
             (.repositoryLocked, [exit(.repoLocked)]),
             (.repositoryMissing, [exit(.repoDoesNotExist)]),
             (.filesUnreadable, [exit(.warningIncompleteRead)]),
-            // How `restic check` ends when it found damage, or could not
-            // read something in the repository. It doesn't say which.
-            (.repositoryErrors, ["repository contains errors"]),
             (.destinationOffline, [
                 "connection refused", "connection reset", "connection timed out", "no such host", "no route to host",
                 "network is unreachable", "network is down", "host is down", "i/o timeout", "could not resolve hostname",

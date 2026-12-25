@@ -79,12 +79,16 @@ public enum ResticExitClass: Equatable, Sendable {
     }
 
     /// Trims and caps a stderr blob for embedding in ``fatal(stderrSummary:)``.
+    /// restic says how it ended in the last line ("Fatal: …"), after details
+    /// that can be long, so that line is kept.
     static func summarize(_ stderr: String) -> String {
         let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > summaryCharacterLimit else {
             return trimmed
         }
-        return String(trimmed.prefix(summaryCharacterLimit)) + "…"
+        let last = trimmed.split(whereSeparator: \.isNewline).last.map { "\n" + $0 } ?? ""
+        let end = last.count <= summaryCharacterLimit / 2 ? last : ""
+        return String(trimmed.prefix(summaryCharacterLimit - end.count)) + "…" + end
     }
 
     public var category: ResticErrorCategory {

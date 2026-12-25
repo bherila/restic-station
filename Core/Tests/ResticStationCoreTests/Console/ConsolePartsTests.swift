@@ -86,12 +86,21 @@ import Testing
         ("Save: write /repo/data/00: no space left on device", .storageFull),
         ("dial tcp 192.0.2.1:22: connect: connection refused", .destinationOffline),
         ("The run was interrupted", .interrupted),
-        (ResticExitClass.classify(exitCode: 1, stderr: "Fatal: repository contains errors").userFacingMessage, .repositoryErrors),
+        ("Fatal: config or key 0123 is damaged: ciphertext verification failed", .repositoryErrors),
         ("Something nobody thought of", .other),
     ])
     func problems(_ summary: String, _ expected: ConsoleProblem) {
         #expect(ConsoleProblem.category(status: .failed, summary: summary) == expected)
         #expect(ConsoleProblem.category(status: .success, summary: summary) == nil)
+    }
+
+    /// What restic 0.19.1 really prints, which is longer than a summary.
+    @Test(arguments: ["err-check-damaged.txt", "err-check-missing.txt"])
+    func damage(_ fixture: String) throws {
+        let stderr = try FixtureLoader.string(fixture)
+        #expect(stderr.count > ResticExitClass.summaryCharacterLimit)
+        let summary = ResticExitClass.classify(exitCode: 1, stderr: stderr).userFacingMessage
+        #expect(ConsoleProblem.category(status: .failed, summary: summary) == .repositoryErrors)
     }
 
     /// The console takes any word of this form, so new kinds need no update there.
