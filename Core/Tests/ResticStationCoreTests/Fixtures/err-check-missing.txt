@@ -1,0 +1,8 @@
+pack b9bd0cffe8a43d7374ec70a598d0e0cab36e57e16314dfc0a769d34d37d5ffbc: does not exist
+Load(<data/b9bd0cffe8>, 3000357, 0) failed: open /repo/data/b9/b9bd0cffe8a43d7374ec70a598d0e0cab36e57e16314dfc0a769d34d37d5ffbc: no such file or directory
+Load(<data/b9bd0cffe8>, 3000357, 0) failed: open /repo/data/b9/b9bd0cffe8a43d7374ec70a598d0e0cab36e57e16314dfc0a769d34d37d5ffbc: no such file or directory
+download error: open /repo/data/b9/b9bd0cffe8a43d7374ec70a598d0e0cab36e57e16314dfc0a769d34d37d5ffbc: no such file or directory
+
+The repository is damaged and must be repaired. Please follow the troubleshooting guide at https://restic.readthedocs.io/en/stable/077_troubleshooting.html .
+
+Fatal: repository contains errors

@@ -373,7 +373,7 @@ The only deletion manual retention may run (#82). It names the snapshots a perso
 restic -r <repo> check                              # structure + metadata
 restic -r <repo> check --read-data-subset=<n>/<t>   # + read & verify slice n of t data packs
 ```
-No JSON. Success: exit 0, output ends `no errors were found` (`check.txt`, `check-subset.txt`). Failure: nonzero exit; record full output. Slice rotation: persist cursor `n` per set (`schedule-state.json`), increment modulo `t` each scheduled check → deterministic full-data coverage every `t` checks. Note `check` takes an **exclusive** repo lock — never schedule concurrently with backup (per-set lock covers this).
+No JSON. Success: exit 0, output ends `no errors were found` (`check.txt`, `check-subset.txt`). Failure: nonzero exit; record full output. When it found damage or could not read a part of the repository, exit 1 and the last line of stderr is `Fatal: repository contains errors`, after details that can be long (`err-check-damaged.txt`, `err-check-missing.txt`). Slice rotation: persist cursor `n` per set (`schedule-state.json`), increment modulo `t` each scheduled check → deterministic full-data coverage every `t` checks. Note `check` takes an **exclusive** repo lock — never schedule concurrently with backup (per-set lock covers this).
 
 ### restore
 ```

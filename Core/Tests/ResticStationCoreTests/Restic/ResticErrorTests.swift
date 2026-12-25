@@ -49,6 +49,18 @@ struct ResticErrorTests {
         #expect(summary.hasSuffix("…"))
     }
 
+    @Test("a long stderr blob keeps restic's last line, which says how it ended")
+    func fatalSummaryKeepsTheLastLine() {
+        let stderr = "first\n" + String(repeating: "x", count: 5_000) + "\nFatal: repository contains errors\n"
+        guard case .fatal(let summary) = ResticExitClass.classify(exitCode: 1, stderr: stderr) else {
+            Issue.record("expected .fatal")
+            return
+        }
+        #expect(summary.count == ResticExitClass.summaryCharacterLimit + 1)
+        #expect(summary.hasPrefix("first\n"))
+        #expect(summary.hasSuffix("…\nFatal: repository contains errors"))
+    }
+
     /// ui-spec.md §Voice: every surfaced error carries the mapped reason and
     /// **one** next step. Each row pins the exact next-step sentence, and the
     /// assertions check it is a suffix of a strictly longer message (reason +

@@ -315,7 +315,9 @@ public struct ConsoleService: Sendable {
         var sent = 0
         repeat {
             let batch = Array(runs[sent...].prefix(ConsoleReport.runsPerReport))
-            let report = ConsoleReport(status: status, runs: batch, computer: computer, now: now())
+            let report = ConsoleReport(
+                status: status, runs: batch, moreRuns: sent + batch.count < runs.count, computer: computer, now: now()
+            )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.withoutEscapingSlashes]
             do {
