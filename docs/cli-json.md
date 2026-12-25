@@ -426,7 +426,8 @@ Every defined code has a producer, except the four of a contained
 `retention apply` (§Manual retention). `repository_offline` was wired by #79
 and is also emitted by `purge preview`, `backup dry-run`, `snapshots list`, `retention preview` and `retention plan` (exit 3); `operation_not_allowed` is
 emitted by `purge apply` and `maintenance prune` when a confirmation does not
-match the current plan, by `retention preview` and `retention plan` for a set
+match the current plan, by `purge apply` when `RESTIC_HOST` hides every
+snapshot of a destination (`details.destinationId`), by `retention preview` and `retention plan` for a set
 with no keep rule, and by `retention apply` always while it is contained; it is also the classification behind
 `run-set --kind prune`'s unconditional refusal — but `run-set` is
 **human-only** (it has no `--json` mode), so that refusal reaches callers as

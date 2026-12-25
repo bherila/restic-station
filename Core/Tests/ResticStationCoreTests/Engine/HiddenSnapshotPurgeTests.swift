@@ -29,9 +29,10 @@ struct HiddenSnapshotPurgeTests {
     /// The second reading, without `RESTIC_HOST`: identity, snapshot files by
     /// name, and the snapshots restic can read.
     private static func evidence(
-        _ destination: Destination, files: [String], readable: String, exitCode: Int32 = 0
+        _ destination: Destination, files: [String], readable: String, exitCode: Int32 = 0,
+        repositoryId: String = T.repositoryId
     ) -> [FakeProcessRunner.Expectation] {
-        T.repositoryConfigCall(destination.repoURL, dest: destination.id)
+        T.repositoryConfigCall(destination.repoURL, dest: destination.id, repositoryId: repositoryId)
             + T.resticCall(
                 ["-r", destination.repoURL, "list", "snapshots"],
                 dest: destination.id, stdoutLines: files, exitCode: exitCode
@@ -106,6 +107,82 @@ struct HiddenSnapshotPurgeTests {
         #expect(Self.applied(env, mirror) == env.set.purgeExcludes)
     }
 
+    /// The usual first run with a new rule: the primary is purged as well, so
+    /// the copy names ids, and restic no longer applies the variable itself.
+    @Test("the copy after a primary purge obeys RESTIC_HOST too", arguments: [
+        (host: "example-mac.local", copies: true), (host: "nobody", copies: false),
+    ])
+    func boundedCopyObeysHost(host: String, copies: Bool) async throws {
+        let env = Self.makeEnv()
+        defer { env.cleanUp() }
+        let (primary, mirror) = (env.primary, env.secondaries[0])
+        env.secrets.store(secretEnv: ["RESTIC_HOST": host], for: mirror.id)
+        let (json, ids) = try Self.fixture()
+        let rewritten = ["14a53542" + String(repeating: "a", count: 56), "3ca2e0a5" + String(repeating: "b", count: 56)]
+        var after = json
+        for (old, new) in zip(ids, rewritten) {
+            after = after.replacingOccurrences(of: old, with: new)
+                .replacingOccurrences(of: "\"\(old.prefix(8))\"", with: "\"\(new.prefix(8))\"")
+        }
+        // The second one is another machine's.
+        var objects = try #require(JSONSerialization.jsonObject(with: Data(after.utf8)) as? [[String: Any]])
+        objects[1]["hostname"] = "other-machine"
+        after = String(decoding: try JSONSerialization.data(withJSONObject: objects), as: UTF8.self)
+        let transcript = try FixtureLoader.string("rewrite-forget.txt")
+            .replacingOccurrences(of: "09b3295c", with: ids[0].prefix(8))
+            .replacingOccurrences(of: "b2435423", with: ids[1].prefix(8))
+            .split(separator: "\n").map(String.init)
+
+        let plan = T.purgeLaunchValidationCalls(primary.repoURL, dest: primary.id, snapshotsJSON: json)
+        env.fake.copyListings[primary.repoURL] = .init(argvPrefix: [], stdoutLines: [after])
+        var script = T.resticCall(
+            T.backupArgv(primary.repoURL, excludes: env.set.purgeExcludes),
+            dest: primary.id, stdoutLines: T.backupStream()
+        )
+        script += plan + plan + plan
+        script += T.resticCall(
+            T.rewriteArgv(primary.repoURL, snapshotIDs: ids, patterns: env.set.purgeExcludes),
+            dest: primary.id, stdoutLines: transcript
+        )
+        script += Self.emptyPlan(mirror) + Self.emptyPlan(mirror)
+        script += Self.evidence(mirror, files: ids, readable: json)
+        script += T.resticCall(
+            ["-r", primary.repoURL, "snapshots", "--json"], dest: primary.id, stdoutLines: [after]
+        )
+        if copies {
+            script += T.resticCall(
+                T.copyArgv(to: mirror.repoURL, from: primary.repoURL, snapshotIDs: [rewritten[0]]),
+                dest: mirror.id, from: primary.id
+            )
+        }
+        env.fake.script = script
+
+        _ = await env.engine.runSet(env.set, trigger: .scheduled)
+        #expect(env.fake.script.isEmpty)
+        #expect(env.resticArgvs.filter { $0.contains("copy") }.map { $0.last } == (copies ? [rewritten[0]] : []))
+        let copy = try #require(env.entries(kind: .copy).first)
+        if !copies {
+            #expect(copy.status == .failed)
+            #expect(env.log(runId: copy.runId).contains("RESTIC_HOST"))
+        }
+        #expect(Self.applied(env, primary) == env.set.purgeExcludes)
+        #expect(Self.applied(env, mirror) == nil)
+    }
+
+    @Test("a repository replaced between the two readings records nothing")
+    func replacedRepositoryFails() async throws {
+        let env = Self.makeEnv()
+        defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        env.fake.script = try Self.mirrorRun(env, stored: Self.evidence(
+            mirror, files: [], readable: "[]", repositoryId: String(repeating: "e", count: 64)
+        ))
+        _ = await env.engine.runSet(env.set, trigger: .scheduled)
+        #expect(env.fake.script.isEmpty)
+        #expect(!env.resticArgvs.contains { $0.contains("copy") })
+        #expect(Self.applied(env, mirror) == nil)
+    }
+
     @Test("unreadable snapshots, or no usable answer, record nothing and copy nothing", arguments: [
         (files: [String(repeating: "a", count: 64)], exitCode: Int32(0)),
         (files: ["not an id"], exitCode: Int32(0)),
@@ -155,9 +232,8 @@ struct HiddenSnapshotPurgeTests {
                 set: env.set, destinations: [env.primary, mirror], token: token.value
             )
             Issue.record("a purge that cannot see the mirror's snapshots must refuse")
-        } catch PurgeApplyError.infrastructureFailure(let reason, let operationMayHaveRun) {
-            #expect(reason.contains("holds \(ids.count) snapshot(s)") && reason.contains("RESTIC_HOST"))
-            #expect(!operationMayHaveRun)
+        } catch let error as PurgeApplyError {
+            #expect(error == .snapshotsHidden(destinationId: mirror.id, label: mirror.label, count: ids.count))
         }
         #expect(env.fake.script.isEmpty)
         #expect(!env.resticArgvs.contains { $0.contains("rewrite") })

@@ -523,6 +523,15 @@ extension CLIFailure {
                     + "Restore the configured restic binary and run purge preview again.",
                 details: CLIErrorDetails(setId: setId)
             )
+        case .snapshotsHidden(let destinationId, let label, let count):
+            return CLIFailure(
+                code: .operationNotAllowed,
+                message: CLIFailure.bounded(
+                    "Nothing was purged: \"\(label)\" holds \(count) snapshot(s), but RESTIC_HOST in its environment "
+                        + "hides all of them. Correct or remove it, then run purge preview again."
+                ),
+                details: CLIErrorDetails(setId: setId, destinationId: destinationId)
+            )
         case .lockUnusable(let detail):
             // Deliberately not `set_busy`. An agent — and the GUI — treat
             // `set_busy` as "wait and try again", and the lock directory

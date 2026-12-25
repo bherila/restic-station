@@ -454,20 +454,22 @@ that combination is evidence attribution is wrong, and recording the patterns
 as applied would create a false success-shaped outcome.
 
 A plan that listed no snapshot at all proves nothing by itself: `RESTIC_HOST`
-may hide every snapshot, and before restic 0.20 `snapshots` leaves out the ones
-it cannot read. So the repository is read once more without the variable, and
-its snapshot files are listed by name (`list snapshots`). It counts as empty
-only when both are empty (#242). Otherwise nothing is recorded:
+may hide every snapshot. So the repository is read once more without the
+variable, and its snapshot files are listed by name (`list snapshots`), which
+also shows the ones restic cannot read. It counts as empty only when both are
+empty (#242). Otherwise nothing is recorded:
 
 - **Unreadable snapshots, or no usable answer:** the purge fails, and like any
   failed purge it skips that destination's copy.
 - **Hidden snapshots, in a backup run:** the purge stays due, a warning says so,
   and the run goes on to the copy. Refusing would be permanent for a machine
   that joins a shared mirror with `RESTIC_HOST` set: none of its snapshots are
-  there until that copy. The copy obeys the same variable, so it cannot put
-  rewritten snapshots next to hidden ones of the same host.
+  there until that copy. The copy obeys the same variable, also when it names
+  ids (`docs/restic-cli.md` §Copying after a purge), so it cannot put rewritten
+  snapshots next to hidden originals. If the variable leaves nothing of a
+  bounded generation to copy, the copy is recorded as failed.
 - **Hidden snapshots, in `purge apply`:** refused in the planning pass, with the
-  token unspent.
+  token unspent (`operation_not_allowed`).
 
 A removed pattern stays recorded as history, but only currently configured
 patterns are revalidated.

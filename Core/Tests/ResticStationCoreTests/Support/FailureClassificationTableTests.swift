@@ -119,6 +119,8 @@ struct PurgeApplyErrorTableTests {
             // destination with no password and a store that will not be
             // read need different repairs (#96 review).
             return (attention.code, false)
+        case .snapshotsHidden:
+            return (.operationNotAllowed, false)
         case .resticUnavailable:
             return (.resticNotFound, false)
         }
@@ -154,6 +156,7 @@ struct PurgeApplyErrorTableTests {
         .destinationOffline(destinationId: destId),
         .unavailable,
         .resticUnavailable,
+        .snapshotsHidden(destinationId: destId, label: "Mirror", count: 2),
     ]
 
     @Test("every case maps to its pinned envelope code, exit code, and retryable bit")

@@ -3499,8 +3499,9 @@ public final class BackupEngine: Sendable {
         /// Record nothing, so the purge stays due, and let the run go on. A
         /// machine that joins a shared mirror has none of its own snapshots
         /// there until the first copy, which refusing would prevent for good.
-        /// The copy obeys the same variable, so it adds nothing next to a
-        /// hidden, unpurged snapshot of the same host.
+        /// The copy obeys the same variable, with or without ids
+        /// (``MirrorCopySelection``), so it adds nothing next to a hidden,
+        /// unpurged snapshot.
         case leavePending
     }
 
@@ -3702,9 +3703,9 @@ public final class BackupEngine: Sendable {
             }
             if current.plan.matched.isEmpty {
                 // restic listed nothing. `RESTIC_HOST` can hide every
-                // snapshot, and before 0.20 so can being unreadable, so read
-                // the repository again without either. This comes after the
-                // plan's listing, so an empty answer covers it.
+                // snapshot, so read the repository again without it, and
+                // against its snapshot files. This comes after the plan's
+                // listing, so an empty answer covers it.
                 let evidence = try await unfilteredPurgeEvidence(
                     destination: destination,
                     destinationSecretEnv: destinationSecretEnv,
@@ -3717,13 +3718,17 @@ public final class BackupEngine: Sendable {
                     )
                 }
                 if !evidence.snapshots.isEmpty {
-                    let reason = "\"\(destination.label)\" holds \(evidence.snapshots.count) snapshot(s), none of "
-                        + "which the purge can see: check RESTIC_HOST in that destination's environment"
+                    let hidden = PurgeApplyError.snapshotsHidden(
+                        destinationId: destination.id, label: destination.label, count: evidence.snapshots.count
+                    )
                     switch hiddenSnapshots {
                     case .refuse:
-                        throw PurgeApplyError.infrastructureFailure(reason: reason, operationMayHaveRun: false)
+                        throw hidden
                     case .leavePending:
-                        logWarning("BackupEngine: \(reason); the purge stays due there")
+                        logWarning(
+                            "BackupEngine: \"\(destination.label)\" holds \(evidence.snapshots.count) snapshot(s), "
+                                + "but RESTIC_HOST in its environment hides them from the purge, which stays due there"
+                        )
                         hiddenDestinations.insert(destination.id)
                     }
                 }
@@ -4820,12 +4825,19 @@ public final class BackupEngine: Sendable {
             return .run(
                 copy(Array(snapshotIDs.prefix(ResticCommand.maximumSnapshotIDs))),
                 naming,
-                note: "naming snapshots, because \(held) are already on the mirror and restic would copy some again",
+                note: held > 0
+                    ? "naming snapshots, because \(held) are already on the mirror and restic would copy some again"
+                    : "naming only the snapshots that RESTIC_HOST lets this mirror take",
                 confirm: confirm
             )
         case .nothingToName:
             return .abort(.reason(
                 "The mirror already holds every snapshot, so nothing was copied. The next backup will copy normally."
+            ))
+        case .noneFromHost:
+            return .abort(.reason(
+                "RESTIC_HOST in the mirror's environment matches none of the snapshots to copy, so nothing was "
+                    + "copied. Correct or remove it if this mirror should hold this machine's backups."
             ))
         }
     }
@@ -5801,7 +5813,7 @@ public final class BackupEngine: Sendable {
         case .token(.unavailable), .token(.unknown), .token(.expired),
              .token(.alreadyUsed), .tokenDoesNotMatchCurrentPlan, .busy,
              .destinationOffline, .unavailable, .secretRefused,
-             .resticUnavailable:
+             .resticUnavailable, .snapshotsHidden:
             // Refusals and transient conditions, not broken infrastructure.
             // Enumerated (no `default`) so a new `PurgeApplyError` or
             // `PreviewTokenError` case must decide whether it is an
