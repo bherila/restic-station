@@ -141,6 +141,32 @@ import Testing
         #expect(try ConsoleStore(paths: paths).load() == nil)
     }
 
+    /// Cancel in the app. The code must stop working at once.
+    @Test func cancellingTakesTheCodeBack() async throws {
+        let service = ConsoleService(
+            paths: paths, client: ConsoleClient(runner: console, curl: "/usr/bin/curl"), secrets: secrets,
+            computer: ConsoleComputer(name: "nas", version: "1"), identity: "this one", now: { Date() },
+            pause: { _ in throw CancellationError() }
+        )
+        await #expect(throws: CancellationError.self) { try await connect(service) }
+        #expect(console.requests.map(\.what) == ["POST /connection", "DELETE /connection"])
+        #expect(try ConsoleStore(paths: paths).load() == nil)
+    }
+
+    /// The same when Cancel comes just as someone has typed it in.
+    @Test func cancellingAtTheQuestionTakesTheCodeBack() async throws {
+        let service = service(), address = Self.address
+        let work = Task { @Sendable in
+            try await service.connect(to: address) { _ in } agree: { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return false
+            }
+        }
+        #expect(try await work.value == nil)
+        #expect(console.requests.last?.what == "DELETE /connection")
+        #expect(try ConsoleStore(paths: paths).load() == nil)
+    }
+
     /// The console, or the network, drops out while a person types the code.
     @Test func waitingSurvivesAShortFailure() async throws {
         let console = console
@@ -200,7 +226,7 @@ import Testing
     @Test func disconnectingRemovesTheKeyOnBothSides() async throws {
         let connection = try #require(try await connect())
         let ended = try #require(try await service().disconnect())
-        #expect(ended.consoleKnows)
+        #expect(ended.told == .yes)
         #expect(console.keys.isEmpty)
         #expect(try ConsoleStore(paths: paths).load() == nil)
         await #expect(throws: SecretStoreError.self) { try await secrets.password(destId: connection.secretId) }
@@ -210,7 +236,7 @@ import Testing
     @Test func disconnectingWorksWithoutTheConsoleAndSaysSo() async throws {
         try await connect()
         console.replace = { _ in .curl(7) }
-        #expect(try await service().disconnect()?.consoleKnows == false)
+        #expect(try await service().disconnect()?.told == .couldNot)
         #expect(try ConsoleStore(paths: paths).load() == nil)
     }
 
@@ -367,16 +393,39 @@ import Testing
         #expect(try connection().problem == nil)
     }
 
+    @Test func aRunningCheckInIsNotShownAsAProblem() async throws {
+        try await connect()
+        var connection = try connection()
+        connection.problem = .unfinished
+        connection.lastAttempt = clock.now
+        #expect(connection.shownProblem(now: clock.now) == nil)
+        #expect(connection.shownProblem(now: clock.now + 119) == nil)
+        #expect(connection.shownProblem(now: clock.now + 121) == .unfinished)
+        #expect(connection.shownProblem(now: clock.now - 1) == .unfinished)
+        // It goes on being one while it is tried again.
+        connection.problemBefore = .refused
+        #expect(connection.shownProblem(now: clock.now) == .refused)
+        #expect(connection.shownProblem(now: clock.now + 121) == .unfinished)
+        connection.problem = nil
+        #expect(connection.shownProblem(now: clock.now) == nil)
+    }
+
     /// Killed in the middle of sending, for example by the time limit.
     @Test func aCheckInThatWasKilledAlsoWaits() async throws {
         try await connect()
         let paths = paths, seen = Heard()
         console.replace = { _ in
-            if (try? ConsoleStore(paths: paths).load())?.problem == .unreachable { seen.statusAsked += 1 }
+            if (try? ConsoleStore(paths: paths).load())?.problem == .unfinished { seen.statusAsked += 1 }
             return nil
         }
         _ = try await checkIn()
         #expect(seen.statusAsked == 1)
+        #expect(try self.connection().problemBefore == nil)
+        console.replace = { _ in .curl(7) }
+        _ = try await checkIn()
+        console.replace = nil
+        _ = try await checkIn()
+        #expect(try self.connection().problem == nil && self.connection().problemBefore == .unreachable)
     }
 
     @Test(arguments: [
@@ -431,7 +480,7 @@ import Testing
         ))
         let before = console.requests.count
         #expect(try await checkIn(service(identity: nil)) == .failed(.noIdentity))
-        #expect(try await service(identity: nil).disconnect()?.consoleKnows == false)
+        #expect(try await service(identity: nil).disconnect()?.told == .leftAlone)
         #expect(console.requests.count == before)
     }
 
@@ -439,7 +488,7 @@ import Testing
         try await connect()
         let copy = service(identity: "another one"), count = console.requests.count
         #expect(try await checkIn(copy) == .failed(.copied))
-        #expect(try await copy.disconnect()?.consoleKnows == false)
+        #expect(try await copy.disconnect()?.told == .leftAlone)
         #expect(console.requests.count == count)
         #expect(console.keys.count == 1)
     }

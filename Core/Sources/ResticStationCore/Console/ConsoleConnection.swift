@@ -27,10 +27,13 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     /// Why the last check-in didn't arrive. A closed list, so that no text
     /// from a console ends up in this file.
     public enum Problem: String, Codable, Equatable, Sendable {
+        /// Saved when a check-in starts, and replaced when it ends.
+        case unfinished
         case unreachable, refused, copied, noIdentity, unexpectedAnswer, keyUnreadable, curlMissing
 
         public var explanation: String {
             switch self {
+            case .unfinished: return "The last check-in stopped before it was done. It is tried again."
             case .unreachable: return "The console couldn't be reached. It is tried again."
             case .refused: return "The console couldn't accept the report. It is tried again."
             case .unexpectedAnswer: return "Something else than the console answered. It is tried again."
@@ -62,6 +65,15 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     public var lastAttempt: Date?
     public var lastSuccess: Date?
     public var problem: Problem?
+    /// What it was when the last check-in started.
+    public var problemBefore: Problem?
+
+    /// The problem to show to a person. While a check-in runs, which takes
+    /// less than two minutes, that is the one from before it.
+    public func shownProblem(now: Date = Date()) -> Problem? {
+        if problem == .unfinished, let lastAttempt, (0..<120).contains(now.timeIntervalSince(lastAttempt)) { return problemBefore }
+        return problem
+    }
 
     public init(address: String, owner: Owner, secretId: UUID, computer: String?, connectedAt: Date) {
         self.address = address
@@ -117,7 +129,7 @@ public struct ConsoleStore: Sendable {
 
 public enum ConsoleError: Error, Equatable, LocalizedError {
     case badAddress(String), newerFile, damagedFile(String), alreadyConnected(String), busy, lock(LockFailure)
-    case codeExpired, refused(Int), unexpectedAnswer, unreachable(String), curlMissing, noIdentity, notConnected
+    case codeExpired, answeredTooLate, refused(Int), unexpectedAnswer, unreachable(String), curlMissing, noIdentity, notConnected
 
     public var errorDescription: String? {
         switch self {
@@ -130,6 +142,7 @@ public enum ConsoleError: Error, Equatable, LocalizedError {
         case .busy: return "Another connect or check-in is running. Try again in a minute."
         case .lock(let failure): return "The console lock can't be used: \(failure)"
         case .codeExpired: return "Nobody used the code in time. Connect again for a new one."
+        case .answeredTooLate: return "The yes came too late, after the code had expired. Connect again for a new one."
         case .refused(let status): return "The console answered with \(status). Try again later."
         case .unexpectedAnswer: return "The answer didn't come from a Restic Station console. Check the address."
         case .unreachable(let reason): return "The console can't be reached: \(reason)"
