@@ -31,12 +31,11 @@ struct Connect: AsyncParsableCommand {
             guard let connection else {
                 HelperExit.fail("Not connected.")
             }
-            say("Connected. This computer now reports to \(connection.address).")
+            say("Connected. This computer now reports to \(connection.address), after backups and about once an hour.")
         } catch let error as ConsoleError {
             HelperExit.fail("connect: \(error.localizedDescription)")
         }
 
-        await ConsoleReporting.installHourlyCheckIn()
         // The console shows something right away. A failure here is tried
         // again later, like any other.
         _ = try? await ConsoleReporting.checkIn(service, ifDue: false)
@@ -87,10 +86,8 @@ struct Disconnect: AsyncParsableCommand {
         do {
             guard let (connection, consoleKnows) = try await service.disconnect() else {
                 say("This computer isn't connected to a web console.")
-                await ConsoleReporting.removeHourlyCheckIn()
                 return
             }
-            await ConsoleReporting.removeHourlyCheckIn()
             say("Disconnected from \(connection.address).")
             if !consoleKnows {
                 say("The console couldn't be told. Disconnect this computer there too, on its Computers page.")

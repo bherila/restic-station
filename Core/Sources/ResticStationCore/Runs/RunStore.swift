@@ -765,13 +765,33 @@ public struct RunStore: Sendable {
     public func unresolvedAuditFailures(
         callerHoldsDestructiveAuditGate: Bool = false
     ) throws -> [RunAuditFailure] {
+        try auditFailures(takingLocks: true, callerHoldsDestructiveAuditGate: callerHoldsDestructiveAuditGate)
+    }
+
+    /// The same for a reader that must never hold up a run or make retention
+    /// wait: a console's check-in. Without the locks one look can fall in the
+    /// middle of a publication, so only what a second look still sees counts.
+    /// Never a basis for a destructive operation.
+    public func auditFailuresWithoutLocks(
+        pause: () async -> Void = { try? await Task.sleep(for: .seconds(2)) }
+    ) async throws -> [RunAuditFailure] {
+        let first = try? auditFailures(takingLocks: false, callerHoldsDestructiveAuditGate: false)
+        if first?.isEmpty == true { return [] }
+        await pause()
+        let second = try auditFailures(takingLocks: false, callerHoldsDestructiveAuditGate: false)
+        return second.filter { first?.contains($0) ?? true }
+    }
+
+    private func auditFailures(
+        takingLocks: Bool, callerHoldsDestructiveAuditGate: Bool
+    ) throws -> [RunAuditFailure] {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: paths.runsDir.path) else { return [] }
 
-        let publicationLock = try acquireRunPublicationLock()
+        let publicationLock = takingLocks ? try acquireRunPublicationLock() : nil
         var publicationLockHeld = true
         defer {
-            if publicationLockHeld { publicationLock.release() }
+            if publicationLockHeld { publicationLock?.release() }
         }
 
         var gateProbe: FileLock?
@@ -782,6 +802,10 @@ public struct RunStore: Sendable {
             // unresolved, even if its PID has since been recycled.
             gateProbe = nil
             destructiveOperationIsActive = false
+        } else if !takingLocks {
+            // Not known, so a live process is given the benefit of the doubt.
+            gateProbe = nil
+            destructiveOperationIsActive = true
         } else {
             let probe = FileLock(path: paths.destructiveAuditLockFile, trustedRoot: paths.root)
             switch probe.acquire() {
@@ -827,7 +851,7 @@ public struct RunStore: Sendable {
             let metadataURL = directory.appendingPathComponent("metadata.json", isDirectory: false)
             metadataSnapshots.append((directory, try Data(contentsOf: metadataURL)))
         }
-        publicationLock.release()
+        publicationLock?.release()
         publicationLockHeld = false
         // The liveness observation is now captured in
         // `destructiveOperationIsActive`; decoding cannot change it. Release

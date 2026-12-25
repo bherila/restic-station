@@ -12,29 +12,44 @@ struct ConsoleReporting {
     /// Longer than one check-in takes (``ConsoleService``), and still short.
     static let timeLimit: TimeInterval = 120
 
-    private let runner: any ProcessRunning
-    private let during: Task<Void, Never>
+    let paths: AppPaths
+    var runner: any ProcessRunning = DefaultProcessRunner()
+    var every: Duration = .seconds(900)
 
-    /// nil when this computer isn't connected: then nothing is started.
-    static func start(
-        paths: AppPaths, runner: any ProcessRunning = DefaultProcessRunner(), every: Duration = .seconds(900)
-    ) -> ConsoleReporting? {
-        guard FileManager.default.fileExists(atPath: paths.consoleFile.path) else { return nil }
-        // A first backup can take days. On Linux no other tick starts in the
-        // meantime, so without this the computer would seem silent.
-        let during = Task {
+    /// Asked each time: someone can connect while a backup runs.
+    private var connected: Bool { FileManager.default.fileExists(atPath: paths.consoleFile.path) }
+
+    /// Reports every now and then while `work` goes on. A first backup can
+    /// take days. On Linux no other tick starts in the meantime, so without
+    /// this the computer would seem silent.
+    func during(_ work: () async throws -> Void) async rethrows {
+        let reports = Task {
             while (try? await Task.sleep(for: every)) != nil {
-                await run(runner)
+                await report()
             }
         }
-        return ConsoleReporting(runner: runner, during: during)
+        let result: Result<Void, any Error>
+        do {
+            try await work()
+            result = .success(())
+        } catch {
+            result = .failure(error)
+        }
+        // Ends a check-in that is running, too.
+        reports.cancel()
+        await reports.value
+        switch result {
+        case .success: return
+        case .failure(let error): try { throw error }()
+        }
     }
 
-    /// After the work, so that its result is sent right away.
-    func finish() async {
-        during.cancel()
-        await during.value
+    /// - Returns: whether a check-in was started. It is over by then.
+    @discardableResult
+    func report() async -> Bool {
+        guard connected else { return false }
         await Self.run(runner)
+        return true
     }
 
     private static func run(_ runner: any ProcessRunning) async {
@@ -51,7 +66,8 @@ struct ConsoleReporting {
         return ConsoleService(
             paths: paths,
             secrets: try HelperContext.makeSecretStore(paths: paths, runner: DefaultProcessRunner()),
-            computer: ConsoleComputer(name: name, version: Version.version)
+            computer: ConsoleComputer(name: name, version: Version.version),
+            hourly: { $0 ? await installHourlyCheckIn() : await removeHourlyCheckIn() }
         )
     }
 
@@ -62,7 +78,7 @@ struct ConsoleReporting {
     /// The part of `status` that a console shows. A `status` that fails is
     /// itself something to look at.
     static func status(paths: AppPaths) async -> ConsoleStatus {
-        guard let (report, config, needsAttention) = try? await Status.collect(paths: paths) else { return .unreadable }
+        guard let (report, config, needsAttention) = try? await Status.collect(paths: paths, takingLocks: false) else { return .unreadable }
         return ConsoleStatus(needsAttention: needsAttention, sets: report.sets.compactMap { set in
             guard let schedule = config.sets.first(where: { $0.id == set.id })?.schedule else { return nil }
             return ConsoleStatus.Set(
@@ -77,7 +93,7 @@ struct ConsoleReporting {
 
     // MARK: - The hourly check-in on a Mac
 
-    static func installHourlyCheckIn() async {
+    private static func installHourlyCheckIn() async {
         #if os(macOS)
         guard ConsoleAgent.isForThisData else { return }
         do {
@@ -85,12 +101,10 @@ struct ConsoleReporting {
         } catch {
             print("The hourly check-in couldn't be set up: \(error.localizedDescription) This Mac still reports after backups.")
         }
-        #else
-        print("It reports after backups and about once an hour, whenever the scheduler runs.")
         #endif
     }
 
-    static func removeHourlyCheckIn() async {
+    private static func removeHourlyCheckIn() async {
         #if os(macOS)
         guard ConsoleAgent.isForThisData else { return }
         do {

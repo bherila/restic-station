@@ -51,14 +51,17 @@ After connecting, the runs already in the history are sent too.
 
 ## When
 
-- **After work.** `tick` starts `check-in --if-due` when its passes have ended.
+- **After work.** `tick` starts `check-in --if-due` when nothing more is due.
+  On a Mac it then looks once more for work, because launchd doesn't start a
+  second `tick` for a time that comes while the first still waits.
 - **About once an hour**, so that a computer that is merely quiet doesn't look
   lost. On Linux the timer's ticks do this. A Mac only wakes for its schedule,
   so connecting installs a LaunchAgent, `net.herila.ResticStation.check-in`,
   and disconnecting removes it. It isn't installed for root or when
   `RESTIC_STATION_DATA_DIR` is set.
 - **During a long run**, every 15 minutes when something is due, because no
-  other tick starts on Linux until it ends.
+  other tick starts on Linux until it ends. This starts as well when the
+  computer is connected during the run.
 
 `--if-due` sends when there is a run the console doesn't have, or an hour has
 passed. After a failure it waits 15 minutes. Each check-in promises the next
@@ -71,9 +74,11 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 
 1. **Reporting can't affect a backup.** Every check-in is a process of its
    own with a time limit. `tick` ignores its result, and its own exit code
-   stays what the backups made it. A check-in takes `locks/console.lock` only,
-   never the tick lock or a set's lock. A final check-in starts after the tick
-   lock is released.
+   stays what the backups made it. A check-in holds `locks/console.lock` and no
+   lock that a run, retention or a purge needs. For that, it reads the audit
+   records without their locks, twice when something looks wrong, and reports
+   only what both looks found. The last check-in starts after the tick lock is
+   released.
 2. **HTTPS only**, checked by `curl` with the system's certificates. Redirects
    aren't followed. Only `localhost` may use HTTP, for development.
 3. **The key is a secret like the others.** This computer makes it, 32 random
@@ -96,12 +101,12 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 
 | What happens | Result |
 |---|---|
-| Two check-ins, or a check-in and a `connect` or `disconnect`, at once | `console.lock` lets one through. The others say so, or do nothing. |
+| Two check-ins, or a check-in and a `connect` or `disconnect`, at once | `console.lock` lets one through. The others say so, or do nothing. The Mac's hourly job is installed and removed under the same lock. |
 | A stop after the person's yes, before the console hears it | The connection is saved first with `confirmed: false`. The next check-in confirms it. If the code has expired by then, the connection ends and `connect` starts again. |
 | A stop between storing the key and writing `console.json` | An unused key stays in the secret store. The console never connected it. |
 | A stop between the console storing runs and recording that here | They are sent again and matched by id. |
 | A stop in the middle of `disconnect` | The key goes before the file. `disconnect` can be run again. The console may still list the computer, which then becomes silent. |
-| The data folder is copied to another computer | `console.json` holds a hash of the computer's own id. A copy sends nothing and can't end the original's connection. Two computers whose own ids are equal, such as cloned virtual machines, aren't told apart. |
+| The data folder is copied to another computer | `console.json` holds a hash of the computer's own id. A copy sends nothing and can't end the original's connection. Two computers whose own ids are equal, such as cloned virtual machines, aren't told apart. A computer without an id of its own can't connect. |
 | The clock is wrong or changed | A last contact in the future counts as due. The console measures silence with its own clock. |
 | An entry in the history can't be read or sent | It is left out. The ones after it still go. |
 | The history or configuration can't be read | The check-in says that the computer needs attention, and the console keeps the sets it had. |
@@ -121,7 +126,7 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 | `computer` | hash of this computer's own id |
 | `connectedAt`, `confirmed`, `ended` | |
 | `sentRuns`, `lastSentRunId` | how far the history was sent |
-| `lastAttempt`, `lastSuccess`, `problem` | the last check-in; `problem` is one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied` |
+| `lastAttempt`, `lastSuccess`, `problem` | the last check-in; `problem` is one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied`, `noIdentity` |
 
 `secret list` doesn't show the console's key, because it lists destinations.
 

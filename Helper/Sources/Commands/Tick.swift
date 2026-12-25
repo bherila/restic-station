@@ -19,19 +19,15 @@ struct Tick: AsyncParsableCommand {
         #else
         let calendarJob = false
         #endif
-        let reporting = ConsoleReporting.start(paths: .default())
-        let result: Result<Void, any Error>
+        let reporting = ConsoleReporting(paths: .default())
         do {
-            try await Self.runPasses(calendarJob: calendarJob, pass: runPass) {
+            try await Self.runPasses(calendarJob: calendarJob) { work in
+                try await reporting.during { try await runPass(&work) }
+            } report: {
+                await reporting.report()
+            } wait: {
                 try await Task.sleep(for: .seconds(120))
             }
-            result = .success(())
-        } catch {
-            result = .failure(error)
-        }
-        await reporting?.finish()
-        do {
-            try result.get()
         } catch let failure as Failure {
             HelperExit.fail(failure.message)
         }
@@ -62,18 +58,39 @@ struct Tick: AsyncParsableCommand {
         }
     }
 
+    /// - Parameter report: tells a web console, and returns whether that took
+    ///   any time.
     static func runPasses(
         calendarJob: Bool, pass: (inout PassResult) async throws -> Void,
-        wait: () async throws -> Void
+        report: () async -> Bool = { false }, wait: () async throws -> Void
     ) async throws {
+        var reported = false
         while true {
             var work = PassResult()
-            try await pass(&work)
-            guard calendarJob else { return }
+            do {
+                try await pass(&work)
+            } catch {
+                // A calendar job exits at once, as launchd starts no second
+                // one for a slot that comes meanwhile. Its hourly job reports.
+                if !calendarJob { _ = await report() }
+                throw error
+            }
+            guard calendarJob else {
+                _ = await report()
+                return
+            }
             // launchd can coalesce slots while the helper is running.
             // Completion advances the attempt timestamp. Read it back
             // with a new clock snapshot before declaring the job idle.
-            if work.completed { continue }
+            if work.completed {
+                reported = false
+                continue
+            }
+            if !reported {
+                reported = true
+                // Another slot can have come while this went on.
+                if await report() { continue }
+            }
             guard work.deferred else { return }
             // No tick lock or config snapshot survives this wait. Removal
             // and schedule edits can unload the sleeping job safely.

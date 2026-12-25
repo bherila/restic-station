@@ -45,7 +45,11 @@ struct Status: AsyncParsableCommand, JSONRenderable {
     /// The report, the configuration it is about, and whether anything in it
     /// needs attention. Also what `check-in` sends a part of, so a console
     /// can't say something else than this command does.
-    static func collect(paths: AppPaths) async throws -> (report: StatusReport, config: AppConfig, needsAttention: Bool) {
+    /// - Parameter takingLocks: false for `check-in`, which must not hold up a
+    ///   run or make retention wait.
+    static func collect(
+        paths: AppPaths, takingLocks: Bool = true
+    ) async throws -> (report: StatusReport, config: AppConfig, needsAttention: Bool) {
         let configStore = ConfigStore(paths: paths)
         let stateStore = StateStore(paths: paths)
         let runStore = RunStore(paths: paths)
@@ -108,7 +112,9 @@ struct Status: AsyncParsableCommand, JSONRenderable {
         let auditFailures: [RunAuditFailure]
         let auditGateFailure: LockFailure?
         do {
-            auditFailures = try runStore.unresolvedAuditFailures()
+            auditFailures = takingLocks
+                ? try runStore.unresolvedAuditFailures()
+                : try await runStore.auditFailuresWithoutLocks()
             auditGateFailure = nil
         } catch RunStoreError.lockUnusable(let failure) {
             // Keep the documented StatusReport shape for a broken audit or

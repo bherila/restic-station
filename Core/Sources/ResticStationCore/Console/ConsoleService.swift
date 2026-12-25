@@ -3,30 +3,39 @@ import Foundation
 /// Connecting this computer to a web console, checking in with it, and
 /// disconnecting (`docs/web-console.md`).
 ///
-/// Nothing here is part of a backup. It never takes the tick lock or a set's
-/// lock, and `tick` runs it in a process of its own.
+/// Nothing here is part of a backup. It takes no lock that one needs, and
+/// `tick` runs it in a process of its own.
 public struct ConsoleService: Sendable {
+    /// Sets up (true) or removes (false) what checks in once an hour. Called
+    /// while `console.lock` is held, so that a `connect` and a `disconnect` at
+    /// the same time can't leave a connection without it.
+    public typealias Hourly = @Sendable (Bool) async -> Void
+
     let paths: AppPaths
     let client: ConsoleClient
     let secrets: any SecretStore
     let computer: ConsoleComputer
+    /// nil when this computer has no id of its own. It can't connect then,
+    /// because a copy of its data couldn't be told apart.
     let identity: String?
+    let hourly: Hourly
     let now: @Sendable () -> Date
     let pause: @Sendable (TimeInterval) async throws -> Void
 
     private var store: ConsoleStore { ConsoleStore(paths: paths) }
 
-    public init(paths: AppPaths, secrets: any SecretStore, computer: ConsoleComputer) {
+    public init(paths: AppPaths, secrets: any SecretStore, computer: ConsoleComputer, hourly: @escaping Hourly = { _ in }) {
         self.init(
             paths: paths, client: ConsoleClient(), secrets: secrets, computer: computer,
             identity: ComputerIdentity.current(), now: { Date() },
-            pause: { try await Task.sleep(for: .seconds($0)) }
+            pause: { try await Task.sleep(for: .seconds($0)) }, hourly: hourly
         )
     }
 
     init(
         paths: AppPaths, client: ConsoleClient, secrets: any SecretStore, computer: ConsoleComputer,
-        identity: String?, now: @escaping @Sendable () -> Date, pause: @escaping @Sendable (TimeInterval) async throws -> Void
+        identity: String?, now: @escaping @Sendable () -> Date, pause: @escaping @Sendable (TimeInterval) async throws -> Void,
+        hourly: @escaping Hourly = { _ in }
     ) {
         self.paths = paths
         self.client = client
@@ -35,6 +44,7 @@ public struct ConsoleService: Sendable {
         self.identity = identity
         self.now = now
         self.pause = pause
+        self.hourly = hourly
     }
 
     // MARK: - Connecting
@@ -53,6 +63,7 @@ public struct ConsoleService: Sendable {
         to address: String, show: @Sendable (Code) -> Void, agree: @Sendable (ConsoleConnection.Owner) async -> Bool
     ) async throws -> ConsoleConnection? {
         let address = try ConsoleAddress.normalize(address)
+        guard let identity else { throw ConsoleError.noIdentity }
         try paths.ensureDirectories()
         let lock = store.lock
         try acquire(lock)
@@ -91,6 +102,7 @@ public struct ConsoleService: Sendable {
             try? await secrets.deletePassword(destId: connection.secretId)
             throw error
         }
+        await hourly(true)
         for attempt in 0..<4 {
             do {
                 if attempt > 0 { try await pause(3) }
@@ -98,6 +110,7 @@ public struct ConsoleService: Sendable {
                 break
             } catch ConsoleError.notConnected {
                 try await forget(connection)
+                await hourly(false)
                 throw ConsoleError.codeExpired
             } catch {
                 // Agreed and saved, so the next check-in can go on from here.
@@ -137,19 +150,23 @@ public struct ConsoleService: Sendable {
     /// - Returns: the connection that ended, and whether the console knows.
     ///   nil when there was none.
     public func disconnect() async throws -> (connection: ConsoleConnection, consoleKnows: Bool)? {
-        guard try store.load() != nil else { return nil }
+        try paths.ensureDirectories()
         let lock = store.lock
         try acquire(lock)
         defer { lock.release() }
-        guard let connection = try store.load() else { return nil }
+        guard let connection = try store.load() else {
+            await hourly(false) // one that was left behind, if any
+            return nil
+        }
 
         // A copy of another computer's folder must not end that one's connection.
         var consoleKnows = connection.ended
-        if !consoleKnows, connection.computer == identity, let key = try? await secrets.password(destId: connection.secretId) {
+        if !consoleKnows, let identity, connection.computer == identity, let key = try? await secrets.password(destId: connection.secretId) {
             let answer = try? await client.send("DELETE", "/connection", address: connection.address, key: key)
             consoleKnows = answer?.status == 204 || answer?.saysNotConnected == true
         }
         try await forget(connection)
+        await hourly(false)
         return (connection, consoleKnows)
     }
 
@@ -247,6 +264,7 @@ public struct ConsoleService: Sendable {
         connection.lastAttempt = started
         connection.problem = .unreachable
         try store.save(connection)
+        guard let identity else { throw CheckInFailure(problem: .noIdentity) }
         guard connection.computer == identity else { throw CheckInFailure(problem: .copied) }
         guard let key = try? await secrets.password(destId: connection.secretId) else {
             throw CheckInFailure(problem: .keyUnreadable)

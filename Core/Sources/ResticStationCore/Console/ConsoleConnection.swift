@@ -27,7 +27,7 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     /// Why the last check-in didn't arrive. A closed list, so that no text
     /// from a console ends up in this file.
     public enum Problem: String, Codable, Equatable, Sendable {
-        case unreachable, refused, copied, unexpectedAnswer, keyUnreadable, curlMissing
+        case unreachable, refused, copied, noIdentity, unexpectedAnswer, keyUnreadable, curlMissing
 
         public var explanation: String {
             switch self {
@@ -36,6 +36,7 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
             case .unexpectedAnswer: return "Something else than the console answered. It is tried again."
             case .keyUnreadable: return "This computer's key couldn't be read from where secrets are kept. It is tried again."
             case .curlMissing: return "curl isn't installed."
+            case .noIdentity: return ConsoleError.noIdentity.localizedDescription
             case .copied:
                 return "This data folder was copied from another computer. Disconnect, then connect again "
                     + "to report this one as a computer of its own."
@@ -116,7 +117,7 @@ public struct ConsoleStore: Sendable {
 
 public enum ConsoleError: Error, Equatable, LocalizedError {
     case badAddress(String), newerFile, damagedFile(String), alreadyConnected(String), busy, lock(LockFailure)
-    case codeExpired, refused(Int), unexpectedAnswer, unreachable(String), curlMissing, notConnected
+    case codeExpired, refused(Int), unexpectedAnswer, unreachable(String), curlMissing, noIdentity, notConnected
 
     public var errorDescription: String? {
         switch self {
@@ -133,6 +134,13 @@ public enum ConsoleError: Error, Equatable, LocalizedError {
         case .unexpectedAnswer: return "The answer didn't come from a Restic Station console. Check the address."
         case .unreachable(let reason): return "The console can't be reached: \(reason)"
         case .curlMissing: return "curl isn't installed. Restic Station uses it to reach the console."
+        case .noIdentity:
+            #if canImport(Darwin)
+            return "This Mac's hardware id can't be read, so a copy of its data couldn't be told apart."
+            #else
+            return "This computer has no id of its own in /etc/machine-id, so a copy of its data couldn't be told apart. "
+                + "`systemd-machine-id-setup` makes one."
+            #endif
         case .notConnected: return "The console doesn't know this computer any more."
         }
     }

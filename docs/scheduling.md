@@ -265,11 +265,11 @@ scheduling information.
      if checkPolicy.enabled && checkIsDue(lastCheckStart, now) → BackupEngine.runCheck(set)
 7. for each destination of each set: if last probe older than 30 min → Reachability.probe → write repo-status state
 8. release tick.lock
-9. if this computer reports to a web console: start `check-in --if-due` as a separate process and ignore its result
+9. if this computer reports to a web console: start `check-in --if-due` as a separate process, ignore its result, and on a calendar job go back to step 1 once, as another slot can have come meanwhile
 10. exit 0
 ```
 
-Step 9 also happens when an earlier step ends the tick with exit 1, and every 15 minutes while a tick works. It changes neither the exit code nor any lock (`web-console.md`). On a Mac that is connected, a second LaunchAgent, `net.herila.ResticStation.check-in`, runs `check-in` once an hour. It isn't part of the backup schedule.
+Step 9 also happens every 15 minutes while a tick works, and when an earlier step ends the tick with exit 1, except on a calendar job, which exits at once then. It changes neither the exit code nor any lock (`web-console.md`). On a Mac that is connected, a second LaunchAgent, `net.herila.ResticStation.check-in`, runs `check-in` once an hour. It isn't part of the backup schedule.
 
 Sets run **sequentially** within a tick (restic saturates I/O; parallel sets thrash). The tick holds `tick.lock` for the whole duration including long backups; that is intentional — the per-set lock (below) exists so `Back Up Now` from the app still works for *other* sets while a scheduled run is in flight.
 

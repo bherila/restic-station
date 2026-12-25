@@ -290,6 +290,29 @@ private func setRunStoreTestErrno(_ value: Int32) {
         #expect(Set(index.map(\.groupId)) == [backupRun.runId])
     }
 
+    /// What a console's check-in reads: it must not hold up a run or make
+    /// retention wait, and must not take a publication it saw half of for a loss.
+    @Test("audit failures can be read without the locks", arguments: [true, false])
+    func auditFailuresWithoutLocks(finishesMeanwhile: Bool) async throws {
+        let paths = makePaths()
+        defer { cleanup(paths) }
+        let store = RunStore(paths: paths, now: { Date() })
+        let run = try store.begin(kind: .prune, setId: UUID(), destId: UUID(), trigger: .manual)
+        try store.markDestructiveLaunchAuthorized(run)
+        #expect(try await store.auditFailuresWithoutLocks { Issue.record("it is still running") }.isEmpty)
+        try store.finish(run, status: .success, resticExitCode: 0)
+        let index = try Data(contentsOf: paths.runsIndexFile)
+        try Data().write(to: paths.runsIndexFile)
+
+        let locks = [paths.runPublicationLockFile, paths.destructiveAuditLockFile].map { FileLock(path: $0, trustedRoot: paths.root) }
+        for lock in locks { #expect(lock.acquire() == .acquired) }
+        defer { locks.forEach { $0.release() } }
+        let failures = try await store.auditFailuresWithoutLocks {
+            if finishesMeanwhile { try? index.write(to: paths.runsIndexFile) }
+        }
+        #expect(failures.map(\.reason) == (finishesMeanwhile ? [] : [.terminalMetadataMissingIndex]))
+    }
+
     @Test("a failed initial metadata publication removes its unpublished run directory")
     func failedInitialPublicationRemovesRunDirectory() throws {
         let paths = makePaths()

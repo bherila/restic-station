@@ -40,31 +40,97 @@ import Testing
 
     @Test func nothingStartsWithoutAConnection() async throws {
         try await withFolder(connected: false) { paths in
-            #expect(ConsoleReporting.start(paths: paths, runner: Runner()) == nil)
+            let runner = Runner()
+            #expect(await ConsoleReporting(paths: paths, runner: runner).report() == false)
+            #expect(runner.calls.isEmpty)
         }
     }
 
     @Test(arguments: [false, true])
-    func oneCheckInAfterTheWorkWhateverBecomesOfIt(_ fails: Bool) async throws {
+    func oneCheckInWhateverBecomesOfIt(_ fails: Bool) async throws {
         try await withFolder(connected: true) { paths in
             let runner = Runner(fails: fails)
-            let reporting = try #require(ConsoleReporting.start(paths: paths, runner: runner))
-            await reporting.finish()
+            #expect(await ConsoleReporting(paths: paths, runner: runner).report())
             #expect(runner.calls.map { Array($0.argv.dropFirst()) } == [["check-in", "--if-due"]])
             #expect(runner.calls.map(\.timeout) == [ConsoleReporting.timeLimit])
         }
     }
 
-    @Test func longWorkReportsMeanwhile() async throws {
-        try await withFolder(connected: true) { paths in
+    /// Also when the computer is connected only after the work began.
+    @Test(arguments: [true, false])
+    func longWorkReportsMeanwhile(_ connectedBefore: Bool) async throws {
+        try await withFolder(connected: connectedBefore) { paths in
             let runner = Runner()
-            let reporting = try #require(ConsoleReporting.start(paths: paths, runner: runner, every: .milliseconds(5)))
-            for _ in 0..<1000 where runner.calls.count < 3 { try await Task.sleep(for: .milliseconds(5)) }
-            #expect(runner.calls.count >= 3)
-            await reporting.finish()
+            let reporting = ConsoleReporting(paths: paths, runner: runner, every: .milliseconds(5))
+            try await reporting.during {
+                if !connectedBefore {
+                    try await Task.sleep(for: .milliseconds(30))
+                    #expect(runner.calls.isEmpty)
+                    try Data("{}".utf8).write(to: paths.consoleFile)
+                }
+                for _ in 0..<1000 where runner.calls.count < 3 { try await Task.sleep(for: .milliseconds(5)) }
+            }
             let count = runner.calls.count
+            #expect(count >= 3)
             try await Task.sleep(for: .milliseconds(50))
             #expect(runner.calls.count == count)
+        }
+    }
+
+    @Test func theWorksOwnErrorComesThrough() async throws {
+        struct Failed: Error {}
+        try await withFolder(connected: true) { paths in
+            await #expect(throws: Failed.self) {
+                try await ConsoleReporting(paths: paths, runner: Runner()).during { throw Failed() }
+            }
+        }
+    }
+
+    /// Reporting to a web console can take two minutes, and launchd starts no
+    /// second job for a slot that comes meanwhile.
+    @Test func aSlotDuringTheReportIsNotMissed() async throws {
+        for connected in [false, true] {
+            var events: [String] = [], due = 1
+            try await Tick.runPasses(calendarJob: true) { work in
+                events.append("pass")
+                try #require(events.count < 20)
+                if due > 0 {
+                    due -= 1
+                    work.record(backup: .completed(status: .success, groupId: "g", children: []))
+                }
+            } report: {
+                events.append("report")
+                if connected, events.filter({ $0 == "report" }).count == 1 { due += 1 }
+                return connected
+            } wait: { Issue.record("nothing was deferred") }
+            #expect(due == 0)
+            #expect(events == (connected
+                ? ["pass", "pass", "report", "pass", "pass", "report", "pass"] : ["pass", "pass", "report"]))
+        }
+    }
+
+    @Test func aFailedTickStillReportsWhereItCanWait() async throws {
+        struct Failed: Error {}
+        for calendarJob in [false, true] {
+            var reports = 0
+            await #expect(throws: Failed.self) {
+                try await Tick.runPasses(calendarJob: calendarJob) { _ in throw Failed() } report: {
+                    reports += 1
+                    return true
+                } wait: {}
+            }
+            #expect(reports == (calendarJob ? 0 : 1))
+        }
+    }
+
+    /// Both locks are held by someone else here, as during a purge.
+    @Test func theStatusForAConsoleWaitsForNoLock() async throws {
+        try await withFolder(connected: true) { paths in
+            try ConfigStore(paths: paths).save(AppConfig())
+            let locks = [paths.runPublicationLockFile, paths.destructiveAuditLockFile].map { FileLock(path: $0, trustedRoot: paths.root) }
+            for lock in locks { #expect(lock.acquire() == .acquired) }
+            defer { locks.forEach { $0.release() } }
+            _ = try await Status.collect(paths: paths, takingLocks: false)
         }
     }
 

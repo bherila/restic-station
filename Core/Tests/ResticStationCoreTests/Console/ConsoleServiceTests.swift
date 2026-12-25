@@ -20,6 +20,8 @@ import Testing
         var codes: [ConsoleService.Code] = []
         var owners: [ConsoleConnection.Owner] = []
         var statusAsked = 0
+        var hourly: [Bool] = []
+        var hourlyWithoutLock = 0
     }
 
     let paths: AppPaths
@@ -36,11 +38,15 @@ import Testing
     deinit { try? FileManager.default.removeItem(at: paths.root) }
 
     func service(identity: String? = "this one", curl: String? = "/usr/bin/curl") -> ConsoleService {
-        let clock = clock
+        let clock = clock, heard = heard, paths = paths
         return ConsoleService(
             paths: paths, client: ConsoleClient(runner: console, curl: curl), secrets: secrets,
             computer: ConsoleComputer(name: "nas", version: "1.2.3"), identity: identity,
-            now: { clock.now }, pause: { clock.advance($0) }
+            now: { clock.now }, pause: { clock.advance($0) },
+            hourly: {
+                heard.hourly.append($0)
+                if ConsoleStore(paths: paths).lock.acquire() != .busy { heard.hourlyWithoutLock += 1 }
+            }
         )
     }
 
@@ -401,6 +407,34 @@ import Testing
 
     /// Two computers with one key would overwrite each other's status, and
     /// disconnecting the copy would end the original's connection.
+    /// Set up and removed while nothing else can connect or disconnect.
+    @Test func theHourlyCheckInFollowsTheConnection() async throws {
+        try await connect(agree: false)
+        #expect(heard.hourly.isEmpty)
+        try await connect()
+        #expect(heard.hourly == [true])
+        _ = try await service().disconnect()
+        #expect(heard.hourly == [true, false])
+        #expect(try await service().disconnect() == nil)
+        #expect(heard.hourly == [true, false, false])
+        #expect(heard.hourlyWithoutLock == 0)
+    }
+
+    /// Two computers without an id would look like the same one.
+    @Test func aComputerWithoutAnIdSendsNothing() async throws {
+        await #expect(throws: ConsoleError.noIdentity) { try await connect(service(identity: nil)) }
+        #expect(console.requests.isEmpty)
+        try await connect()
+        let saved = try connection()
+        try ConsoleStore(paths: paths).save(ConsoleConnection(
+            address: saved.address, owner: saved.owner, secretId: saved.secretId, computer: nil, connectedAt: saved.connectedAt
+        ))
+        let before = console.requests.count
+        #expect(try await checkIn(service(identity: nil)) == .failed(.noIdentity))
+        #expect(try await service(identity: nil).disconnect()?.consoleKnows == false)
+        #expect(console.requests.count == before)
+    }
+
     @Test func aCopiedDataFolderSendsNothing() async throws {
         try await connect()
         let copy = service(identity: "another one"), count = console.requests.count
