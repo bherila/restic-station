@@ -3486,8 +3486,23 @@ public final class BackupEngine: Sendable {
             destinations: destinations,
             token: token,
             trigger: .manual,
-            groupId: nil
+            groupId: nil,
+            hiddenSnapshots: .refuse
         )
+    }
+
+    /// What a purge does about a repository whose snapshots `RESTIC_HOST`
+    /// hides, all of them (#242).
+    private enum HiddenSnapshotPolicy {
+        /// Someone asked for this repository to be purged, and it can't be.
+        case refuse
+        /// Record nothing, so the purge stays due, and let the run go on. A
+        /// machine that joins a shared mirror has none of its own snapshots
+        /// there until the first copy, which refusing would prevent for good.
+        /// The copy obeys the same variable, with or without ids
+        /// (``MirrorCopySelection``), so it adds nothing next to a hidden,
+        /// unpurged snapshot.
+        case leavePending
     }
 
     /// `runSet` owns the set lock already, so automatic purge reaches this
@@ -3498,6 +3513,7 @@ public final class BackupEngine: Sendable {
         token: String,
         trigger: RunTrigger,
         groupId: String?,
+        hiddenSnapshots: HiddenSnapshotPolicy
     ) async throws -> PurgeRunResult {
         // Bind the watermark evidence through repository validation, every
         // destructive launch, and the matching durable acknowledgement. The
@@ -3649,6 +3665,7 @@ public final class BackupEngine: Sendable {
             repositoryId: String,
             destinationSecretEnv: [String: String]
         )] = []
+        var hiddenDestinations: Set<UUID> = []
         for destination in pendingDestinations.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
             let destinationSecretEnv: [String: String]
             do {
@@ -3683,6 +3700,38 @@ public final class BackupEngine: Sendable {
                         + "repository snapshots for \"\(destination.label)\"",
                     operationMayHaveRun: false
                 )
+            }
+            if current.plan.matched.isEmpty {
+                // restic listed nothing. `RESTIC_HOST` can hide every
+                // snapshot, so read the repository again without it, and
+                // against its snapshot files. This comes after the plan's
+                // listing, so an empty answer covers it.
+                let evidence = try await unfilteredPurgeEvidence(
+                    destination: destination,
+                    destinationSecretEnv: destinationSecretEnv,
+                    executable: executable
+                )
+                guard evidence.repositoryId == current.repositoryId else {
+                    throw PurgeApplyError.infrastructureFailure(
+                        reason: "the repository changed during purge validation",
+                        operationMayHaveRun: false
+                    )
+                }
+                if !evidence.snapshots.isEmpty {
+                    let hidden = PurgeApplyError.snapshotsHidden(
+                        destinationId: destination.id, label: destination.label, count: evidence.snapshots.count
+                    )
+                    switch hiddenSnapshots {
+                    case .refuse:
+                        throw hidden
+                    case .leavePending:
+                        logWarning(
+                            "BackupEngine: \"\(destination.label)\" holds \(evidence.snapshots.count) snapshot(s), "
+                                + "but RESTIC_HOST in its environment hides them from the purge, which stays due there"
+                        )
+                        hiddenDestinations.insert(destination.id)
+                    }
+                }
             }
             let repositorySnapshotIDs = (current.plan.matched + current.plan.unattributed).map(\.id)
             guard Self.hasUnambiguousRewriteTranscriptIDs(repositorySnapshotIDs) else {
@@ -3734,15 +3783,18 @@ public final class BackupEngine: Sendable {
         for (destination, plan, repositoryId, destinationSecretEnv) in plans {
             guard !plan.matched.isEmpty else {
                 // The planning pass already refused a non-empty repository
-                // whose snapshots were all declined. This is therefore a
-                // proven empty repository and has nothing to rewrite.
-                try markPurgePatternsApplied(
-                    setId: set.id,
-                    destinationId: destination.id,
-                    patterns: plan.patterns,
-                    operationMayHaveRun: !children.isEmpty,
-                    scheduleStateLease: scheduleStateLease
-                )
+                // whose snapshots were all declined, and singled out one
+                // whose snapshots restic did not list. Any other is proven
+                // empty and has nothing to rewrite.
+                if !hiddenDestinations.contains(destination.id) {
+                    try markPurgePatternsApplied(
+                        setId: set.id,
+                        destinationId: destination.id,
+                        patterns: plan.patterns,
+                        operationMayHaveRun: !children.isEmpty,
+                        scheduleStateLease: scheduleStateLease
+                    )
+                }
                 snapshotIDsByDestination[destination.id] = []
                 continue
             }
@@ -4017,6 +4069,38 @@ public final class BackupEngine: Sendable {
             )
         }
         return config.id
+    }
+
+    /// Every snapshot of a repository whose purge listing came back empty.
+    /// Throws when any is unreadable: a copy would then put the primary's
+    /// rewritten snapshots next to originals nobody purged.
+    private func unfilteredPurgeEvidence(
+        destination: Destination,
+        destinationSecretEnv: [String: String],
+        executable: ResticRunner.MaintenanceExecutable
+    ) async throws -> RepositoryEvidence {
+        do {
+            return try await repositoryEvidence(ResticInvocation(
+                destination: destination,
+                destinationSecretEnv: destinationSecretEnv,
+                expectedExecutableIdentity: executable.identity,
+                ignoresHostFilter: true
+            ))
+        } catch let error as RepositoryQueryError {
+            switch error {
+            case .attention(let attention, let destinationId, let message):
+                // A secret refusal seen after the pre-flight keeps its code (#152).
+                throw PurgeApplyError.secretRefused(attention, destinationId: destinationId, message)
+            case .unreadableOutput(_, let reason):
+                throw PurgeApplyError.infrastructureFailure(
+                    reason: "cannot tell whether \"\(destination.label)\" is empty — \(reason)",
+                    operationMayHaveRun: false
+                )
+            case .busy, .lockUnusable, .noRetentionPolicy, .notAPreview, .secretUnavailable,
+                 .offline, .probeFailed, .resticDidNotRun, .resticFailed:
+                throw PurgeApplyError.unavailable
+            }
+        }
     }
 
     private func purgeSnapshotIDs(
@@ -4443,6 +4527,7 @@ public final class BackupEngine: Sendable {
             token: token.value,
             trigger: trigger,
             groupId: groupId,
+            hiddenSnapshots: .leavePending
         )
     }
 
@@ -4740,12 +4825,19 @@ public final class BackupEngine: Sendable {
             return .run(
                 copy(Array(snapshotIDs.prefix(ResticCommand.maximumSnapshotIDs))),
                 naming,
-                note: "naming snapshots, because \(held) are already on the mirror and restic would copy some again",
+                note: held > 0
+                    ? "naming snapshots, because \(held) are already on the mirror and restic would copy some again"
+                    : "naming only the snapshots that RESTIC_HOST lets this mirror take",
                 confirm: confirm
             )
         case .nothingToName:
             return .abort(.reason(
                 "The mirror already holds every snapshot, so nothing was copied. The next backup will copy normally."
+            ))
+        case .noneFromHost:
+            return .abort(.reason(
+                "RESTIC_HOST in the mirror's environment matches none of the snapshots to copy, so nothing was "
+                    + "copied. Correct or remove it if this mirror should hold this machine's backups."
             ))
         }
     }
@@ -5721,7 +5813,7 @@ public final class BackupEngine: Sendable {
         case .token(.unavailable), .token(.unknown), .token(.expired),
              .token(.alreadyUsed), .tokenDoesNotMatchCurrentPlan, .busy,
              .destinationOffline, .unavailable, .secretRefused,
-             .resticUnavailable:
+             .resticUnavailable, .snapshotsHidden:
             // Refusals and transient conditions, not broken infrastructure.
             // Enumerated (no `default`) so a new `PurgeApplyError` or
             // `PreviewTokenError` case must decide whether it is an

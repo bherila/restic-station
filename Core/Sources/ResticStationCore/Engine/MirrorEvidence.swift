@@ -205,6 +205,9 @@ enum MirrorCopySelection: Equatable, Sendable {
     /// The mirror holds everything, and `copy` would recognise none of it,
     /// so there is no id that could be named without duplicating it.
     case nothingToName
+    /// Ids were requested, and `host` lets the mirror take none of them. Not
+    /// a copy without ids: that one takes snapshots nobody requested.
+    case noneFromHost
 
     /// - Parameters:
     ///   - requested: the ids `copy` was to be given; empty for all.
@@ -214,7 +217,7 @@ enum MirrorCopySelection: Equatable, Sendable {
         let candidates = Self.candidates(requested: requested, host: host, primary: primary)
         // Requested, but no longer listed: still named, so that restic
         // answers for them as it always did.
-        let listed = Set(candidates.map(\.id))
+        let listed = Set(primary.map(\.id))
         let unlisted = requested.filter { !listed.contains($0) }
 
         let onMirror = Dictionary(grouping: mirror, by: \.content)
@@ -234,7 +237,12 @@ enum MirrorCopySelection: Equatable, Sendable {
             }
         }
 
-        guard unrecognised > 0 else {
+        // A copy that names ids runs without `RESTIC_HOST`, so what the
+        // variable excludes has to be left out here. Otherwise it reaches a
+        // mirror whose purge, which does obey the variable, never saw the
+        // unpurged originals (#242).
+        let excluded = Set(requested).count > candidates.count + unlisted.count
+        guard unrecognised > 0 || excluded else {
             self = .asRequested
             return
         }
@@ -242,7 +250,9 @@ enum MirrorCopySelection: Equatable, Sendable {
         // copy it is given one that it will skip.
         let named = missing + unlisted
         let held = candidates.count - missing.count
-        if named.isEmpty {
+        if named.isEmpty, candidates.isEmpty {
+            self = .noneFromHost
+        } else if named.isEmpty {
             self = recognised.last.map { .only([$0], held: held) } ?? .nothingToName
         } else {
             self = .only(named, held: held)
@@ -251,11 +261,10 @@ enum MirrorCopySelection: Equatable, Sendable {
 
     /// The primary's snapshots that a copy with these arguments is about.
     static func candidates(requested: [String], host: String?, primary: [SnapshotRecord]) -> [SnapshotRecord] {
-        guard requested.isEmpty else {
-            let wanted = Set(requested)
-            return primary.filter { wanted.contains($0.id) }
+        let wanted = Set(requested)
+        return primary.filter {
+            (wanted.isEmpty || wanted.contains($0.id)) && (host == nil || $0.content.hostname == host)
         }
-        return primary.filter { host == nil || $0.content.hostname == host }
     }
 
     enum AfterCopy: Equatable, Sendable {

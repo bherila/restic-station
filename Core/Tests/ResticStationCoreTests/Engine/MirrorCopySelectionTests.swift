@@ -33,7 +33,7 @@ struct MirrorCopySelectionTests {
     }
 
     private enum Selected: Equatable {
-        case asRequested, nothingToName
+        case asRequested, nothingToName, noneFromHost
         case only([String], held: Int)
     }
 
@@ -49,6 +49,7 @@ struct MirrorCopySelectionTests {
         switch selection {
         case .asRequested: return .asRequested
         case .nothingToName: return .nothingToName
+        case .noneFromHost: return .noneFromHost
         case .only(let ids, let held): return .only(ids, held: held)
         }
     }
@@ -126,6 +127,28 @@ struct MirrorCopySelectionTests {
         #expect(try Self.select(primary, Self.purgedMirror, host: "one") == .only([Self.hash(23)], held: 2))
         #expect(try Self.select(primary, Self.purgedMirror) == .only([Self.hash(23), Self.hash(25)], held: 2))
         #expect(try Self.select(primary, Self.purgedMirror, host: "two") == .asRequested)
+    }
+
+    @Test("RESTIC_HOST limits requested ids too, because the copy then runs without it (#242)")
+    func hostFilterOnRequestedIDs() throws {
+        let other = Listed(id: 25, content: 5, host: "two")
+        let primary = Self.purgedPrimary + [Self.new, other]
+        // Nothing to duplicate, yet not everything requested may go.
+        #expect(try Self.select(primary, [], requested: [23, 25], host: "one") == .only([Self.hash(23)], held: 0))
+        #expect(try Self.select(primary, [], requested: [23, 25]) == .asRequested)
+        #expect(try Self.select(primary, [], requested: [23], host: "one") == .asRequested)
+        #expect(
+            try Self.select(primary, Self.purgedMirror, requested: [21, 23, 25], host: "one")
+                == .only([Self.hash(23)], held: 1)
+        )
+        // An id the listing no longer has is still named.
+        #expect(try Self.select(primary, [], requested: [25, 99], host: "one") == .only([Self.hash(99)], held: 0))
+        // The mirror has all it may take: one that restic will skip.
+        let copied = [Listed(id: 43, content: 3, original: 23)]
+        #expect(try Self.select(primary, copied, requested: [23, 25], host: "one") == .only([Self.hash(23)], held: 1))
+        // Never a copy without ids, which would take everything.
+        #expect(try Self.select(primary, [], requested: [23, 25], host: "nobody") == .noneFromHost)
+        #expect(try Self.select(primary, Self.purgedMirror, requested: [21, 25], host: "one") == .nothingToName)
     }
 
     // MARK: - In a backup run

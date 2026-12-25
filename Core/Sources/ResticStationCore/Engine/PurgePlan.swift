@@ -255,4 +255,7 @@ public enum PurgeApplyError: Error, Equatable, Sendable {
     /// because the remedy is specific: restore the configured binary
     /// (#109 exact-head review).
     case resticUnavailable
+    /// restic lists none of this destination's snapshots to the purge
+    /// although it holds `count`, because `RESTIC_HOST` hides them (#242).
+    case snapshotsHidden(destinationId: UUID, label: String, count: Int)
 }
