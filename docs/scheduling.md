@@ -364,11 +364,11 @@ The fixed order is:
 2. purge the primary with `rewrite --forget` over its currently attributed
    snapshot ids, for the patterns its watermark does not already record;
 3. for each reachable secondary, revalidate and purge it first, then copy only
-   the exact primary snapshot generation produced by step 2;
-4. resolve the purge outputs to exact full primary snapshot ids and use those
-   as bounded copy operands; because no cross-repository transaction can
-   exclude a later primary commit, a bounded copy never advances mirror
-   freshness and never authorizes mirror retention. Snapshots the mirror
+   from the primary snapshot generation produced by step 2;
+4. resolve the purge outputs to full primary snapshot ids and select bounded
+   copy operands from those allowed by the mirror's host filter. A peer can
+   still add a snapshot to the primary, so a bounded copy never advances
+   mirror freshness and never authorizes mirror retention. Snapshots the mirror
    already holds from its own purge are left out, in this and every later
    copy, because restic would copy them again
    (`docs/restic-cli.md` §Copying after a purge);
@@ -470,8 +470,9 @@ empty (#242). Otherwise nothing is recorded:
   that joins a shared mirror with `RESTIC_HOST` set: none of its snapshots are
   there until that copy. The copy obeys the same variable, also when it names
   ids (`docs/restic-cli.md` §Copying after a purge), so it cannot put rewritten
-  snapshots next to hidden originals. If the variable leaves nothing of a
-  bounded generation to copy, the copy is recorded as failed.
+  snapshots next to hidden originals. If the variable excludes the whole
+  bounded generation, or every snapshot of a nonempty primary listing on an
+  ordinary run, the copy is recorded as failed.
 - **Hidden snapshots, in `purge apply`:** refused in the planning pass, with the
   token unspent (`operation_not_allowed`).
 
