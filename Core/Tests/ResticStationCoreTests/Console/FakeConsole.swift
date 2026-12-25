@@ -45,6 +45,8 @@ final class FakeConsole: ProcessRunning, @unchecked Sendable {
     ) async throws -> ProcessResult {
         let input = String(decoding: stdin ?? Data(), as: UTF8.self)
         let request = Self.parse(argv, env, input)
+        // As the real runner does: curl is stopped with the task.
+        if Task.isCancelled { return ProcessResult(exitCode: 130, stdout: Data(), stderr: Data()) }
         locked { _requests.append(request) }
         var reply = await replace?(request)
         if reply == nil { reply = answer(request) }

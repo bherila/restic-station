@@ -144,7 +144,7 @@ private let destId = UUID(uuidString: "0B7A50D4-9C3E-4F5B-9A0E-8E1F2C3D4A5B")!
     /// side only.
     @Test func everySubcommandNameIsRegistered() {
         let registered: Set<String> = [
-            "tick", "run-set", "maintenance", "init-secondary", "restore", "probe-repo", "unlock", "fda-check", "version",
+            "tick", "run-set", "maintenance", "init-secondary", "restore", "probe-repo", "unlock", "fda-check", "check-in", "version",
         ]
         let restoreArgs = HelperRestoreArgs(
             setId: setId,
@@ -163,6 +163,7 @@ private let destId = UUID(uuidString: "0B7A50D4-9C3E-4F5B-9A0E-8E1F2C3D4A5B")!
             .unlock(setId: setId, destId: destId),
             .restore(restoreArgs),
             .fdaCheck(context: "app-spawned"),
+            .checkIn,
             .version,
         ]
         for command in all {

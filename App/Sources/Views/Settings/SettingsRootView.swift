@@ -1,9 +1,9 @@
 import ResticStationCore
 import SwiftUI
 
-/// The `Settings` scene's content (`docs/ui-spec.md` §Settings): four panes
+/// The `Settings` scene's content (`docs/ui-spec.md` §Settings): five panes
 /// in the standard macOS tabbed shape — General, restic binary, Exclusions,
-/// Permissions & background — plus the setup assistant.
+/// Permissions & background, Web console — plus the setup assistant.
 ///
 /// Settings is a single surface reachable two ways (⌘, and the sidebar's
 /// `SettingsLink`), and it is where every "this looks fine but nothing is
@@ -20,7 +20,7 @@ struct SettingsRootView: View {
     @State private var showOnboarding = false
 
     private enum Pane: String, CaseIterable, Identifiable {
-        case general, restic, exclusions, permissions
+        case general, restic, exclusions, permissions, webConsole
         var id: String { rawValue }
     }
 
@@ -41,6 +41,10 @@ struct SettingsRootView: View {
             PermissionsView()
                 .tabItem { Label("Permissions", systemImage: "lock.shield") }
                 .tag(Pane.permissions)
+
+            WebConsoleSettings(console: model.console)
+                .tabItem { Label("Web console", systemImage: "globe") }
+                .tag(Pane.webConsole)
         }
         // Sized for the Permissions pane, which carries the longest
         // explanatory copy; the others simply get room to breathe.

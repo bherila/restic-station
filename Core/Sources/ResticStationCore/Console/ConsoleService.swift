@@ -52,6 +52,11 @@ public struct ConsoleService: Sendable {
     public struct Code: Sendable {
         public let code: String
         public let enterAt: String
+
+        public init(code: String, enterAt: String) {
+            self.code = code
+            self.enterAt = enterAt
+        }
     }
 
     static let codeLifetime: TimeInterval = 15 * 60
@@ -60,7 +65,7 @@ public struct ConsoleService: Sendable {
     /// person here the code, and `agree` shows them who typed it in.
     /// - Returns: nil when they said no.
     public func connect(
-        to address: String, show: @Sendable (Code) -> Void, agree: @Sendable (ConsoleConnection.Owner) async -> Bool
+        to address: String, show: @Sendable (Code) async -> Void, agree: @Sendable (ConsoleConnection.Owner) async -> Bool
     ) async throws -> ConsoleConnection? {
         let address = try ConsoleAddress.normalize(address)
         guard let identity else { throw ConsoleError.noIdentity }
@@ -81,11 +86,17 @@ public struct ConsoleService: Sendable {
         guard start.status == 201 else { throw Self.failure(start) }
         guard let code = try? JSONDecoder().decode(Started.self, from: start.body).data.code,
               code.wholeMatch(of: /[A-Z0-9]{4}-[A-Z0-9]{4}/) != nil else { throw ConsoleError.unexpectedAnswer }
-        show(Code(code: code, enterAt: address + "/computers/add"))
+        await show(Code(code: code, enterAt: address + "/computers/add"))
 
-        let owner = try await waitForOwner(address: address, key: key)
+        let owner: ConsoleConnection.Owner
+        do {
+            owner = try await waitForOwner(address: address, key: key)
+        } catch is CancellationError {
+            await takeBack(address: address, key: key)
+            throw CancellationError()
+        }
         guard await agree(owner) else {
-            _ = try? await client.send("DELETE", "/connection", address: address, key: key)
+            await takeBack(address: address, key: key)
             return nil
         }
 
@@ -111,12 +122,19 @@ public struct ConsoleService: Sendable {
             } catch ConsoleError.notConnected {
                 try await forget(connection)
                 await hourly(false)
-                throw ConsoleError.codeExpired
+                throw ConsoleError.answeredTooLate
             } catch {
                 // Agreed and saved, so the next check-in can go on from here.
             }
         }
         return connection
+    }
+
+    /// Makes the code useless. In a task of its own, because this one may be
+    /// cancelled, and `curl` would be stopped with it.
+    private func takeBack(address: String, key: String) async {
+        let client = client
+        _ = await Task { try? await client.send("DELETE", "/connection", address: address, key: key) }.value
     }
 
     private func waitForOwner(address: String, key: String) async throws -> ConsoleConnection.Owner {
@@ -147,9 +165,17 @@ public struct ConsoleService: Sendable {
 
     // MARK: - Disconnecting
 
+    public enum ConsoleTold: Sendable {
+        case yes
+        case couldNot
+        /// These data may be a copy of another computer's, whose connection
+        /// goes on. Ending it on the console would end that one.
+        case leftAlone
+    }
+
     /// - Returns: the connection that ended, and whether the console knows.
     ///   nil when there was none.
-    public func disconnect() async throws -> (connection: ConsoleConnection, consoleKnows: Bool)? {
+    public func disconnect() async throws -> (connection: ConsoleConnection, told: ConsoleTold)? {
         try paths.ensureDirectories()
         let lock = store.lock
         try acquire(lock)
@@ -160,14 +186,20 @@ public struct ConsoleService: Sendable {
         }
 
         // A copy of another computer's folder must not end that one's connection.
-        var consoleKnows = connection.ended
-        if !consoleKnows, let identity, connection.computer == identity, let key = try? await secrets.password(destId: connection.secretId) {
-            let answer = try? await client.send("DELETE", "/connection", address: connection.address, key: key)
-            consoleKnows = answer?.status == 204 || answer?.saysNotConnected == true
+        var told = ConsoleTold.yes
+        if !connection.ended {
+            if identity == nil || connection.computer != identity {
+                told = .leftAlone
+            } else if let key = try? await secrets.password(destId: connection.secretId) {
+                let answer = try? await client.send("DELETE", "/connection", address: connection.address, key: key)
+                told = answer?.status == 204 || answer?.saysNotConnected == true ? .yes : .couldNot
+            } else {
+                told = .couldNot
+            }
         }
         try await forget(connection)
         await hourly(false)
-        return (connection, consoleKnows)
+        return (connection, told)
     }
 
     /// The key first: a file without its key is harmless and can be removed
@@ -262,7 +294,8 @@ public struct ConsoleService: Sendable {
         // process isn't tried again every two minutes.
         let started = now()
         connection.lastAttempt = started
-        connection.problem = .unreachable
+        connection.problemBefore = connection.problem
+        connection.problem = .unfinished
         try store.save(connection)
         guard let identity else { throw CheckInFailure(problem: .noIdentity) }
         guard connection.computer == identity else { throw CheckInFailure(problem: .copied) }

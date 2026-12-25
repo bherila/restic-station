@@ -58,6 +58,8 @@ public enum HelperCommand: Equatable, Sendable {
     /// `state/fda-check.json` so the UI can tell *which* process context
     /// produced a result.
     case fdaCheck(context: String)
+    /// `check-in`: sends the status to the connected web console now.
+    case checkIn
     /// `version`.
     case version
 
@@ -100,6 +102,8 @@ public enum HelperCommand: Equatable, Sendable {
             return Self.restoreArgv(args)
         case .fdaCheck(let context):
             return ["fda-check", "--context", context]
+        case .checkIn:
+            return ["check-in"]
         case .version:
             return ["version"]
         }
