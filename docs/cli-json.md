@@ -70,7 +70,7 @@ itself, unwrapped, because its output is meant to be fed straight back into
 | `config export` | — | **Unwrapped by design.** The exported config document itself, so it round-trips into `config import`. An older-schema `config.json` is refused (exit 1, nothing written) with a pointer to `config upgrade` (#191). |
 | `timer status` (Linux) | — | **Human-only.** Its report is narrative assembled while probing; the machine-readable equivalent is `status --json`'s `.scheduler`, in the same problem vocabulary. |
 | `print-password` | — | Hidden; exists for `RESTIC_PASSWORD_COMMAND` and writes a secret to stdout. |
-| `tick`, `run-set`, `restore`, `init-secondary`, `unlock`, `config import`, `secret set`/`set-env`/`rm`, `excludes enable`/`disable`/`add`/`remove`/`set`/`reset`, `cli install`/`uninstall`, `timer install`/`uninstall` | — | Mutating, not inspection. Progress is a human/log concern; the machine-readable record of what happened is the run record (`runs show --json`). |
+| `tick`, `run-set`, `restore`, `init-secondary`, `unlock`, `connect`, `disconnect`, `check-in`, `config import`, `secret set`/`set-env`/`rm`, `excludes enable`/`disable`/`add`/`remove`/`set`/`reset`, `cli install`/`uninstall`, `timer install`/`uninstall` | — | Mutating, not inspection. Progress is a human/log concern; the machine-readable record of what happened is the run record (`runs show --json`). |
 
 Two payload notes that are easy to get wrong:
 
@@ -218,8 +218,8 @@ runs each inspecting command against an older config and fails if the file,
 | Class | Means | Commands |
 |---|---|---|
 | `readOnly` | Changes nothing. | `version`, `capabilities`, `status`, `sets list`, `runs list`/`show`, `config show`/`validate`, `excludes show`, `secret list`, `cli status`, `timer status` |
-| `localStateWrite` | Writes local files only: observations or bookkeeping, or an output file the caller named. Never configuration, secrets or a repository. | `probe-repo` (repo-status), `fda-check`, `purge preview` (mints a token), `config acknowledge-migration`, `config export` (`--out` writes the named file), and the repository previews `backup dry-run`, `snapshots list`, `retention preview`, `retention plan`: no repository changes, but their secret pre-flight creates, updates or clears `secret-attention-<destId>.json` |
-| `configurationWrite` | Changes configuration, stored secrets, the exclusion list, or host integration. | `config import`/`upgrade`, `secret set`/`set-env`/`rm`, `excludes enable`/`disable`/`add`/`remove`/`set`/`reset`, `cli install`/`uninstall`, `timer install`/`uninstall` |
+| `localStateWrite` | Writes local files only: observations or bookkeeping, or an output file the caller named. Never configuration, secrets or a repository. | `probe-repo` (repo-status), `fda-check`, `purge preview` (mints a token), `config acknowledge-migration`, `config export` (`--out` writes the named file), `check-in` (sends status to the connected web console, and records that), and the repository previews `backup dry-run`, `snapshots list`, `retention preview`, `retention plan`: no repository changes, but their secret pre-flight creates, updates or clears `secret-attention-<destId>.json` |
+| `configurationWrite` | Changes configuration, stored secrets, the exclusion list, or host integration. | `config import`/`upgrade`, `secret set`/`set-env`/`rm`, `excludes enable`/`disable`/`add`/`remove`/`set`/`reset`, `cli install`/`uninstall`, `timer install`/`uninstall`, `connect`, `disconnect` |
 | `repositoryWrite` | Writes to a repository or restores from one. | `init-secondary`, `restore`, `unlock` |
 | `destructive` | Can remove repository data. | `tick`, `run-set` (scheduled retention runs inside a backup), `purge apply`, `maintenance prune`, `retention apply` |
 

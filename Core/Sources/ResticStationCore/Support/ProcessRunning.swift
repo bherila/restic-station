@@ -178,12 +178,19 @@ public struct DefaultProcessRunner: ProcessRunning {
     /// deadline was enforced" from "the child was waited out".
     let terminationGrace: TimeInterval
     let drainGrace: TimeInterval
+    /// Whether children keep the locks that this process holds (`ProcessLeases`).
+    let handsOnLocks: Bool
 
     public init() {
         self.init(terminationGrace: 10, drainGrace: 10)
     }
 
-    init(terminationGrace: TimeInterval, drainGrace: TimeInterval) {
+    /// For a child that has nothing to do with the work a lock protects, and
+    /// that must not keep it if this process dies: a console's check-in.
+    public static let withoutLocks = DefaultProcessRunner(terminationGrace: 10, drainGrace: 10, handsOnLocks: false)
+
+    init(terminationGrace: TimeInterval, drainGrace: TimeInterval, handsOnLocks: Bool = true) {
+        self.handsOnLocks = handsOnLocks
         self.terminationGrace = terminationGrace
         self.drainGrace = drainGrace
         // Install before anything can spawn, rather than lazily inside the
@@ -213,6 +220,7 @@ public struct DefaultProcessRunner: ProcessRunning {
         argv: [String],
         env: [String: String]?,
         datalessFiles: DatalessFileReads?,
+        handsOnLocks: Bool = true,
         terminationSignal: TerminationSignal
     ) throws -> OwnedProcess {
         var lastError: Error?
@@ -221,7 +229,7 @@ public struct DefaultProcessRunner: ProcessRunning {
                 SIGPIPEGuard.ensureInstalled()
                 // Duplicated atomically with respect to every release, and
                 // owned here until the spawn has made its own copies.
-                let leases = try ProcessLeases.shared.duplicates()
+                let leases = handsOnLocks ? try ProcessLeases.shared.duplicates() : []
                 defer { OwnedProcess.closeAll(leases) }
                 return try OwnedProcess.spawn(argv: argv, env: env, inherit: leases, datalessFiles: datalessFiles) {
                     terminationSignal.fire()
@@ -335,6 +343,7 @@ public struct DefaultProcessRunner: ProcessRunning {
                 argv: argv,
                 env: env,
                 datalessFiles: datalessFiles,
+                handsOnLocks: handsOnLocks,
                 terminationSignal: terminationSignal
             )
         } catch let error as ProcessRunnerError {

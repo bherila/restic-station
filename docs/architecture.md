@@ -204,6 +204,7 @@ State — not config — is the right XDG base dir for `root`: `config.json` is 
 | `config.v<N>.backup.json` | untouched copy of the schema-vN `config.json` that a migration or save replaced with another version; `config.v<N>.backup-<n>.json` when a save finds that name taken by other bytes |
 | `machine.json` | `MachineConfig`: this host's `machineId` and restic path — **host-local, never copy it between machines** |
 | `global-excludes.json` | `GlobalExcludeSettings`: this host's adjustments to the built-in exclusion catalogue — **host-local**, optional, absent on a host that has customised nothing (`data-model.md` §global-excludes.json). The file itself stays platform-neutral (it records group decisions, not paths); only what the catalogue *resolves to* is platform-scoped, so the byte-identical rule above still holds |
+| `console.json` | `ConsoleConnection`: the web console this computer reports to and how far its history was sent — **host-local**, absent unless connected (`web-console.md`) |
 | `runs/<runId>/metadata.json` | one `RunMetadata` per run |
 | `runs/<runId>/log.txt` | full streamed log of the run |
 | `runs/index.jsonl` | append-only, one summary JSON line per finished run |
@@ -214,6 +215,7 @@ State — not config — is the right XDG base dir for `root`: `config.json` is 
 | `state/repo-status-<destId>.json` | reachability + last-synced info per destination |
 | `state/fda-check.json` | result of the helper's Full Disk Access probe |
 | `locks/config.lock`, `locks/tick.lock`, `locks/destructive-audit.lock`, `locks/run-publication.lock`, `locks/set-<setId>.lock` | config-write, operation-exclusion, and run-publication flock files (see `scheduling.md`) |
+| `locks/console.lock` | one connect, check-in or disconnect at a time; no backup ever waits for it |
 | `locks/health.lock` | stable inode used only by the live `flock(2)` health probe |
 | `state/health.lock`, `runs/health.lock` | stable health-only inodes that verify `flock(2)` on separately mounted state/run filesystems |
 | `locks/.health/`, `state/.health/`, `runs/.health/` | owner-only scratch directories for fresh create/remove probes on each possibly distinct filesystem |

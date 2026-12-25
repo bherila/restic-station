@@ -31,7 +31,25 @@ struct Status: AsyncParsableCommand, JSONRenderable {
     var json = false
 
     func run() async throws {
-        let paths = AppPaths.default()
+        let (report, _, needsAttention) = try await Self.collect(paths: .default())
+        if json {
+            CLIJSON.print(report)
+        } else {
+            for line in report.humanLines() {
+                print(line)
+            }
+        }
+        HelperExit.code(needsAttention ? 1 : 0)
+    }
+
+    /// The report, the configuration it is about, and whether anything in it
+    /// needs attention. Also what `check-in` sends a part of, so a console
+    /// can't say something else than this command does.
+    /// - Parameter takingLocks: false for `check-in`, which must not hold up a
+    ///   run or make retention wait.
+    static func collect(
+        paths: AppPaths, takingLocks: Bool = true
+    ) async throws -> (report: StatusReport, config: AppConfig, needsAttention: Bool) {
         let configStore = ConfigStore(paths: paths)
         let stateStore = StateStore(paths: paths)
         let runStore = RunStore(paths: paths)
@@ -91,10 +109,17 @@ struct Status: AsyncParsableCommand, JSONRenderable {
                 "could not read the run history (\(paths.runsIndexFile.path)): \(error)"
             )
         }
+        // From the history that was just read. Reading it again for every set
+        // takes minutes with a long one.
+        func lastRun(_ setId: UUID, _ kind: RunKind) -> RunIndexEntry? {
+            recentRuns.first { $0.setId == setId && $0.kind == kind }
+        }
         let auditFailures: [RunAuditFailure]
         let auditGateFailure: LockFailure?
         do {
-            auditFailures = try runStore.unresolvedAuditFailures()
+            auditFailures = takingLocks
+                ? try runStore.unresolvedAuditFailures()
+                : try await runStore.auditFailuresWithoutLocks()
             auditGateFailure = nil
         } catch RunStoreError.lockUnusable(let failure) {
             // Keep the documented StatusReport shape for a broken audit or
@@ -241,8 +266,8 @@ struct Status: AsyncParsableCommand, JSONRenderable {
                 stalledRun: StatusReport.CurrentRunSummary(setHealth.stalledRun),
                 stalledRunLog: setHealth.stalledRun.map { paths.runLogFile(runId: $0.runId).path },
                 lastBackup: StatusReport.RunSummary(setHealth.lastBackup, now: now),
-                lastCheck: StatusReport.RunSummary(try? runStore.lastRun(setId: setHealth.setId, kind: .check), now: now),
-                lastPrune: StatusReport.RunSummary(try? runStore.lastRun(setId: setHealth.setId, kind: .prune), now: now),
+                lastCheck: StatusReport.RunSummary(lastRun(setHealth.setId, .check), now: now),
+                lastPrune: StatusReport.RunSummary(lastRun(setHealth.setId, .prune), now: now),
                 currentRun: StatusReport.CurrentRunSummary(setHealth.currentRun),
                 nextDue: setHealth.nextDue,
                 destinations: destinations
@@ -293,14 +318,6 @@ struct Status: AsyncParsableCommand, JSONRenderable {
         report.pendingConfigMigration = StatusReport.PendingConfigMigration(inspection)
         report.notes = [inspection.loweringNote].compactMap { $0 }
 
-        if json {
-            CLIJSON.print(report)
-        } else {
-            for line in report.humanLines() {
-                print(line)
-            }
-        }
-
         // Not `health == .warning`. `.running` outranks `.warning` in
         // `appHealth` — correctly, for a menu bar glyph — so exiting on it
         // would report a host healthy for the whole duration of a backup
@@ -316,7 +333,7 @@ struct Status: AsyncParsableCommand, JSONRenderable {
             configMigrationUnacknowledged: migrationUnacknowledged,
             runLiveness: runLiveness
         )
-        HelperExit.code(needsAttention ? 1 : 0)
+        return (report, scheduled.config, needsAttention)
     }
 
     /// Captures one liveness answer per run ID and returns the predicate all

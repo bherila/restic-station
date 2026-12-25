@@ -89,6 +89,8 @@ public enum CommandRegistry {
         CommandCapability("fda-check", json: true, .localStateWrite),
         CommandCapability("purge preview", json: true, .localStateWrite),
         CommandCapability("config acknowledge-migration", json: true, .localStateWrite),
+        // Sends status to the connected web console, and records that it did.
+        CommandCapability("check-in", json: false, .localStateWrite),
         // `--out` creates or replaces the file the caller names.
         CommandCapability("config export", json: false, .localStateWrite),
         // Configuration and host integration.
@@ -103,6 +105,8 @@ public enum CommandRegistry {
         CommandCapability("excludes remove", json: false, .configurationWrite),
         CommandCapability("excludes set", json: false, .configurationWrite),
         CommandCapability("excludes reset", json: false, .configurationWrite),
+        CommandCapability("connect", json: false, .configurationWrite),
+        CommandCapability("disconnect", json: false, .configurationWrite),
         CommandCapability("cli install", json: false, .configurationWrite),
         CommandCapability("cli uninstall", json: false, .configurationWrite),
         CommandCapability("timer install", json: false, .configurationWrite, linuxOnly: true),
