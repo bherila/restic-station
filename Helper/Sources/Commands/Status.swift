@@ -31,7 +31,21 @@ struct Status: AsyncParsableCommand, JSONRenderable {
     var json = false
 
     func run() async throws {
-        let paths = AppPaths.default()
+        let (report, _, needsAttention) = try await Self.collect(paths: .default())
+        if json {
+            CLIJSON.print(report)
+        } else {
+            for line in report.humanLines() {
+                print(line)
+            }
+        }
+        HelperExit.code(needsAttention ? 1 : 0)
+    }
+
+    /// The report, the configuration it is about, and whether anything in it
+    /// needs attention. Also what `check-in` sends a part of, so a console
+    /// can't say something else than this command does.
+    static func collect(paths: AppPaths) async throws -> (report: StatusReport, config: AppConfig, needsAttention: Bool) {
         let configStore = ConfigStore(paths: paths)
         let stateStore = StateStore(paths: paths)
         let runStore = RunStore(paths: paths)
@@ -293,14 +307,6 @@ struct Status: AsyncParsableCommand, JSONRenderable {
         report.pendingConfigMigration = StatusReport.PendingConfigMigration(inspection)
         report.notes = [inspection.loweringNote].compactMap { $0 }
 
-        if json {
-            CLIJSON.print(report)
-        } else {
-            for line in report.humanLines() {
-                print(line)
-            }
-        }
-
         // Not `health == .warning`. `.running` outranks `.warning` in
         // `appHealth` — correctly, for a menu bar glyph — so exiting on it
         // would report a host healthy for the whole duration of a backup
@@ -316,7 +322,7 @@ struct Status: AsyncParsableCommand, JSONRenderable {
             configMigrationUnacknowledged: migrationUnacknowledged,
             runLiveness: runLiveness
         )
-        HelperExit.code(needsAttention ? 1 : 0)
+        return (report, scheduled.config, needsAttention)
     }
 
     /// Captures one liveness answer per run ID and returns the predicate all

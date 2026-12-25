@@ -1,0 +1,128 @@
+# Reporting to a web console
+
+A computer can report how its backups are doing to a web console
+([restic-station-web](https://github.com/bherila/restic-station-web)), so that
+one page shows several computers. It is off until someone connects the
+computer. Backups never depend on it.
+
+The API is described in that repository, in `docs/computer-api.yaml`. This
+document has the rules for this side.
+
+## Use
+
+```
+restic-station-helper connect https://console.example.com
+restic-station-helper connect       # shows the current connection
+restic-station-helper check-in      # sends the status now
+restic-station-helper disconnect
+```
+
+`connect` shows a code. Someone who is signed in to the console types it in
+there. `connect` then shows that person's name and email address, and connects
+only after a `y`. Input that ends counts as a no. The code lasts 15 minutes.
+
+Both sides have to agree: the console never learns about a computer from
+someone who only knows a code, and nobody can add a computer to their account
+without a yes at that computer.
+
+`disconnect` removes the key here and at the console. When the console can't
+be reached, it says so, and the computer has to be disconnected there too.
+
+## What is sent
+
+Everything that leaves the computer is a field of `ConsoleReport` in
+`Core/Sources/ResticStationCore/Console/ConsoleReport.swift`:
+
+- this computer's name (`machineId`), its platform and Restic Station's version
+- for each backup set on this machine: its id, name, schedule, next due time,
+  whether it is running and whether it needs attention, and for each
+  destination its id, label, whether it is the primary, and whether it was
+  reachable
+- for each finished run: its ids, kind, status, trigger, start, end, number of
+  new and changed files, bytes added, and the reason for a problem in one word
+  such as `storage_full`
+
+Never sent: file and folder names, repository addresses, exclusions,
+passwords, other secrets, snapshot ids, logs and error text. The one word for
+a problem comes from comparing the error text with known messages
+(`ConsoleProblem`). A text that matches nothing becomes `other`.
+
+After connecting, the runs already in the history are sent too.
+
+## When
+
+- **After work.** `tick` starts `check-in --if-due` when its passes have ended.
+- **About once an hour**, so that a computer that is merely quiet doesn't look
+  lost. On Linux the timer's ticks do this. A Mac only wakes for its schedule,
+  so connecting installs a LaunchAgent, `net.herila.ResticStation.check-in`,
+  and disconnecting removes it. It isn't installed for root or when
+  `RESTIC_STATION_DATA_DIR` is set.
+- **During a long run**, every 15 minutes when something is due, because no
+  other tick starts on Linux until it ends.
+
+`--if-due` sends when there is a run the console doesn't have, or an hour has
+passed. After a failure it waits 15 minutes. Each check-in promises the next
+contact within two hours, and the console shows a computer that misses it as
+silent.
+
+Manual runs (`run-set`, the app) are sent by the next check-in.
+
+## Rules
+
+1. **Reporting can't affect a backup.** Every check-in is a process of its
+   own with a time limit. `tick` ignores its result, and its own exit code
+   stays what the backups made it. A check-in takes `locks/console.lock` only,
+   never the tick lock or a set's lock. A final check-in starts after the tick
+   lock is released.
+2. **HTTPS only**, checked by `curl` with the system's certificates. Redirects
+   aren't followed. Only `localhost` may use HTTP, for development.
+3. **The key is a secret like the others.** This computer makes it, 32 random
+   bytes. It is kept in the secret store under a random id, and goes to `curl`
+   through standard input, never as an argument, in the environment or in a
+   file. The console stores a hash of it.
+4. **A run counts as sent only after the console has stored it.**
+   `console.json` holds how many entries of `runs/index.jsonl` were sent, and
+   the last one's id as a check. That file is only added to, in the order in
+   which runs end. When the check fails, everything is sent again, which is
+   harmless: the console matches runs by id.
+5. **Only `401` with the code `not_connected` ends the connection.** Any other
+   answer is a problem that is tried again. After an end, nothing is sent
+   until someone connects again.
+6. **Text from the console isn't trusted.** The address to open is built here,
+   control characters are removed from the person's name, and problems are
+   stored as one of a fixed list.
+
+## What can go wrong
+
+| What happens | Result |
+|---|---|
+| Two check-ins, or a check-in and a `connect` or `disconnect`, at once | `console.lock` lets one through. The others say so, or do nothing. |
+| A stop after the person's yes, before the console hears it | The connection is saved first with `confirmed: false`. The next check-in confirms it. If the code has expired by then, the connection ends and `connect` starts again. |
+| A stop between storing the key and writing `console.json` | An unused key stays in the secret store. The console never connected it. |
+| A stop between the console storing runs and recording that here | They are sent again and matched by id. |
+| A stop in the middle of `disconnect` | The key goes before the file. `disconnect` can be run again. The console may still list the computer, which then becomes silent. |
+| The data folder is copied to another computer | `console.json` holds a hash of the computer's own id. A copy sends nothing and can't end the original's connection. Two computers whose own ids are equal, such as cloned virtual machines, aren't told apart. |
+| The clock is wrong or changed | A last contact in the future counts as due. The console measures silence with its own clock. |
+| An entry in the history can't be read or sent | It is left out. The ones after it still go. |
+| The history or configuration can't be read | The check-in says that the computer needs attention, and the console keeps the sets it had. |
+| The console is slow, down, or something else answers | Each request takes at most 20 seconds, a check-in about 60, and the process is stopped after 120. On Linux the next tick can start that much later, at most once in 15 minutes. |
+| The console is hostile | It learns what is listed above, can't redirect a request, and can't change anything here. |
+| `console.json` is damaged or from a newer version | It is an error, never "not connected". |
+
+## Files
+
+`console.json` (host-local, mode `0600`, never in `config export`):
+
+| Field | |
+|---|---|
+| `version` | `1` |
+| `address`, `owner` | the console, and the name and email address of the person who was agreed to |
+| `secretId` | the key's id in the secret store |
+| `computer` | hash of this computer's own id |
+| `connectedAt`, `confirmed`, `ended` | |
+| `sentRuns`, `lastSentRunId` | how far the history was sent |
+| `lastAttempt`, `lastSuccess`, `problem` | the last check-in; `problem` is one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied` |
+
+`secret list` doesn't show the console's key, because it lists destinations.
+
+`curl` has to be installed. macOS and most Linux systems have it.

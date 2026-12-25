@@ -1277,6 +1277,13 @@ restricts the restore to an in-snapshot path; `restore --set … --dest …` add
 `.addressable` view, so it works even for a destination this machine does not back up (the
 mirror/restore-only story above).
 
+## Report to a web console
+
+Optional: `restic-station-helper connect https://console.example.com` lets a
+web page show this host next to your other computers. Its reports go out with
+the timer's ticks. What is sent, and what never is:
+[`web-console.md`](web-console.md). It needs `curl`.
+
 ## Servers: append-only repositories and mounted sources
 
 This setup suits a server whose backups must survive that server being compromised. The commands

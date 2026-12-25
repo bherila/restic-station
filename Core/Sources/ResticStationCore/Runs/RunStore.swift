@@ -734,6 +734,14 @@ public struct RunStore: Sendable {
         return Array(scoped.reversed().prefix(max(limit, 0)))
     }
 
+    /// Every entry in the order it was written: the order in which runs ended,
+    /// with a corrected one again at its end. Only ever added to, so a reader
+    /// can go on from where it was, which ``recentRuns(setId:limit:)`` doesn't
+    /// allow: it is sorted by start, and a long run ends after a later one.
+    func runsAsWritten() throws -> [RunIndexEntry] {
+        try readIndexEntries()
+    }
+
     /// Most recent index entry for `setId`/`kind`, or `nil` if none.
     public func lastRun(setId: UUID, kind: RunKind) throws -> RunIndexEntry? {
         let entries = try logicalIndexEntries()
