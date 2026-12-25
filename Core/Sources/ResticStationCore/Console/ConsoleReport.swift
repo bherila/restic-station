@@ -56,9 +56,12 @@ struct ConsoleReport: Encodable, Equatable {
     /// then keeps what it had, and shows that the computer needs attention.
     let sets: [Set]?
     let runs: [Run]
+    /// There are newer runs than these, which come next. Until then the last
+    /// ones here say nothing about now.
+    let moreRuns: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case sentAt, nextContactInSeconds, name, platform, version, needsAttention, sets, runs
+        case sentAt, nextContactInSeconds, name, platform, version, needsAttention, sets, runs, moreRuns
     }
 
     func encode(to encoder: Encoder) throws {
@@ -71,6 +74,7 @@ struct ConsoleReport: Encodable, Equatable {
         try container.encode(needsAttention, forKey: .needsAttention)
         try container.encode(sets, forKey: .sets) // null, not left out
         try container.encode(runs, forKey: .runs)
+        try container.encode(moreRuns, forKey: .moreRuns)
     }
 }
 
@@ -139,7 +143,7 @@ public struct ConsoleComputer: Sendable {
 }
 
 extension ConsoleReport {
-    init(status: ConsoleStatus, runs: [RunIndexEntry], computer: ConsoleComputer, now: Date) {
+    init(status: ConsoleStatus, runs: [RunIndexEntry], moreRuns: Bool, computer: ConsoleComputer, now: Date) {
         sentAt = ConsoleText.time(now)
         name = computer.name
         platform = computer.platform
@@ -152,6 +156,7 @@ extension ConsoleReport {
         sets = candidates.first { ((try? JSONEncoder().encode($0))?.count ?? 0) <= Self.mostBytesOfSets } ?? candidates.last ?? nil
         // A corrected run is there twice. The later one counts.
         let last = Dictionary(runs.enumerated().map { ($1.runId, $0) }, uniquingKeysWith: max)
+        self.moreRuns = moreRuns
         self.runs = runs.enumerated().filter { last[$1.runId] == $0 }.compactMap { Run($1) }
     }
 
@@ -203,6 +208,7 @@ enum ConsoleProblem: String, CaseIterable {
     case repositoryLocked = "repository_locked"
     case repositoryMissing = "repository_missing"
     case filesUnreadable = "files_unreadable"
+    case repositoryErrors = "repository_errors"
     case interrupted
     case other
 
@@ -228,6 +234,9 @@ enum ConsoleProblem: String, CaseIterable {
             (.repositoryLocked, [exit(.repoLocked)]),
             (.repositoryMissing, [exit(.repoDoesNotExist)]),
             (.filesUnreadable, [exit(.warningIncompleteRead)]),
+            // How `restic check` ends when it found damage, or could not
+            // read something in the repository. It doesn't say which.
+            (.repositoryErrors, ["repository contains errors"]),
             (.destinationOffline, [
                 "connection refused", "connection reset", "connection timed out", "no such host", "no route to host",
                 "network is unreachable", "network is down", "host is down", "i/o timeout", "could not resolve hostname",

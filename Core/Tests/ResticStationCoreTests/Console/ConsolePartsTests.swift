@@ -64,7 +64,7 @@ import Testing
                 filesNew: .max, filesChanged: .max, dataAdded: .max, errorSummary: "no space left"
             )
         }
-        let report = ConsoleReport(status: status, runs: runs, computer: ConsoleComputer(name: label, version: "1"), now: Date())
+        let report = ConsoleReport(status: status, runs: runs, moreRuns: false, computer: ConsoleComputer(name: label, version: "1"), now: Date())
         #expect(report.sets?.count == sets && report.runs.count == 100)
         #expect(report.sets?.first?.name.unicodeScalars.count == nameLength)
         #expect(report.sets?.first?.destinations.count == kept)
@@ -86,6 +86,7 @@ import Testing
         ("Save: write /repo/data/00: no space left on device", .storageFull),
         ("dial tcp 192.0.2.1:22: connect: connection refused", .destinationOffline),
         ("The run was interrupted", .interrupted),
+        (ResticExitClass.classify(exitCode: 1, stderr: "Fatal: repository contains errors").userFacingMessage, .repositoryErrors),
         ("Something nobody thought of", .other),
     ])
     func problems(_ summary: String, _ expected: ConsoleProblem) {

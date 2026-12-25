@@ -249,7 +249,7 @@ import Testing
 
         let request = try #require(console.checkIns.first)
         #expect(Set(request.body.keys) == [
-            "sentAt", "nextContactInSeconds", "name", "platform", "version", "needsAttention", "sets", "runs",
+            "sentAt", "nextContactInSeconds", "name", "platform", "version", "needsAttention", "sets", "runs", "moreRuns",
         ])
         let run = try #require((request.body["runs"] as? [[String: Any]])?.first)
         #expect(Set(run.keys) == [
@@ -307,6 +307,7 @@ import Testing
         try append((0..<250).map { try Self.line(Self.run("r\($0)")) })
         #expect(try await checkIn() == .done(runs: 250))
         #expect(sentIds().map(\.count) == [100, 100, 50])
+        #expect(console.checkIns.map { $0.body["moreRuns"] as? Bool } == [true, true, false])
         #expect(sentIds().flatMap { $0 } == (0..<250).map { "r\($0)" })
     }
 
