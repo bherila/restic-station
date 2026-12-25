@@ -204,6 +204,23 @@ struct MirrorCopySelectionTests {
         #expect(log.contains("$ " + ([T.resticPath] + copyArgv).joined(separator: " ")))
     }
 
+    @Test("a plain copy with no matching host cannot mark a mirror synced or prune it (#253)")
+    func plainCopyHostMismatch() async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let mirror = env.secondaries[0]
+        env.secrets.store(secretEnv: ["RESTIC_HOST": "two"], for: mirror.id)
+        env.fake.copyListings = [env.primary.repoURL: Self.listing(Self.json([Self.new]))]
+        env.fake.script = Self.backup(env) + Self.forget(env.primary)
+
+        _ = await env.engine.runSet(env.set, trigger: .scheduled)
+        #expect(env.entries(kind: .copy).map(\.status) == [.failed])
+        #expect(env.entries(kind: .copy).first?.errorSummary?.contains("RESTIC_HOST") == true)
+        #expect(!env.resticArgvs.contains { $0.contains("copy") })
+        #expect(env.repoStatus(mirror)?.lastSyncedAt == nil)
+        #expect(env.resticArgvs.filter { $0.contains("forget") } == [[T.resticPath] + T.forgetArgv(env.primary.repoURL)])
+    }
+
     @Test("a copy that names nothing keeps RESTIC_HOST")
     func plainCopyKeepsHostFilter() async throws {
         let env = T.makeEnv(script: [], reachableSecondaries: [true])
