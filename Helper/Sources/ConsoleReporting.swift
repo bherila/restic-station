@@ -13,7 +13,8 @@ struct ConsoleReporting {
     static let timeLimit: TimeInterval = 120
 
     let paths: AppPaths
-    var runner: any ProcessRunning = DefaultProcessRunner()
+    /// A check-in must not keep a set's lock when `tick` dies.
+    var runner: any ProcessRunning = DefaultProcessRunner.withoutLocks
     var every: Duration = .seconds(900)
 
     /// Asked each time: someone can connect while a backup runs.
@@ -25,7 +26,10 @@ struct ConsoleReporting {
     func during(_ work: () async throws -> Void) async rethrows {
         let reports = Task {
             while (try? await Task.sleep(for: every)) != nil {
-                await report()
+                // In a task of its own, which isn't cancelled with this one:
+                // a check-in that is stopped counts as failed, and the one
+                // after the work would then wait 15 minutes.
+                _ = await Task { await report() }.value
             }
         }
         let result: Result<Void, any Error>
@@ -35,7 +39,6 @@ struct ConsoleReporting {
         } catch {
             result = .failure(error)
         }
-        // Ends a check-in that is running, too.
         reports.cancel()
         await reports.value
         switch result {

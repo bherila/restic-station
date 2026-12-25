@@ -109,6 +109,11 @@ struct Status: AsyncParsableCommand, JSONRenderable {
                 "could not read the run history (\(paths.runsIndexFile.path)): \(error)"
             )
         }
+        // From the history that was just read. Reading it again for every set
+        // takes minutes with a long one.
+        func lastRun(_ setId: UUID, _ kind: RunKind) -> RunIndexEntry? {
+            recentRuns.first { $0.setId == setId && $0.kind == kind }
+        }
         let auditFailures: [RunAuditFailure]
         let auditGateFailure: LockFailure?
         do {
@@ -261,8 +266,8 @@ struct Status: AsyncParsableCommand, JSONRenderable {
                 stalledRun: StatusReport.CurrentRunSummary(setHealth.stalledRun),
                 stalledRunLog: setHealth.stalledRun.map { paths.runLogFile(runId: $0.runId).path },
                 lastBackup: StatusReport.RunSummary(setHealth.lastBackup, now: now),
-                lastCheck: StatusReport.RunSummary(try? runStore.lastRun(setId: setHealth.setId, kind: .check), now: now),
-                lastPrune: StatusReport.RunSummary(try? runStore.lastRun(setId: setHealth.setId, kind: .prune), now: now),
+                lastCheck: StatusReport.RunSummary(lastRun(setHealth.setId, .check), now: now),
+                lastPrune: StatusReport.RunSummary(lastRun(setHealth.setId, .prune), now: now),
                 currentRun: StatusReport.CurrentRunSummary(setHealth.currentRun),
                 nextDue: setHealth.nextDue,
                 destinations: destinations

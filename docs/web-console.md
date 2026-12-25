@@ -75,7 +75,9 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 1. **Reporting can't affect a backup.** Every check-in is a process of its
    own with a time limit. `tick` ignores its result, and its own exit code
    stays what the backups made it. A check-in holds `locks/console.lock` and no
-   lock that a run, retention or a purge needs. For that, it reads the audit
+   lock that a run, retention or a purge needs, except `config.lock` for the
+   moment of reading the configuration, as every command does. It doesn't
+   inherit the set's lock from `tick` either. It reads the audit
    records without their locks, twice when something looks wrong, and reports
    only what both looks found. The last check-in starts after the tick lock is
    released.
@@ -84,7 +86,9 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 3. **The key is a secret like the others.** This computer makes it, 32 random
    bytes. It is kept in the secret store under a random id, and goes to `curl`
    through standard input, never as an argument, in the environment or in a
-   file. The console stores a hash of it.
+   file. The console stores a hash of it. On a Mac, saving it to the keychain
+   has the same short exposure as every other password (`keychain-and-fda.md`
+   §1). Over HTTP to this computer no proxy is used.
 4. **A run counts as sent only after the console has stored it.**
    `console.json` holds how many entries of `runs/index.jsonl` were sent, and
    the last one's id as a check. That file is only added to, in the order in
@@ -109,6 +113,8 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 | The data folder is copied to another computer | `console.json` holds a hash of the computer's own id. A copy sends nothing and can't end the original's connection. Two computers whose own ids are equal, such as cloned virtual machines, aren't told apart. A computer without an id of its own can't connect. |
 | The clock is wrong or changed | A last contact in the future counts as due. The console measures silence with its own clock. |
 | An entry in the history can't be read or sent | It is left out. The ones after it still go. |
+| Work ends while a check-in runs | That one finishes first. The one after it sends the result. |
+| The configuration is so large that the console would refuse the report | Names are cut shorter, and at last only the first destinations of each set are sent. |
 | The history or configuration can't be read | The check-in says that the computer needs attention, and the console keeps the sets it had. |
 | The console is slow, down, or something else answers | Each request takes at most 20 seconds, a check-in about 60, and the process is stopped after 120. On Linux the next tick can start that much later, at most once in 15 minutes. |
 | The console is hostile | It learns what is listed above, can't redirect a request, and can't change anything here. |

@@ -22,6 +22,9 @@ struct Tick: AsyncParsableCommand {
         let reporting = ConsoleReporting(paths: .default())
         do {
             try await Self.runPasses(calendarJob: calendarJob) { work in
+                // A calendar job has the hourly one beside it, and must not
+                // wait for a check-in before it looks for more work.
+                if calendarJob { return try await runPass(&work) }
                 try await reporting.during { try await runPass(&work) }
             } report: {
                 await reporting.report()

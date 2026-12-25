@@ -10,17 +10,31 @@ import Testing
         private let lock = NSLock()
         private var _calls: [(argv: [String], timeout: TimeInterval?)] = []
         let fails: Bool
+        /// How long a check-in takes, and how many were stopped on the way.
+        let takes: Duration
+        private var _stopped = 0
+        var stopped: Int { lock.lock(); defer { lock.unlock() }; return _stopped }
         var calls: [(argv: [String], timeout: TimeInterval?)] { lock.lock(); defer { lock.unlock() }; return _calls }
 
-        init(fails: Bool = false) { self.fails = fails }
+        init(fails: Bool = false, takes: Duration = .zero) {
+            self.fails = fails
+            self.takes = takes
+        }
 
         func run(
             _ argv: [String], env: [String: String]?, stdin: Data?, currentDirectory: String?,
             onStdoutLine: (@Sendable (String) -> Void)?, onStderrLine: (@Sendable (String) -> Void)?, timeout: TimeInterval?
         ) async throws -> ProcessResult {
             record(argv, timeout)
+            do { try await Task.sleep(for: takes) } catch { stop() }
             if fails { throw ProcessRunnerError.timeout }
             return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data())
+        }
+
+        private func stop() {
+            lock.lock()
+            _stopped += 1
+            lock.unlock()
         }
 
         private func record(_ argv: [String], _ timeout: TimeInterval?) {
@@ -74,6 +88,20 @@ import Testing
             #expect(count >= 3)
             try await Task.sleep(for: .milliseconds(50))
             #expect(runner.calls.count == count)
+        }
+    }
+
+    /// Stopped halfway it would count as failed, and the one after the work
+    /// would then wait 15 minutes to say how it went.
+    @Test func workThatEndsDuringACheckInLetsItFinish() async throws {
+        try await withFolder(connected: true) { paths in
+            let runner = Runner(takes: .milliseconds(100))
+            let started = ContinuousClock.now
+            try await ConsoleReporting(paths: paths, runner: runner, every: .milliseconds(1)).during {
+                for _ in 0..<1000 where runner.calls.isEmpty { try await Task.sleep(for: .milliseconds(1)) }
+            }
+            #expect(runner.calls.count == 1 && runner.stopped == 0)
+            #expect(ContinuousClock.now - started >= .milliseconds(100))
         }
     }
 

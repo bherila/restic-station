@@ -41,6 +41,8 @@ struct ConsoleReport: Encodable, Equatable {
     /// What the console refuses more of.
     static let mostSets = 200, mostDestinations = 50
     static let runsPerReport = 100
+    /// Of the 1,000,000 bytes it takes. The runs need at most 100,000.
+    static let mostBytesOfSets = 800_000
     /// Twice the hourly check-in, so one that is a little late isn't missed.
     static let nextContactInSeconds = 7200
 
@@ -143,20 +145,28 @@ extension ConsoleReport {
         platform = computer.platform
         version = computer.version
         needsAttention = status.needsAttention
-        sets = status.sets?.prefix(Self.mostSets).map { set in
-            Set(
-                id: set.id, name: ConsoleText.name(set.name), schedule: set.schedule,
-                needsAttention: set.needsAttention, running: set.running,
-                // A set that never ran is due "in the distant past".
-                nextDue: set.nextDue.flatMap { ConsoleText.sendable($0) ? ConsoleText.time($0) : nil },
-                destinations: set.destinations.prefix(Self.mostDestinations).map {
-                    Destination(id: $0.id, label: ConsoleText.name($0.label), primary: $0.primary, reachable: $0.reachable)
-                }
-            )
-        }
+        // Only a very large configuration is too much. Then names are cut
+        // shorter, and at last some destinations are left out.
+        let sizes = [(200, Self.mostDestinations), (40, Self.mostDestinations), (40, 10)]
+        let candidates = sizes.lazy.map { Self.sets(status.sets, nameLength: $0, destinations: $1) }
+        sets = candidates.first { ((try? JSONEncoder().encode($0))?.count ?? 0) <= Self.mostBytesOfSets } ?? candidates.last ?? nil
         // A corrected run is there twice. The later one counts.
         let last = Dictionary(runs.enumerated().map { ($1.runId, $0) }, uniquingKeysWith: max)
         self.runs = runs.enumerated().filter { last[$1.runId] == $0 }.compactMap { Run($1) }
+    }
+
+    private static func sets(_ sets: [ConsoleStatus.Set]?, nameLength: Int, destinations: Int) -> [Set]? {
+        sets?.prefix(mostSets).map { set in
+            Set(
+                id: set.id, name: ConsoleText.name(set.name, most: nameLength), schedule: set.schedule,
+                needsAttention: set.needsAttention, running: set.running,
+                // A set that never ran is due "in the distant past".
+                nextDue: set.nextDue.flatMap { ConsoleText.sendable($0) ? ConsoleText.time($0) : nil },
+                destinations: set.destinations.prefix(destinations).map {
+                    Destination(id: $0.id, label: ConsoleText.name($0.label, most: nameLength), primary: $0.primary, reachable: $0.reachable)
+                }
+            )
+        }
     }
 }
 
@@ -230,9 +240,9 @@ enum ConsoleProblem: String, CaseIterable {
 enum ConsoleText {
     /// The console refuses blank and very long names. Counted in Unicode
     /// scalars, as it does.
-    static func name(_ text: String) -> String {
+    static func name(_ text: String, most: Int = 200) -> String {
         var scalars = String.UnicodeScalarView()
-        scalars.append(contentsOf: text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(200))
+        scalars.append(contentsOf: text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(most))
         let name = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
         return name.isEmpty ? "Unnamed" : name
     }

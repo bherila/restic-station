@@ -18,6 +18,7 @@ public struct ConsoleAgent: Sendable {
 
     let file: URL
     let runner: any ProcessRunning
+    var retryAfter: Duration = .seconds(1)
 
     public init() {
         self.init(
@@ -58,7 +59,12 @@ public struct ConsoleAgent: Sendable {
         try Self.propertyList(minute: minute).write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
         _ = try await launchctl("bootout", target) // one from before, if any
-        let result = try await launchctl("bootstrap", domain, file.path)
+        var result = try await launchctl("bootstrap", domain, file.path)
+        // `bootout` can return before a check-in that was running has ended.
+        for _ in 0..<3 where result.exitCode != 0 {
+            try await Task.sleep(for: retryAfter)
+            result = try await launchctl("bootstrap", domain, file.path)
+        }
         guard result.exitCode == 0 else {
             throw CalendarAgentError.failed("launchctl bootstrap failed (\(result.exitCode)). Check Login Items in System Settings.")
         }

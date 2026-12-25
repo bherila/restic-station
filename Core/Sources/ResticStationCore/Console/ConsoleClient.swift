@@ -57,10 +57,12 @@ public struct ConsoleClient: Sendable {
             // With the time limit, also a limit on how much a console can make us read.
             "--limit-rate", "500K", "--write-out", "\\n%{http_code}",
         ]
+        // Without TLS a proxy would see the key. This is this computer only.
+        let direct = address.hasPrefix("http://") ? ["--noproxy", "*"] : []
         let result: ProcessResult
         do {
             result = try await runner.run(
-                argv, env: nil, stdin: Data(input.utf8), currentDirectory: nil,
+                argv + direct, env: nil, stdin: Data(input.utf8), currentDirectory: nil,
                 onStdoutLine: nil, onStderrLine: nil, timeout: Self.timeout + 5
             )
         } catch let error as ProcessRunnerError {

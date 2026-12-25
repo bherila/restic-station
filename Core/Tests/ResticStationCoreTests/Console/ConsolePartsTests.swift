@@ -37,6 +37,40 @@ import Testing
         #expect(String(decoding: result.stdout, as: UTF8.self) == value)
     }
 
+    /// Without TLS, a proxy would see the key.
+    @Test(arguments: [("http://localhost:8000", true), ("https://console.example.com", false)])
+    func aProxyIsOnlyUsedWithTLS(_ address: String, _ direct: Bool) async throws {
+        let console = FakeConsole()
+        _ = try? await ConsoleClient(runner: console, curl: "/usr/bin/curl").send("GET", "/connection", address: address, key: "rsc_x")
+        let argv = try #require(console.requests.first).argv
+        #expect((argv.suffix(2) == ["--noproxy", "*"]) == direct)
+    }
+
+    /// The console refuses more than 1,000,000 bytes, and with them all runs.
+    @Test(arguments: [(1, 1, 200, 1), (30, 50, 40, 50), (200, 50, 40, 10)])
+    func aReportAlwaysFits(_ sets: Int, _ destinations: Int, _ nameLength: Int, _ kept: Int) throws {
+        let label = String(repeating: "😀", count: 300)
+        let status = ConsoleStatus(needsAttention: false, sets: (0..<sets).map { _ in
+            .init(
+                id: UUID(), name: label, schedule: .daily(hour: 1, minute: 2), needsAttention: true, running: false, nextDue: Date(),
+                destinations: (0..<destinations).map { _ in .init(id: UUID(), label: label, primary: false, reachable: false) }
+            )
+        })
+        let long = String(repeating: "a", count: 100)
+        let runs = (0..<ConsoleReport.runsPerReport).map { number in
+            RunIndexEntry(
+                runId: String(long.dropLast(3)) + String(100 + number), kind: .backup, setId: UUID(), destId: UUID(), groupId: long,
+                status: .failed, start: Date(), end: Date(), trigger: .scheduled, snapshotId: nil,
+                filesNew: .max, filesChanged: .max, dataAdded: .max, errorSummary: "no space left"
+            )
+        }
+        let report = ConsoleReport(status: status, runs: runs, computer: ConsoleComputer(name: label, version: "1"), now: Date())
+        #expect(report.sets?.count == sets && report.runs.count == 100)
+        #expect(report.sets?.first?.name.unicodeScalars.count == nameLength)
+        #expect(report.sets?.first?.destinations.count == kept)
+        #expect(try JSONEncoder().encode(report).count < 1_000_000)
+    }
+
     @Test func findsCurlOnlyAtAbsolutePaths() {
         #expect(ConsoleClient.findCurl(searchPath: ".:relative") == ConsoleClient.findCurl(searchPath: nil))
     }
@@ -110,6 +144,18 @@ import Testing
         await #expect(throws: CalendarAgentError.self) { try await agent.remove() }
         #expect(try Data(contentsOf: file) == Data("mine".utf8))
         #expect(launchctl.calls.isEmpty)
+    }
+
+    /// The old job can take a moment to end.
+    @Test func startingTheHourlyJobIsTriedAgain() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let launchctl = Launchctl()
+        launchctl.bootstrap = 5
+        var agent = ConsoleAgent(file: file, runner: launchctl)
+        agent.retryAfter = .zero
+        await #expect(throws: CalendarAgentError.self) { try await agent.install(minute: 1) }
+        #expect(launchctl.calls.filter { $0.first == "bootstrap" }.count == 4)
     }
     #endif
 }
