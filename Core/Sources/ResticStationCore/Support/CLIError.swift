@@ -528,7 +528,9 @@ extension CLIFailure {
                 code: .operationNotAllowed,
                 message: CLIFailure.bounded(
                     "Nothing was purged: \"\(label)\" holds \(count) snapshot(s), but RESTIC_HOST in its environment "
-                        + "hides all of them. Correct or remove it, then run purge preview again."
+                        + "hides all of them. If this computer has no snapshots there yet, run a backup first. "
+                        + "Otherwise check the host name. Removing RESTIC_HOST can include other computers' "
+                        + "snapshots in the purge. Run purge preview again."
                 ),
                 details: CLIErrorDetails(setId: setId, destinationId: destinationId)
             )

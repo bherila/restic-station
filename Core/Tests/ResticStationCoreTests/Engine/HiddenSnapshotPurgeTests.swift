@@ -234,6 +234,9 @@ struct HiddenSnapshotPurgeTests {
             Issue.record("a purge that cannot see the mirror's snapshots must refuse")
         } catch let error as PurgeApplyError {
             #expect(error == .snapshotsHidden(destinationId: mirror.id, label: mirror.label, count: ids.count))
+            let failure = CLIFailure.classifyPurgeOperation(error, setId: env.set.id)
+            #expect(failure.message.contains("run a backup first"))
+            #expect(failure.message.contains("other computers"))
         }
         #expect(env.fake.script.isEmpty)
         #expect(!env.resticArgvs.contains { $0.contains("rewrite") })
