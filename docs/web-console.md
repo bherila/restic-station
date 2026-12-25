@@ -44,11 +44,15 @@ Everything that leaves the computer is a field of `ConsoleReport` in
 - for each finished run: its ids, kind, status, trigger, start, end, number of
   new and changed files, bytes added, and the reason for a problem in one word
   such as `storage_full`
+- whether newer runs are still to come, so the console doesn't take the last
+  ones of a part of the history for the current state
 
 Never sent: file and folder names, repository addresses, exclusions,
 passwords, other secrets, snapshot ids, logs and error text. The one word for
 a problem comes from comparing the error text with known messages
-(`ConsoleProblem`). A text that matches nothing becomes `other`.
+(`ConsoleProblem`). A text that matches nothing becomes `other`. A check that
+ends with "repository contains errors" becomes `repository_errors`: restic
+found damage, or couldn't read a part of the repository, and doesn't say which.
 
 After connecting, the runs already in the history are sent too.
 
