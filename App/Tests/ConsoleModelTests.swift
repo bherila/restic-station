@@ -1,0 +1,177 @@
+import Foundation
+import ResticStationCore
+import Testing
+@testable import Restic_Station
+
+/// Settings → Web console, without a console, keychain or launchd.
+@Suite("Web console pane")
+@MainActor
+struct ConsoleModelTests {
+    private struct Failed: LocalizedError { var errorDescription: String? { "It failed." } }
+
+    private final class World: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _events: [String] = []
+        private var _connection: ConsoleConnection?
+        var events: [String] { lock.withLock { _events } }
+        var connection: ConsoleConnection? {
+            get { lock.withLock { _connection } }
+            set { lock.withLock { _connection = newValue } }
+        }
+        func note(_ event: String) { lock.withLock { _events.append(event) } }
+    }
+
+    private nonisolated static let owner = ConsoleConnection.Owner(name: "Alex Rivera", email: "alex@example.com")
+    private nonisolated static let checkedIn = Date(timeIntervalSince1970: 1_772_362_800)
+    private nonisolated static let connection = ConsoleConnection(
+        address: "https://console.example.com", owner: owner, secretId: UUID(), computer: nil,
+        connectedAt: Date(timeIntervalSince1970: 1_772_359_200)
+    )
+
+    private func actions(_ world: World, hourlyProblem: String? = nil, consoleKnows: Bool = true) -> ConsoleModel.Actions {
+        ConsoleModel.Actions(
+            load: { world.connection },
+            connect: { address, show, agree in
+                world.note("connect \(address)")
+                await show(.init(code: "ABCD-EFGH", enterAt: address + "/computers/add"))
+                try await Task.sleep(for: .milliseconds(20))
+                guard await agree(Self.owner) else { return nil }
+                world.connection = Self.connection
+                return .init(connection: Self.connection, hourlyProblem: hourlyProblem)
+            },
+            disconnect: {
+                world.note("disconnect")
+                world.connection = nil
+                return .init(consoleKnows: consoleKnows, hourlyProblem: hourlyProblem)
+            },
+            checkIn: { world.note("check-in"); world.connection?.lastSuccess = Self.checkedIn }
+        )
+    }
+
+    private func wait(_ model: ConsoleModel, for condition: (ConsoleModel.Step) -> Bool) async throws {
+        for _ in 0..<500 where !condition(model.step) { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(condition(model.step), "still \(model.step)")
+    }
+
+    @Test("connects only after a yes, and checks in then")
+    func connects() async throws {
+        let world = World(), model = ConsoleModel()
+        let work = model.connect(to: "https://console.example.com", actions(world))
+        #expect(model.step == .starting)
+        try await wait(model) { $0 == .waiting(code: "ABCD-EFGH", enterAt: "https://console.example.com/computers/add") }
+        try await wait(model) { $0 == .asking(Self.owner) }
+        #expect(!model.isConnected && world.connection == nil && world.events.count == 1)
+
+        model.reply(true)
+        await work?.value
+        #expect(model.isConnected && model.connection?.owner == Self.owner)
+        #expect(model.step == .idle && model.problem == nil && model.notice == nil)
+        // The first check-in goes on behind the page, which then shows it.
+        for _ in 0..<500 where model.connection?.lastSuccess == nil { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(model.connection?.lastSuccess == Self.checkedIn)
+        #expect(world.events == ["connect https://console.example.com", "check-in"])
+    }
+
+    @Test("a no connects nothing", arguments: [true, false])
+    func no(_ byCancel: Bool) async throws {
+        let world = World(), model = ConsoleModel()
+        let work = model.connect(to: "a", actions(world))
+        try await wait(model) { $0 == .asking(Self.owner) }
+        if byCancel { model.cancel() } else { model.reply(false) }
+        await work?.value
+        #expect(!model.isConnected && model.step == .idle && model.problem == nil)
+        #expect(world.events == ["connect a"])
+    }
+
+    @Test("Cancel while waiting for the code ends it without an error")
+    func cancelWhileWaiting() async throws {
+        let world = World(), model = ConsoleModel()
+        let work = model.connect(to: "a", actions(world))
+        try await wait(model) { if case .waiting = $0 { true } else { false } }
+        model.cancel()
+        await work?.value
+        #expect(!model.isConnected && model.step == .idle && model.problem == nil)
+    }
+
+    @Test("a failure is shown, and the next try clears it")
+    func failure() async throws {
+        let world = World(), model = ConsoleModel()
+        var failing = actions(world)
+        failing.connect = { _, _, _ in throw Failed() }
+        await model.connect(to: "a", failing)?.value
+        #expect(model.problem == "It failed." && model.step == .idle)
+        model.reload(actions(world))
+        #expect(model.problem == "It failed.")
+        model.connect(to: "a", actions(world))
+        #expect(model.problem == nil)
+        model.cancel()
+    }
+
+    @Test("a Mac without the hourly check-in is still connected, and says so")
+    func hourlyCheckInFails() async throws {
+        let world = World(), model = ConsoleModel()
+        let work = model.connect(to: "a", actions(world, hourlyProblem: "It failed."))
+        try await wait(model) { $0 == .asking(Self.owner) }
+        model.reply(true)
+        await work?.value
+        #expect(model.isConnected && model.problem == nil)
+        #expect(model.notice?.contains("hourly check-in couldn’t be set up. It failed.") == true)
+    }
+
+    @Test("logging out removes the connection, and says what went wrong", arguments: [true, false])
+    func logOut(_ consoleKnows: Bool) async throws {
+        let world = World(), model = ConsoleModel()
+        world.connection = Self.connection
+        let actions = actions(world, hourlyProblem: consoleKnows ? nil : "It failed.", consoleKnows: consoleKnows)
+        model.reload(actions)
+        #expect(model.isConnected)
+        await model.logOut(actions)?.value
+        #expect(!model.isConnected && model.step == .idle)
+        #expect(world.events == ["disconnect"])
+        #expect((model.notice == nil) == consoleKnows)
+        #expect(model.notice?.contains("couldn’t be told") != false && model.notice?.contains("couldn’t be removed. It failed.") != false)
+    }
+
+    @Test("a failed logout keeps the connection on the screen")
+    func logOutFails() async throws {
+        let world = World(), model = ConsoleModel()
+        world.connection = Self.connection
+        var actions = actions(world)
+        actions.disconnect = { throw Failed() }
+        model.reload(actions)
+        await model.logOut(actions)?.value
+        #expect(model.isConnected && model.problem == "It failed.")
+        #expect(world.events.isEmpty)
+    }
+
+    @Test("follows what other processes change, but not while connecting")
+    func reload() async throws {
+        let world = World(), model = ConsoleModel()
+        let actions = actions(world)
+        model.reload(actions)
+        #expect(model.connection == nil)
+        var changed = Self.connection
+        changed.problem = .unreachable
+        world.connection = changed
+        model.reload(actions)
+        #expect(model.connection == changed)
+
+        var unreadable = actions
+        unreadable.load = { throw Failed() }
+        model.reload(unreadable)
+        #expect(model.connection == nil && model.problem == "It failed.")
+        model.reload(actions)
+        #expect(model.connection == changed && model.problem == nil)
+    }
+
+    @Test("a second click does nothing")
+    func oneAtATime() async throws {
+        let world = World(), model = ConsoleModel()
+        let work = model.connect(to: "a", actions(world))
+        #expect(model.connect(to: "b", actions(world)) == nil)
+        #expect(model.logOut(actions(world)) == nil)
+        model.cancel()
+        await work?.value
+        #expect(world.events == ["connect a"] || world.events.isEmpty)
+    }
+}

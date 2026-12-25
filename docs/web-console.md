@@ -21,6 +21,9 @@ restic-station-helper disconnect
 there. `connect` then shows that person's name and email address, and connects
 only after a `y`. Input that ends counts as a no. The code lasts 15 minutes.
 
+In the Mac app the same is in Settings → Web console, which also shows whose
+account this Mac reports to and has "Log Out…" for `disconnect`.
+
 Both sides have to agree: the console never learns about a computer from
 someone who only knows a code, and nobody can add a computer to their account
 without a yes at that computer.
@@ -61,7 +64,8 @@ After connecting, the runs already in the history are sent too.
   `RESTIC_STATION_DATA_DIR` is set.
 - **During a long run**, every 15 minutes when something is due, because no
   other tick starts on Linux until it ends. This starts as well when the
-  computer is connected during the run.
+  computer is connected during the run. On a Mac the hourly job does this
+  instead.
 
 `--if-due` sends when there is a run the console doesn't have, or an hour has
 passed. After a failure it waits 15 minutes. Each check-in promises the next

@@ -52,6 +52,11 @@ public struct ConsoleService: Sendable {
     public struct Code: Sendable {
         public let code: String
         public let enterAt: String
+
+        public init(code: String, enterAt: String) {
+            self.code = code
+            self.enterAt = enterAt
+        }
     }
 
     static let codeLifetime: TimeInterval = 15 * 60
@@ -60,7 +65,7 @@ public struct ConsoleService: Sendable {
     /// person here the code, and `agree` shows them who typed it in.
     /// - Returns: nil when they said no.
     public func connect(
-        to address: String, show: @Sendable (Code) -> Void, agree: @Sendable (ConsoleConnection.Owner) async -> Bool
+        to address: String, show: @Sendable (Code) async -> Void, agree: @Sendable (ConsoleConnection.Owner) async -> Bool
     ) async throws -> ConsoleConnection? {
         let address = try ConsoleAddress.normalize(address)
         guard let identity else { throw ConsoleError.noIdentity }
@@ -81,9 +86,17 @@ public struct ConsoleService: Sendable {
         guard start.status == 201 else { throw Self.failure(start) }
         guard let code = try? JSONDecoder().decode(Started.self, from: start.body).data.code,
               code.wholeMatch(of: /[A-Z0-9]{4}-[A-Z0-9]{4}/) != nil else { throw ConsoleError.unexpectedAnswer }
-        show(Code(code: code, enterAt: address + "/computers/add"))
+        await show(Code(code: code, enterAt: address + "/computers/add"))
 
-        let owner = try await waitForOwner(address: address, key: key)
+        let owner: ConsoleConnection.Owner
+        do {
+            owner = try await waitForOwner(address: address, key: key)
+        } catch is CancellationError {
+            // The code must not work any more. In a task that isn't cancelled itself.
+            let client = client
+            _ = await Task { try? await client.send("DELETE", "/connection", address: address, key: key) }.value
+            throw CancellationError()
+        }
         guard await agree(owner) else {
             _ = try? await client.send("DELETE", "/connection", address: address, key: key)
             return nil

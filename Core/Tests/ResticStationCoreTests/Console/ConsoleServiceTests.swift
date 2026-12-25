@@ -141,6 +141,18 @@ import Testing
         #expect(try ConsoleStore(paths: paths).load() == nil)
     }
 
+    /// Cancel in the app. The code must stop working at once.
+    @Test func cancellingTakesTheCodeBack() async throws {
+        let service = ConsoleService(
+            paths: paths, client: ConsoleClient(runner: console, curl: "/usr/bin/curl"), secrets: secrets,
+            computer: ConsoleComputer(name: "nas", version: "1"), identity: "this one", now: { Date() },
+            pause: { _ in throw CancellationError() }
+        )
+        await #expect(throws: CancellationError.self) { try await connect(service) }
+        #expect(console.requests.map(\.what) == ["POST /connection", "DELETE /connection"])
+        #expect(try ConsoleStore(paths: paths).load() == nil)
+    }
+
     /// The console, or the network, drops out while a person types the code.
     @Test func waitingSurvivesAShortFailure() async throws {
         let console = console
