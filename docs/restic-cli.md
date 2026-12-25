@@ -159,7 +159,11 @@ Exit codes: 0 when restic finished (exit 3, some files unreadable, is still 0 wi
 ```
 restic -r <secondaryRepo> copy --from-repo <primaryRepo> [<snapshotID>...]
 ```
-Direction: **`-r` is the DESTINATION, `--from-repo` is the SOURCE.** Env: destination password via `RESTIC_PASSWORD_COMMAND`, source via `RESTIC_FROM_PASSWORD_COMMAND`. With active `purgeExcludes`, scheduled mirroring always supplies the exact resulting snapshot ids from the primary purge's complete launch-generation mapping. A snapshot created after that purge process starts is therefore not copied under stale purge authority. Otherwise no snapshot IDs are given, which means copy all snapshots not yet present, unless that would duplicate some (§Copying after a purge). `copy` has **no `--json`** in 0.18 — output is human text (`copy.txt`):
+Direction: **`-r` is the DESTINATION, `--from-repo` is the SOURCE.** Env: destination password via `RESTIC_PASSWORD_COMMAND`, source via `RESTIC_FROM_PASSWORD_COMMAND`.
+
+When the primary was purged in this run, scheduled mirroring can copy only snapshots from that purge's launch generation, using their resulting ids. This keeps later snapshots out of the copy. Otherwise the whole primary is in scope. In both cases the mirror's host filter and the snapshots it already holds determine which ids, if any, to supply (see §Copying after a purge).
+
+`copy` has **no `--json`** in 0.18 — output is human text (`copy.txt`):
 ```
 snapshot e9ffc5cb of [/Users/user/example/src] at 2026-07-26 16:57:04…
   copy started, this may take a while...
@@ -169,8 +173,8 @@ snapshot a231ccb7 saved
 A fully-caught-up copy prints nothing (`copy-noop.txt` is empty) and exits 0. Parse nothing — record the raw log; success = exit 0. Count copied snapshots by counting `snapshot .* saved` lines if wanted for stats.
 
 Before a bounded copy, Restic Station pins one executable, resolves every
-terminal purge-output prefix against `snapshots --json`, and supplies the
-resulting full snapshot ids as operands. An absent or ambiguous resolution,
+terminal purge-output prefix against `snapshots --json`, and selects operands
+from the resulting full snapshot ids. An absent or ambiguous resolution,
 executable replacement, malformed reply, or failed query fails closed. Exit 0
 then proves only that those exact operands arrived: another host can still add
 a primary snapshot at any later instant, and the CLI exposes no transaction
@@ -224,7 +228,7 @@ restic -r <secondaryRepo> snapshots --json --no-lock
 | Something it would duplicate | `copy … <id>...` with only the requested snapshots the mirror lacks |
 | The same, and it lacks nothing | `copy … <id>` with one snapshot restic will skip, because no id means all |
 | Anything, but `RESTIC_HOST` excludes some of the requested ids | `copy … <id>...` without those |
-| Anything, but `RESTIC_HOST` excludes all of them | no copy; the run is recorded as failed and says to check the variable |
+| The mirror's `RESTIC_HOST` excludes every requested id, or every snapshot in a nonempty primary listing for a plain copy | the copy fails before launch with advice to check the variable. The mirror keeps its previous `lastSyncedAt` and skips retention |
 | Something it would duplicate, it lacks nothing, and restic would skip none | no copy; the run is recorded as failed and the next backup, which is new to the mirror, copies normally |
 
 - A copy that names ids runs without `RESTIC_HOST`, and Restic Station applies that filter to the ids itself, including the ids a purge of the primary bounded the copy to (#242). 0.20 refuses to combine the two (exit 1, nothing copied). Before 0.20 the filter does not limit the ids, but it hides other machines' snapshots on the mirror from `copy`, which then copies them again. The reads run without it too.

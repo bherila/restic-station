@@ -205,8 +205,7 @@ enum MirrorCopySelection: Equatable, Sendable {
     /// The mirror holds everything, and `copy` would recognise none of it,
     /// so there is no id that could be named without duplicating it.
     case nothingToName
-    /// Ids were requested, and `host` lets the mirror take none of them. Not
-    /// a copy without ids: that one takes snapshots nobody requested.
+    /// The mirror's host filter excludes every snapshot in scope.
     case noneFromHost
 
     /// - Parameters:
@@ -215,6 +214,13 @@ enum MirrorCopySelection: Equatable, Sendable {
     ///     copy that names ids has to run without it.
     init(requested: [String], host: String?, primary: [SnapshotRecord], mirror: [SnapshotRecord]) {
         let candidates = Self.candidates(requested: requested, host: host, primary: primary)
+        // A plain copy exits successfully even when the mirror's host
+        // matches nothing. An empty primary listing alone cannot show
+        // that the filter excluded anything.
+        if requested.isEmpty, host != nil, !primary.isEmpty, candidates.isEmpty {
+            self = .noneFromHost
+            return
+        }
         // Requested, but no longer listed: still named, so that restic
         // answers for them as it always did.
         let listed = Set(primary.map(\.id))
