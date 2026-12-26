@@ -85,6 +85,9 @@ service or crontab is needed. Enable from the installed app and check Login
 Items & Extensions if macOS asks. Never reset other apps’ registrations.
 Use Settings → General → Setup assistant to revisit both permission steps.
 Check the helper independently from the app after each install or replacement.
+If the earlier agent occupies the saved calendar’s label, follow
+[Recover Calendar](scheduling.md#when-the-older-registration-blocks-the-calendar).
+The new probe confirms launch separately from the Full Disk Access verdict.
 
 ## Troubleshooting (from T11/T18/T28 implementation evidence)
 

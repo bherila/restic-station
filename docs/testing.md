@@ -277,6 +277,15 @@ host or suitable self-hosted runner.
 The checklist is a release gate, not a statement that a similarly named build
 was tested earlier.
 
+**Legacy conflict** (isolated Mac account with synthetic data): start with
+the embedded ServiceManagement registration loaded and a managed calendar on
+disk. In Schedules, cancel Recover Calendar and verify no change. Confirm it,
+allow for immediate catch-up, and verify a single job from the calendar plist
+with the expected times, a new launchd-context probe and a successful due
+backup. Log out and back in, verify the calendar still owns the label and
+check the next scheduled run. `CalendarRecoveryTests` simulates both logins,
+lock contention, foreign jobs, edits and failures at the handoff.
+
 **Calendar agent** (app copied to /Applications): enable in setup or migrate a legacy registration → status Calendar loaded (or approval flow via System Settings) → `launchctl print gui/$UID/net.herila.ResticStation.helper` shows agent without `job state = spawn failed` and `restic-station-helper status --json` reports `scheduler.kind == "launchd-agent"`, `healthy == true` → verify two daily times have no StartInterval → change a time to the next minute → tick ran (state files touched) → quit app → tick still runs → unregister → agent gone and CLI scheduler health becomes `false`/`agentNotLoaded`.
 **Stall detection**: start a backup against disposable data, wait for `heartbeatUptime` to appear in its current-run file, `kill -STOP <metadata pid>`, and confirm the app and `status --json` change from running/live to warning/stalled after five minutes of awake time; `kill -CONT`, then terminate or let the run finish. Confirm sleep time did not consume the threshold.
 **FDA**: revoke in System Settings → both badges show denied → app probe correct; grant to app → app badge granted; Re-check → agent badge granted (if not: fallback path per keychain-and-fda.md verifies).
