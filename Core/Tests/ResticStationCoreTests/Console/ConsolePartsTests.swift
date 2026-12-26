@@ -47,7 +47,7 @@ import Testing
     }
 
     /// The console refuses more than 1,000,000 bytes, and with them all runs.
-    @Test(arguments: [(1, 1, 200, 1), (30, 50, 40, 50), (200, 50, 40, 10)])
+    @Test(arguments: [(1, 1, 200, 1), (30, 50, 40, 50), (200, 50, 40, 10), (201, 1, 200, 1), (1, 51, 200, 50)])
     func aReportAlwaysFits(_ sets: Int, _ destinations: Int, _ nameLength: Int, _ kept: Int) throws {
         let label = String(repeating: "😀", count: 300)
         let status = ConsoleStatus(needsAttention: false, sets: (0..<sets).map { _ in
@@ -65,10 +65,13 @@ import Testing
             )
         }
         let report = ConsoleReport(status: status, runs: runs, moreRuns: false, computer: ConsoleComputer(name: label, version: "1"), now: Date())
-        #expect(report.sets?.count == sets && report.runs.count == 100)
+        #expect(report.sets?.count == min(sets, 200) && report.runs.count == 100)
         #expect(report.sets?.first?.name.unicodeScalars.count == nameLength)
         #expect(report.sets?.first?.destinations.count == kept)
-        #expect(try JSONEncoder().encode(report).count < 1_000_000)
+        let bytes = try JSONEncoder().encode(report)
+        #expect(bytes.count < 1_000_000)
+        let fields = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        #expect(fields["partialConfiguration"] as? Bool == (sets > 200 || destinations > kept))
     }
 
     @Test func findsCurlOnlyAtAbsolutePaths() {
@@ -119,12 +122,46 @@ import Testing
     final class Launchctl: ProcessRunning, @unchecked Sendable {
         var calls: [[String]] = []
         var bootstrap: Int32 = 0
+        var loaded: String?
+        var executable = true
+        var compatible = true
+        var disabled = false
+        var removal: Int32 = 0
+        var missingAfterBootstrap = false
+        func job(_ path: String, helper: String = CalendarAgent.helper, command: String = "check-in") -> String {
+            """
+            gui/501/label = {
+                path = \(path)
+                program = \(helper)
+                arguments = {
+                    \(helper)
+                    \(command)
+                }
+            }
+            """
+        }
         func run(
             _ argv: [String], env: [String: String]?, stdin: Data?, currentDirectory: String?,
             onStdoutLine: (@Sendable (String) -> Void)?, onStderrLine: (@Sendable (String) -> Void)?, timeout: TimeInterval?
         ) async throws -> ProcessResult {
             calls.append(Array(argv.dropFirst()))
-            return ProcessResult(exitCode: argv.contains("bootstrap") ? bootstrap : 3, stdout: Data(), stderr: Data())
+            func answer(_ code: Int32 = 0, _ text: String = "") -> ProcessResult {
+                ProcessResult(exitCode: code, stdout: Data(text.utf8), stderr: Data())
+            }
+            switch argv[1] {
+            case "check-in":
+                guard executable else { throw CocoaError(.fileNoSuchFile) }
+                return answer(0, compatible ? "USAGE: restic-station-helper check-in" : "USAGE: restic-station-helper")
+            case "print": return answer(loaded == nil ? 113 : 0, loaded ?? "")
+            case "print-disabled": return answer(0, disabled ? "\"\(ConsoleAgent.label)\" => disabled" : "")
+            case "bootstrap":
+                if bootstrap == 0 && !missingAfterBootstrap { loaded = job(argv.last!) }
+                return answer(bootstrap)
+            case "bootout":
+                if removal == 0 { loaded = nil }
+                return answer(removal)
+            default: return answer(1)
+            }
         }
     }
 
@@ -138,11 +175,13 @@ import Testing
         let job = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
         #expect(job["StartCalendarInterval"] as? [String: Int] == ["Minute": 17])
         #expect(job["ProgramArguments"] as? [String] == [CalendarAgent.helper, "check-in"])
-        #expect(launchctl.calls.map { $0.first } == ["bootout", "bootstrap"])
+        #expect(launchctl.calls.map { $0.first }.contains("bootstrap"))
+        #expect(!launchctl.calls.map { $0.first }.contains("bootout"))
+        #expect(launchctl.calls.contains(["check-in", "--help"]))
 
         try await agent.remove()
         #expect(!FileManager.default.fileExists(atPath: file.path))
-        #expect(launchctl.calls.last?.first == "bootout")
+        #expect(launchctl.calls.map { $0.first }.contains("bootout"))
     }
 
     @Test func aForeignFileIsLeftAlone() async throws {
@@ -154,6 +193,69 @@ import Testing
         await #expect(throws: CalendarAgentError.self) { try await agent.remove() }
         #expect(try Data(contentsOf: file) == Data("mine".utf8))
         #expect(launchctl.calls.isEmpty)
+    }
+
+    @Test(arguments: ["wrong path", "wrong helper", "wrong command", "extra argument", "custom data"])
+    func aLoadedJobNeedsMoreThanTheLabel(_ fault: String) async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let runner = Launchctl(), agent = ConsoleAgent(file: file, runner: runner)
+        let saved = try ConsoleAgent.propertyList(minute: 7)
+        try saved.write(to: file)
+        runner.loaded = runner.job(fault == "wrong path" ? "/other.plist" : file.path,
+                                   helper: fault == "wrong helper" ? "/other" : CalendarAgent.helper,
+                                   command: fault == "wrong command" ? "tick" : fault == "extra argument" ? "check-in\nother" : "check-in")
+        if fault == "custom data" { runner.loaded?.append("\nRESTIC_STATION_DATA_DIR => /other") }
+        await #expect(throws: CalendarAgentError.self) { try await agent.remove() }
+        await #expect(throws: CalendarAgentError.self) { try await agent.install(minute: 12) }
+        #expect(!runner.calls.contains { ["bootout", "bootstrap"].contains($0.first ?? "") })
+        #expect(try Data(contentsOf: file) == saved)
+    }
+
+    @Test(arguments: ["missing", "incompatible", "disabled", "not loaded"])
+    func installationNeedsTheInstalledCommandAndAWorkingJob(_ fault: String) async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let runner = Launchctl(), agent = ConsoleAgent(file: file, runner: runner)
+        runner.executable = fault != "missing"
+        runner.compatible = fault != "incompatible"
+        runner.disabled = fault == "disabled"
+        runner.missingAfterBootstrap = fault == "not loaded"
+        await #expect(throws: CalendarAgentError.self) { try await agent.install(minute: 1) }
+        if fault != "not loaded" { #expect(!FileManager.default.fileExists(atPath: file.path)) }
+    }
+
+    @Test func theAgentDirectoryCannotBeRedirected() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let agents = root.appendingPathComponent("LaunchAgents")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: agents, withDestinationURL: root)
+        let runner = Launchctl(), agent = ConsoleAgent(file: agents.appendingPathComponent("agent.plist"), runner: runner)
+        await #expect(throws: CalendarAgentError.self) { try await agent.install(minute: 5) }
+        await #expect(throws: CalendarAgentError.self) { try await agent.remove() }
+        #expect(runner.calls.isEmpty)
+    }
+
+    @Test func repairAndRemovalSurviveAnInterruptedChange() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let runner = Launchctl(), agent = ConsoleAgent(file: file, runner: runner)
+        #expect(!ConsoleAgent.isForThisData(AppPaths(root: file)))
+        try await agent.install(minute: 5)
+        runner.disabled = true
+        await #expect(throws: CalendarAgentError.self) { try await agent.verify() }
+        runner.disabled = false
+        runner.loaded = nil
+        await #expect(throws: CalendarAgentError.self) { try await agent.verify() }
+        try await agent.install(minute: 8)
+        #expect(try Data(contentsOf: file) == ConsoleAgent.propertyList(minute: 5))
+        runner.removal = 5
+        await #expect(throws: CalendarAgentError.self) { try await agent.remove() }
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        runner.removal = 0
+        try await agent.remove()
+        #expect(runner.loaded == nil)
     }
 
     /// The old job can take a moment to end.

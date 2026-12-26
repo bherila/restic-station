@@ -160,6 +160,7 @@ import Testing
         #expect(table["retention apply"]?.safetyClass == .destructive)
         #expect(table["status"]?.safetyClass == .readOnly)
         #expect(table["probe-repo"]?.safetyClass == .localStateWrite)
+        #expect(table["check-in"]?.safetyClass == .configurationWrite)
         #expect(table["secret rm"]?.safetyClass == .configurationWrite)
         #expect(table["restore"]?.safetyClass == .repositoryWrite)
         #expect(table["run-set"]?.safetyClass == .destructive)

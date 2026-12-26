@@ -11,6 +11,7 @@ struct ConsoleReport: Encodable, Equatable {
         let schedule: Schedule
         let needsAttention: Bool
         let running: Bool
+        let firstBackupOverdue: Bool
         let nextDue: String?
         let destinations: [Destination]
     }
@@ -59,9 +60,10 @@ struct ConsoleReport: Encodable, Equatable {
     /// There are newer runs than these, which come next. Until then the last
     /// ones here say nothing about now.
     let moreRuns: Bool
+    let partialConfiguration: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case sentAt, nextContactInSeconds, name, platform, version, needsAttention, sets, runs, moreRuns
+        case sentAt, nextContactInSeconds, name, platform, version, needsAttention, sets, runs, moreRuns, partialConfiguration
     }
 
     func encode(to encoder: Encoder) throws {
@@ -75,6 +77,7 @@ struct ConsoleReport: Encodable, Equatable {
         try container.encode(sets, forKey: .sets) // null, not left out
         try container.encode(runs, forKey: .runs)
         try container.encode(moreRuns, forKey: .moreRuns)
+        try container.encodeIfPresent(partialConfiguration, forKey: .partialConfiguration)
     }
 }
 
@@ -84,10 +87,11 @@ public struct ConsoleStatus: Sendable {
     public struct Set: Sendable {
         let id: UUID, name: String, schedule: Schedule, needsAttention: Bool, running: Bool, nextDue: Date?
         let destinations: [Destination]
+        let firstBackupOverdue: Bool
 
         public init(
             id: UUID, name: String, schedule: Schedule, needsAttention: Bool, running: Bool, nextDue: Date?,
-            destinations: [Destination]
+            destinations: [Destination], firstBackupOverdue: Bool = false
         ) {
             self.id = id
             self.name = name
@@ -96,6 +100,7 @@ public struct ConsoleStatus: Sendable {
             self.running = running
             self.nextDue = nextDue
             self.destinations = destinations
+            self.firstBackupOverdue = firstBackupOverdue
         }
     }
 
@@ -154,6 +159,15 @@ extension ConsoleReport {
         let sizes = [(200, Self.mostDestinations), (40, Self.mostDestinations), (40, 10)]
         let candidates = sizes.lazy.map { Self.sets(status.sets, nameLength: $0, destinations: $1) }
         sets = candidates.first { ((try? JSONEncoder().encode($0))?.count ?? 0) <= Self.mostBytesOfSets } ?? candidates.last ?? nil
+        // Shortening a name never drops a destination. Compare the final
+        // selection, which also accounts for the byte limit on a report.
+        if let all = status.sets, let kept = sets {
+            partialConfiguration = all.count != kept.count || zip(all, kept).contains {
+                $0.destinations.count != $1.destinations.count
+            }
+        } else {
+            partialConfiguration = nil
+        }
         // A corrected run is there twice. The later one counts.
         let last = Dictionary(runs.enumerated().map { ($1.runId, $0) }, uniquingKeysWith: max)
         self.moreRuns = moreRuns
@@ -165,6 +179,7 @@ extension ConsoleReport {
             Set(
                 id: set.id, name: ConsoleText.name(set.name, most: nameLength), schedule: set.schedule,
                 needsAttention: set.needsAttention, running: set.running,
+                firstBackupOverdue: set.firstBackupOverdue,
                 // A set that never ran is due "in the distant past".
                 nextDue: set.nextDue.flatMap { ConsoleText.sendable($0) ? ConsoleText.time($0) : nil },
                 destinations: set.destinations.prefix(destinations).map {

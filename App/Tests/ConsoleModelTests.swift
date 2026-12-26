@@ -44,7 +44,9 @@ struct ConsoleModelTests {
                 world.connection = nil
                 return .init(told: told, hourlyProblem: hourlyProblem)
             },
-            checkIn: { world.note("check-in"); world.connection?.lastSuccess = Self.checkedIn }
+            checkIn: { world.note("check-in"); world.connection?.lastSuccess = Date(); return true },
+            inspect: { hourlyProblem },
+            repair: { _ in world.note("repair"); return hourlyProblem }
         )
     }
 
@@ -68,7 +70,7 @@ struct ConsoleModelTests {
         #expect(model.step == .idle && model.problem == nil && model.notice == nil)
         // The first check-in goes on behind the page, which then shows it.
         for _ in 0..<500 where model.connection?.lastSuccess == nil { try await Task.sleep(for: .milliseconds(2)) }
-        #expect(model.connection?.lastSuccess == Self.checkedIn)
+        #expect(model.reporting)
         #expect(world.events == ["connect https://console.example.com", "check-in"])
     }
 
@@ -172,7 +174,75 @@ struct ConsoleModelTests {
         model.reply(true)
         await work?.value
         #expect(model.isConnected && model.problem == nil)
-        #expect(model.notice?.contains("hourly check-in couldn’t be set up. It failed.") == true)
+        #expect(model.hourlyProblem == "It failed.")
+        for _ in 0..<500 where model.connection?.lastSuccess == nil { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(model.connection?.lastSuccess != nil && !model.reporting)
+        let reopened = ConsoleModel()
+        let failed = actions(world, hourlyProblem: "Disabled")
+        reopened.reload(failed)
+        await reopened.inspect(failed)
+        #expect(!reopened.reporting && reopened.hourlyProblem == "Disabled")
+        await reopened.retry(actions(world))?.value
+        #expect(reopened.reporting && reopened.hourlyProblem == nil)
+        #expect(world.events.suffix(2) == ["repair", "check-in"])
+    }
+
+    @Test("a first check-in that never started leaves a warning and can be retried")
+    func failedLaunch() async throws {
+        let world = World(), model = ConsoleModel()
+        var failed = actions(world)
+        failed.checkIn = { false }
+        let work = model.connect(to: "a", failed)
+        try await wait(model) { $0 == .asking(Self.owner) }
+        model.reply(true)
+        await work?.value
+        for _ in 0..<500 where !model.helperFailed { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(!model.reporting && model.helperFailed)
+        let retry = model.retry(actions(world))
+        #expect(model.retry(actions(world)) == nil)
+        await retry?.value
+        #expect(model.reporting && !model.helperFailed)
+    }
+
+    @Test("an inspection from before a repair cannot put back a warning")
+    func inspectionDuringRepair() async {
+        let world = World(), model = ConsoleModel()
+        world.connection = Self.connection
+        let (began, begin) = AsyncStream.makeStream(of: Void.self)
+        let (finished, finish) = AsyncStream.makeStream(of: Void.self)
+        var stale = actions(world)
+        stale.inspect = {
+            begin.finish()
+            for await _ in finished {}
+            return "Before repair"
+        }
+        model.reload(stale)
+        let checking = Task { await model.inspect(stale) }
+        for await _ in began {}
+        await model.retry(actions(world))?.value
+        finish.finish()
+        await checking.value
+        #expect(model.reporting && model.hourlyProblem == nil)
+    }
+
+    @Test("a stale, missing or failed check-in is never healthy")
+    func failedContact() async {
+        let world = World(), model = ConsoleModel()
+        var actions = actions(world)
+        world.connection = Self.connection
+        model.reload(actions, now: Self.checkedIn)
+        #expect(!model.reporting)
+        world.connection?.lastSuccess = Self.checkedIn
+        model.reload(actions, now: Self.checkedIn + 7199)
+        #expect(model.reporting && !model.overdue)
+        model.reload(actions, now: Self.checkedIn + 7200)
+        #expect(!model.reporting && model.overdue)
+        world.connection?.lastSuccess = Date()
+        actions.checkIn = { false }
+        await model.retry(actions)?.value
+        #expect(!model.reporting && model.helperFailed)
+        await model.retry(self.actions(world))?.value
+        #expect(model.reporting && !model.helperFailed)
     }
 
     @Test("logging out removes the connection, and says what went wrong")

@@ -61,7 +61,8 @@ import Testing
 
     static let status = ConsoleStatus(needsAttention: false, sets: [.init(
         id: setId, name: "Documents", schedule: .daily(hour: 2, minute: 30), needsAttention: false, running: false,
-        nextDue: .distantPast, destinations: [.init(id: destId, label: "Office", primary: true, reachable: nil)]
+        nextDue: .distantPast, destinations: [.init(id: destId, label: "Office", primary: true, reachable: nil)],
+        firstBackupOverdue: true
     )])
 
     func checkIn(ifDue: Bool = false, _ service: ConsoleService? = nil) async throws -> ConsoleService.CheckIn {
@@ -249,8 +250,9 @@ import Testing
 
         let request = try #require(console.checkIns.first)
         #expect(Set(request.body.keys) == [
-            "sentAt", "nextContactInSeconds", "name", "platform", "version", "needsAttention", "sets", "runs", "moreRuns",
+            "sentAt", "nextContactInSeconds", "name", "platform", "version", "needsAttention", "sets", "runs", "moreRuns", "partialConfiguration",
         ])
+        #expect(request.body["partialConfiguration"] as? Bool == false)
         let run = try #require((request.body["runs"] as? [[String: Any]])?.first)
         #expect(Set(run.keys) == [
             "id", "groupId", "kind", "setId", "destinationId", "status", "trigger", "startedAt", "endedAt",
@@ -259,7 +261,8 @@ import Testing
         #expect(run["problem"] as? String == "storage_full")
         #expect(run["startedAt"] as? String == "2026-02-28T17:33:20Z")
         let set = try #require((request.body["sets"] as? [[String: Any]])?.first)
-        #expect(Set(set.keys) == ["id", "name", "schedule", "needsAttention", "running", "destinations"])
+        #expect(Set(set.keys) == ["id", "name", "schedule", "needsAttention", "running", "destinations", "firstBackupOverdue"])
+        #expect(set["firstBackupOverdue"] as? Bool == true)
         #expect((set["schedule"] as? [String: Any])?["kind"] as? String == "daily")
         for secret in ["Taxes", "alex", "abcdef12", "no space"] { #expect(!request.input.contains(secret)) }
     }
@@ -362,6 +365,7 @@ import Testing
         let body = try #require(console.checkIns.first?.body)
         #expect(body["needsAttention"] as? Bool == true)
         #expect(body["sets"] is NSNull)
+        #expect(body["partialConfiguration"] == nil)
     }
 
     // MARK: - When
@@ -449,10 +453,13 @@ import Testing
         try await connect()
         console.keys = []
         #expect(try await checkIn() == .ended)
+        #expect(heard.hourly == [true, false])
         let count = console.requests.count
         #expect(try await checkIn() == .ended)
         #expect(try await checkIn(ifDue: true) == .ended)
         #expect(console.requests.count == count)
+        #expect(heard.hourly == [true, false, false, false])
+        #expect(heard.hourlyWithoutLock == 0)
     }
 
     /// Two computers with one key would overwrite each other's status, and
@@ -519,9 +526,23 @@ import Testing
         #expect(try await checkIn(service(curl: nil)) == .failed(.curlMissing))
     }
 
+    @Test func repairChecksCurrentConnectionUnderTheConsoleLock() async throws {
+        let first = try #require(try await connect())
+        try await service().repairHourly(for: first.secretId)
+        #expect(heard.hourly == [true, true])
+        console.keys = []
+        _ = try await checkIn()
+        await #expect(throws: ConsoleError.notConnected) { try await service().repairHourly(for: first.secretId) }
+        try await connect()
+        await #expect(throws: ConsoleError.notConnected) { try await service().repairHourly(for: first.secretId) }
+        #expect(heard.hourly == [true, true, false, true])
+        #expect(heard.hourlyWithoutLock == 0)
+    }
+
     @Test func nothingHappensWithoutAConnection() async throws {
         #expect(try await checkIn() == .notConnected)
         #expect(console.requests.isEmpty && heard.statusAsked == 0)
+        #expect(heard.hourly == [false])
     }
 
     @Test(arguments: [("{", false), (#"{"version":1}"#, false), (#"{"version":2,"new":true}"#, true)])

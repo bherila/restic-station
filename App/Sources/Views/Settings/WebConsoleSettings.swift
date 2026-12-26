@@ -28,6 +28,8 @@ struct WebConsoleSettings: View {
                 progress("Connecting…")
             case .connecting:
                 progress("One moment…")
+            case .repairing:
+                progress("Checking hourly reporting…")
             case .loggingOut:
                 progress("Logging out…")
             case .waiting(let code, let enterAt):
@@ -41,6 +43,12 @@ struct WebConsoleSettings: View {
             while !Task.isCancelled {
                 console.reload(model.consoleActions)
                 try? await Task.sleep(for: .seconds(5))
+            }
+        }
+        .task(id: console.connection?.secretId) {
+            while console.isConnected && !Task.isCancelled {
+                await console.inspect(model.consoleActions)
+                try? await Task.sleep(for: .seconds(30))
             }
         }
         .onDisappear { if console.step == .idle { console.clearMessages() } }
@@ -59,8 +67,8 @@ struct WebConsoleSettings: View {
         Section {
             StatusRow(
                 title: connection.owner.name,
-                tone: problem == nil ? .ok : .warning,
-                badgeLabel: problem == nil ? "Connected" : "Not reporting",
+                tone: console.reporting ? .ok : .warning,
+                badgeLabel: console.reporting ? "Connected" : "Check reporting",
                 detail: connection.owner.email
             )
             LabeledContent("Console") {
@@ -81,6 +89,16 @@ struct WebConsoleSettings: View {
                     Text("None yet")
                 }
             }
+            if let issue = console.hourlyProblem {
+                Text("Hourly check-in needs attention. \(issue)").font(.callout)
+            }
+            if console.overdue {
+                Text("No recent check-in. The console expects contact within two hours. Email alerts can wait longer.")
+                    .font(.callout)
+            }
+            if console.helperFailed && problem == nil {
+                Text("The helper couldn’t check in. Check the installed app and try again.").font(.callout)
+            }
             if let problem {
                 Text(problem == .copied
                     ? "This data folder was copied from another computer. Log out, then connect again to report this Mac as a computer of its own."
@@ -88,11 +106,17 @@ struct WebConsoleSettings: View {
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Button(console.hourlyProblem == nil ? "Check In Now" : "Repair and Check In") {
+                console.retry(model.consoleActions)
+            }
+            .disabled(console.sending)
             Button("Log Out…") { confirmsLogOut = true }
         } header: {
             Text("Account")
         } footer: {
-            footer("This Mac reports after scheduled backups and about once an hour. " + Self.whatIsSent)
+            footer((ConsoleAgent.isForThisData(model.paths)
+                ? "This Mac checks in after scheduled backups and about once an hour. "
+                : "Hourly check-ins apply only to the default data folder of a signed-in user. ") + Self.whatIsSent)
         }
     }
 
