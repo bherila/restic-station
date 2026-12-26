@@ -12,6 +12,9 @@ public struct ResticInvocation: Sendable {
     /// flows use this to ensure the environment they validate is exactly the
     /// one passed to restic; ordinary invocations read the current store value.
     public let destinationSecretEnv: [String: String]?
+    /// The source side of a copy must be bound just like the destination.
+    /// Nil keeps the normal per-invocation lookup.
+    public let fromDestinationSecretEnv: [String: String]?
     /// A helper-validated, canonical restic executable for a destructive
     /// preview/confirmation. Normal calls leave this nil and use the runner's
     /// configured path unchanged.
@@ -41,6 +44,7 @@ public struct ResticInvocation: Sendable {
         destination: Destination,
         fromDestination: Destination? = nil,
         destinationSecretEnv: [String: String]? = nil,
+        fromDestinationSecretEnv: [String: String]? = nil,
         resticPathOverride: String? = nil,
         expectedExecutableIdentity: String? = nil,
         downloadsOnlineOnlyFiles: Bool = false,
@@ -49,6 +53,7 @@ public struct ResticInvocation: Sendable {
         self.destination = destination
         self.fromDestination = fromDestination
         self.destinationSecretEnv = destinationSecretEnv
+        self.fromDestinationSecretEnv = fromDestinationSecretEnv
         self.resticPathOverride = resticPathOverride
         self.expectedExecutableIdentity = expectedExecutableIdentity
         self.downloadsOnlineOnlyFiles = downloadsOnlineOnlyFiles
@@ -472,7 +477,11 @@ public final class ResticRunner: Sendable {
 
         if let fromDestination = inv.fromDestination {
             env.merge(fromDestination.nonSecretEnv) { _, new in new }
-            env.merge(try await secretEnv(for: fromDestination)) { _, new in new }
+            if let captured = inv.fromDestinationSecretEnv {
+                env.merge(captured) { _, new in new }
+            } else {
+                env.merge(try await secretEnv(for: fromDestination)) { _, new in new }
+            }
         }
         env.merge(inv.destination.nonSecretEnv) { _, new in new }
         let destinationSecretEnv: [String: String]

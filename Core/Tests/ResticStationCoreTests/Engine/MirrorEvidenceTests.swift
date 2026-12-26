@@ -154,6 +154,60 @@ struct MirrorEvidenceTests {
         #expect(!env.resticArgvs.contains { $0.contains("copy") })
     }
 
+    @Test("the retry child and its evidence retain both environments across a transient edit")
+    func retryCapturedEnvironments() async throws {
+        // Change the store just after the initial inventories. The child
+        // prepares its environment before the launch checks. Restore the
+        // original values during those checks, before a fresh comparison.
+        let store = Box<FakeSecretStore?>(nil)
+        let spawns = Box(0)
+        let env = T.makeEnv(script: [], reachableSecondaries: [true], onSpawn: { _ in
+            spawns.value += 1
+            if spawns.value == 6 || spawns.value == 7 {
+                let value = spawns.value == 6 ? "transient" : "original"
+                store.value?.store(secretEnv: ["SOURCE_SETTING": value], for: T.primaryId)
+                store.value?.store(secretEnv: ["TARGET_SETTING": value], for: T.secondaryAId)
+            }
+        })
+        defer { env.cleanUp() }
+        store.value = env.secrets
+        let set = env.set
+        let mirror = env.secondaries[0]
+        env.secrets.store(secretEnv: ["SOURCE_SETTING": "original"], for: env.primary.id)
+        env.secrets.store(secretEnv: ["TARGET_SETTING": "original"], for: mirror.id)
+        let before = try Self.proof(primary: env.primary, mirror: mirror, primaryListing: Self.two,
+                                    mirrorListing: Self.mirrorOfOne)
+        let after = try Self.proof(primary: env.primary, mirror: mirror, primaryListing: Self.two,
+                                   mirrorListing: Self.mirrorOfTwo)
+        let copy = T.copyArgv(to: mirror.repoURL, from: env.primary.repoURL, snapshotIDs: [Self.hash(2)])
+        env.fake.script = before + before + T.resticCall(copy, dest: mirror.id, from: env.primary.id) + after
+        let result = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        #expect(result == .copied)
+        let child = try #require(env.fake.invocations.first { $0.argv.contains("copy") })
+        #expect(child.env?["SOURCE_SETTING"] == "original")
+        #expect(child.env?["TARGET_SETTING"] == "original")
+        let launchProof = env.fake.invocations.dropFirst(6).prefix(6)
+        #expect(launchProof.allSatisfy {
+            $0.env?["SOURCE_SETTING"] == "original" && $0.env?["TARGET_SETTING"] == "original"
+        })
+        #expect(env.fake.invocations.allSatisfy {
+            $0.env?["SOURCE_SETTING"] != "transient" && $0.env?["TARGET_SETTING"] != "transient"
+        })
+    }
+
+    @Test("a retry refuses a credential collision instead of changing accounts on copy")
+    func retryConflictingEnvironments() async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let set = env.set
+        let mirror = env.secondaries[0]
+        env.secrets.store(secretEnv: ["AWS_PROFILE": "first"], for: env.primary.id)
+        env.secrets.store(secretEnv: ["AWS_PROFILE": "second"], for: mirror.id)
+        let result = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        #expect(result == .failed("The primary and mirror require conflicting environment settings."))
+        #expect(env.resticArgvs.isEmpty)
+    }
+
     // MARK: - Fixtures
 
     /// One `restic snapshots --json` element. `content` picks the tree, so

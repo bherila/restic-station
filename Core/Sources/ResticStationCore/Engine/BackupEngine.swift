@@ -5692,24 +5692,44 @@ public final class BackupEngine: Sendable {
             guard let executable = restic.maintenanceExecutable() else {
                 return .failed("Cannot verify the restic executable.")
             }
+            // Capture both sides once. A later comparison can refuse a
+            // changed store, but must never supply the child's credentials.
+            let sourceSecrets = try await restic.maintenanceSecretEnvironment(for: primary)
+            let targetSecrets = try await restic.maintenanceSecretEnvironment(for: mirror)
+            let sourceSettings = primary.nonSecretEnv.merging(sourceSecrets) { _, secret in secret }
+            let targetSettings = mirror.nonSecretEnv.merging(targetSecrets) { _, secret in secret }
+            // restic has one environment for both repositories. Only the
+            // host selector has its own rule (mirror wins, then use IDs).
+            for (key, value) in sourceSettings where key != "RESTIC_HOST" {
+                if let other = targetSettings[key], other != value {
+                    return .failed("The primary and mirror require conflicting environment settings.")
+                }
+            }
+            let combined = sourceSettings.merging(targetSettings) { _, target in target }
             try await readOnlySecretPreflight(primary)
-            try await readOnlyProbe(primary, expectedExecutableIdentity: executable.identity)
-            let (probe, _) = await probeDestination(mirror, expectedExecutableIdentity: executable.identity)
+            try await readOnlyProbe(primary, destinationSecretEnv: sourceSecrets, expectedExecutableIdentity: executable.identity)
+            let (probe, _) = await probeDestination(
+                mirror, destinationSecretEnv: targetSecrets, expectedExecutableIdentity: executable.identity
+            )
             record(probe: probe, for: mirror)
             guard probe == .reachable else {
                 let reason = try recordMissedCopy(probe, setId: set.id, mirror: mirror, trigger: .manual, groupId: nil)
                 return .failed(reason)
             }
-            let copy = ResticInvocation(destination: mirror, fromDestination: primary,
-                                        expectedExecutableIdentity: executable.identity)
+            let copy = ResticInvocation(
+                destination: mirror, fromDestination: primary, destinationSecretEnv: targetSecrets,
+                fromDestinationSecretEnv: sourceSecrets, expectedExecutableIdentity: executable.identity
+            )
             let environment = try await restic.environment(for: copy)
             let host = environment["RESTIC_HOST"].flatMap { $0.isEmpty ? nil : $0 }
 
             // An ordinary snapshot listing may omit unreadable snapshots. Use
             // the independent storage inventory too, as for a mirror proof.
-            @Sendable func read(_ destination: Destination) async throws -> RepositoryEvidence {
-                try await self.repositoryEvidence(ResticInvocation(
-                    destination: destination, expectedExecutableIdentity: executable.identity, ignoresHostFilter: true
+            @Sendable func read(_ destination: Destination, forLaunch: Bool = false) async throws -> RepositoryEvidence {
+                let own = destination.isPrimary ? sourceSecrets : targetSecrets
+                return try await self.repositoryEvidence(ResticInvocation(
+                    destination: destination, destinationSecretEnv: forLaunch ? combined : own,
+                    expectedExecutableIdentity: executable.identity, ignoresHostFilter: true
                 ))
             }
             let source = try await read(primary)
@@ -5727,7 +5747,8 @@ public final class BackupEngine: Sendable {
                 return .failed("Too many snapshots for a bounded retry. Run a normal backup instead.")
             }
             @Sendable func unchanged() async throws {
-                guard try await self.restic.environment(for: copy) == environment else {
+                guard try await self.restic.maintenanceSecretEnvironment(for: primary) == sourceSecrets,
+                      try await self.restic.maintenanceSecretEnvironment(for: mirror) == targetSecrets else {
                     throw CopyRefusal(message: "The copy environment changed. Try again.")
                 }
                 try checkSet()
@@ -5765,8 +5786,11 @@ public final class BackupEngine: Sendable {
                     })
                 },
                 launchPreflight: {
-                    let latest = try await read(primary)
-                    let current = try await read(mirror)
+                    // An otherwise disjoint variable from the other side
+                    // can change the account selected by a backend. Require
+                    // the combined copy settings to reach the same IDs.
+                    let latest = try await read(primary, forLaunch: true)
+                    let current = try await read(mirror, forLaunch: true)
                     guard latest.repositoryId == source.repositoryId, current.repositoryId == target.repositoryId,
                           Set(latest.snapshots.map(\.id)) == Set(source.snapshots.map(\.id)),
                           Set(current.snapshots.map(\.id)) == Set(target.snapshots.map(\.id)) else {
