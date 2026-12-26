@@ -12,6 +12,44 @@ struct MirrorEvidenceTests {
 
     private static let mirrorRepositoryId = String(repeating: "b", count: 64)
 
+    private func seedMirrorWarning(_ env: T.Env) throws {
+        let id = env.secondaries[0].id
+        try env.paths.ensureDirectories()
+        try env.stateStore.recordSecretAttention(SecretAttentionRecord(
+            destId: id, setId: env.set.id, attention: .secretStoreUnusable,
+            detail: "Invalid stored environment", detectedAt: T.t0.addingTimeInterval(-3600)
+        ))
+        try #require(env.stateStore.readSecretAttention(destId: id) != nil)
+    }
+
+    @Test("a retry keeps mirror attention when the password or stored environment cannot be verified",
+          arguments: [true, false])
+    func retryCredentialFailure(transient: Bool) async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let set = env.set
+        let mirror = env.secondaries[0]
+        try seedMirrorWarning(env)
+        let warning = env.stateStore.readSecretAttention(destId: mirror.id)
+        if transient {
+            env.secrets.failPassword(for: mirror.id, with: .backendFailed("temporarily locked"))
+        } else {
+            // Capture succeeds. An unreadable subsequent environment must
+            // prevent even the first inventory and keep the warning visible.
+            env.secrets.failSecretEnv(for: mirror.id, afterReads: 1, with: .storeUnusable("Invalid stored environment"))
+        }
+        let retry = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        guard case .failed = retry else { Issue.record("expected credential refusal"); return }
+        let current = env.stateStore.readSecretAttention(destId: mirror.id)
+        #expect(current?.attention == .secretStoreUnusable)
+        if transient { #expect(current == warning) }
+        #expect(env.resticArgvs.isEmpty)
+        #expect(env.indexEntries.isEmpty)
+        #expect(env.repoStatus(mirror)?.lastSyncedAt == nil)
+        #expect(env.stateStore.readScheduleState() == nil)
+        Self.expectNothingPruned(env)
+    }
+
     @Test("a copy-only retry names missing snapshots and proves the result before marking it current",
           arguments: [true, false])
     func retryProof(caughtUp: Bool) async throws {
@@ -19,6 +57,7 @@ struct MirrorEvidenceTests {
         defer { env.cleanUp() }
         let set = env.set
         let mirror = env.secondaries[0]
+        try seedMirrorWarning(env)
         try env.stateStore.updateRepoStatus(destId: mirror.id) { $0.missedCopyReason = "previous skip" }
         let before = try Self.proof(primary: env.primary, mirror: mirror,
                                     primaryListing: Self.two, mirrorListing: Self.mirrorOfOne)
@@ -29,6 +68,7 @@ struct MirrorEvidenceTests {
 
         let result = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
         #expect((result == .copied) == caughtUp)
+        #expect(env.stateStore.readSecretAttention(destId: mirror.id) == nil)
         #expect(env.resticArgvs.filter { $0.contains("copy") } == [[T.resticPath] + copy])
         #expect(env.indexEntries.map(\.kind) == [.copy])
         #expect(env.indexEntries.first?.status == (caughtUp ? .success : .warning))
@@ -62,10 +102,13 @@ struct MirrorEvidenceTests {
         defer { env.cleanUp() }
         let set = env.set
         let mirror = env.secondaries[0]
+        try seedMirrorWarning(env)
         env.fake.script = try Self.proof(primary: env.primary, mirror: mirror, primaryListing: Self.one,
                                          mirrorListing: Self.mirrorOfOne)
         let result = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
         #expect(result == .current)
+        #expect(env.stateStore.readSecretAttention(destId: mirror.id) == nil)
+        #expect(env.stateStore.readScheduleState() == nil)
         #expect(env.indexEntries.isEmpty)
         #expect(!env.resticArgvs.contains { $0.contains("copy") })
         #expect(env.repoStatus(mirror)?.lastSyncedAt == T.t0)
