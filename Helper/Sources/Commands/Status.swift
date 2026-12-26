@@ -247,6 +247,7 @@ struct Status: AsyncParsableCommand, JSONRenderable {
                     stale: setHealth.staleDestinationIds.contains(destination.id),
                     lastSyncedAt: status?.lastSyncedAt,
                     lastError: status?.lastError,
+                    missedCopyReason: destination.isPrimary ? nil : status?.missedCopyReason,
                     secretProblem: setHealth.secretAttention
                         .first { $0.destId == destination.id }
                         .map(StatusReport.SecretProblem.init)
@@ -580,12 +581,13 @@ struct StatusReport: Encodable {
         let stale: Bool
         let lastSyncedAt: Date?
         let lastError: String?
+        var missedCopyReason: String? = nil
         /// Why the engine cannot produce this destination's secrets, when it
         /// will not clear on its own (#95); `null` otherwise.
         var secretProblem: SecretProblem? = nil
 
         private enum CodingKeys: String, CodingKey {
-            case id, label, isPrimary, reachable, stale, lastSyncedAt, lastError, secretProblem
+            case id, label, isPrimary, reachable, stale, lastSyncedAt, lastError, missedCopyReason, secretProblem
         }
 
         // Explicit `null` for the three "unknown until probed" fields — see
@@ -599,6 +601,7 @@ struct StatusReport: Encodable {
             try container.encode(stale, forKey: .stale)
             try container.encode(lastSyncedAt, forKey: .lastSyncedAt)
             try container.encode(lastError, forKey: .lastError)
+            try container.encode(missedCopyReason, forKey: .missedCopyReason)
             try container.encode(secretProblem, forKey: .secretProblem)
         }
     }
@@ -1038,6 +1041,10 @@ struct StatusReport: Encodable {
                 let error = destination.lastError.map { " (\($0))" } ?? ""
                 let staleFlag = destination.stale ? ", STALE" : ""
                 lines.append("      - \(role) \"\(destination.label)\": \(reach)\(error)\(staleFlag)")
+                if let missed = destination.missedCopyReason {
+                    let synced = destination.lastSyncedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "never recorded"
+                    lines.append("        \(missed). Last verified sync: \(synced)")
+                }
                 if let problem = destination.secretProblem {
                     // Online-only repository files are not a secret problem,
                     // and the run is not skipped: it fails, once per

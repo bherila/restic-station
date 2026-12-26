@@ -594,6 +594,28 @@ restic's own repo lock is the last line of defense (exit 11 → auto-`unlock` of
 
 For every destination: `stale ⟺ now − lastSyncedAt > stalenessWarningDays` (per-set setting, default 14). Offline secondaries are *expected* to go stale — that is exactly what the warning is for ("your external drive hasn't been plugged in for N days"). Staleness drives: yellow badge in destination lists, menubar warning state, and (T18+) an optional user notification. A destination with no successful sync ever counts as stale once its set has ≥ 1 successful backup.
 
+### Catch up one mirror (macOS and Linux)
+
+A failed mirror probe leaves a skipped copy in the backup group. The successful
+primary stays successful. Check the reason in Runs and the last verified sync
+in destination status. Reconnecting alone never clears the missed copy reason.
+
+Use **Retry Mirror Copy** in a skipped, failed or incomplete copy's details
+on macOS, or run `restic-station-helper run-set --set <uuid> --kind copy --dest <mirror-uuid>`.
+This copies all missing eligible snapshots to the selected enabled mirror.
+It neither creates a primary snapshot nor changes the backup clock. It never
+runs purge or retention. A busy set returns exit 2 without starting a run.
+
+The helper holds the set lock and checks the resolved set and purge watermarks.
+Pending purge work needs an ordinary backup first. It verifies distinct repository
+IDs, matches the full listings against snapshot storage and selects full IDs
+using the effective host filter. No eligible source snapshots means refusal.
+It rechecks the inventories, settings and executable at launch. Unlike a copy
+of purge outputs, this retry verifies all eligible content again after copying.
+Only a complete match advances sync time. A current mirror needs no copy.
+An interruption or a changed repository can leave work to retry. No sync time
+can authorize later retention.
+
 ## What the app does (and doesn't)
 
 The app is macOS-only; on Linux the helper is the whole product.

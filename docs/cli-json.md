@@ -470,6 +470,8 @@ value, and do not appear in `--help`. This cannot erase a capability that an
 old caller already put in its own argv; the guarantee is that new and
 app-originated flows never do so.
 
+`run-set --kind copy --set <uuid> --dest <mirror-uuid>` is a text-only mirror retry. It returns 0 on verified sync (including an already-current mirror), 1 on refusal or failure, and 2 on lock contention. Only copy accepts `--dest`. See `scheduling.md` §Catch up one mirror. In `status --json`, each destination's nullable `missedCopyReason` describes the outstanding skipped copy separately from the latest probe's `lastError` and the last confirmed `lastSyncedAt`.
+
 `run-set --kind prune` **always refuses**, with `operation_not_allowed` and
 exit 1, before it loads configuration, resolves or hashes restic, reads a
 secret, takes a lock, or writes a run record. It names no reviewed plan, so it

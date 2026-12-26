@@ -12,6 +12,148 @@ struct MirrorEvidenceTests {
 
     private static let mirrorRepositoryId = String(repeating: "b", count: 64)
 
+    @Test("a copy-only retry names missing snapshots and proves the result before marking it current",
+          arguments: [true, false])
+    func retryProof(caughtUp: Bool) async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let set = env.set
+        let mirror = env.secondaries[0]
+        try env.stateStore.updateRepoStatus(destId: mirror.id) { $0.missedCopyReason = "previous skip" }
+        let before = try Self.proof(primary: env.primary, mirror: mirror,
+                                    primaryListing: Self.two, mirrorListing: Self.mirrorOfOne)
+        let after = try Self.proof(primary: env.primary, mirror: mirror,
+                                   primaryListing: Self.two, mirrorListing: caughtUp ? Self.mirrorOfTwo : Self.mirrorOfOne)
+        let copy = T.copyArgv(to: mirror.repoURL, from: env.primary.repoURL, snapshotIDs: [Self.hash(2)])
+        env.fake.script = before + before + T.resticCall(copy, dest: mirror.id, from: env.primary.id) + after
+
+        let result = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        #expect((result == .copied) == caughtUp)
+        #expect(env.resticArgvs.filter { $0.contains("copy") } == [[T.resticPath] + copy])
+        #expect(env.indexEntries.map(\.kind) == [.copy])
+        #expect(env.indexEntries.first?.status == (caughtUp ? .success : .warning))
+        #expect(env.repoStatus(mirror)?.lastSyncedAt == (caughtUp ? T.t0 : nil))
+        #expect(env.repoStatus(mirror)?.missedCopyReason == (caughtUp ? nil : "previous skip"))
+        #expect(env.stateStore.readScheduleState()?.sets[T.setId]?.lastBackupStart == nil)
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("a retry cannot copy into a replaced repository or advance its sync time")
+    func retryChangedRepository() async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let set = env.set
+        let mirror = env.secondaries[0]
+        let before = try Self.proof(primary: env.primary, mirror: mirror, primaryListing: Self.two, mirrorListing: Self.mirrorOfOne)
+        let changed = try Self.proof(primary: env.primary, mirror: mirror, primaryListing: Self.two,
+                                     mirrorListing: Self.mirrorOfOne, mirrorRepositoryId: Self.hash(99))
+        env.fake.script = before + changed
+        let result = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        guard case .failed = result else { Issue.record("expected a refusal"); return }
+        #expect(!env.resticArgvs.contains { $0.contains("copy") })
+        #expect(env.entries(kind: .copy).first?.status == .failed)
+        #expect(env.repoStatus(mirror)?.lastSyncedAt == nil)
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("a verified current mirror needs neither another copy nor retention")
+    func retryCurrent() async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let set = env.set
+        let mirror = env.secondaries[0]
+        env.fake.script = try Self.proof(primary: env.primary, mirror: mirror, primaryListing: Self.one,
+                                         mirrorListing: Self.mirrorOfOne)
+        let result = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        #expect(result == .current)
+        #expect(env.indexEntries.isEmpty)
+        #expect(!env.resticArgvs.contains { $0.contains("copy") })
+        #expect(env.repoStatus(mirror)?.lastSyncedAt == T.t0)
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("a retry rejects a primary target, stale configuration, pending purge or busy set before any copy")
+    func retryGuards() async throws {
+        let env = T.makeEnv(script: [], purgeExcludes: ["cache"], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let set = env.set
+        let mirror = env.secondaries[0]
+        let primary = await env.engine.retryMirror(set: set, destinationId: env.primary.id) { set }
+        let changed = await env.engine.retryMirror(set: set, destinationId: mirror.id) { nil }
+        let pending = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        #expect(primary == .failed("Choose an enabled mirror of this set."))
+        #expect(changed == .failed("The backup set changed. Reload the configuration before retrying."))
+        #expect(pending == .failed("A purge is pending. Run a normal backup first."))
+        try env.paths.ensureDirectories()
+        let lock = FileLock(path: env.paths.setLockFile(setId: set.id))
+        try #require(lock.acquire() == .acquired)
+        defer { lock.release() }
+        let busy = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        #expect(busy == .busy)
+        #expect(env.indexEntries.isEmpty)
+        #expect(env.resticArgvs.isEmpty)
+        Self.expectNothingPruned(env)
+    }
+
+    @Test("a second timeout preserves the skipped reason and the previous successful sync")
+    func retryTimeout() async throws {
+        let url = "s3:https://storage.example.test/backup"
+        let env = T.makeEnv(script: [], retention: nil, reachableSecondaries: [true], firstMirrorURL: url)
+        defer { env.cleanUp() }
+        let set = env.set
+        let mirror = env.secondaries[0]
+        let previous = T.t0.addingTimeInterval(-86400)
+        try env.stateStore.updateRepoStatus(destId: mirror.id) { $0.lastSyncedAt = previous }
+        let timeout = FakeProcessRunner.Expectation(argvPrefix: [T.resticPath, "-r", url, "cat", "config"], failure: .timeout)
+        env.fake.script = T.resticCall(T.backupArgv(env.primary.repoURL), dest: T.primaryId,
+                                      stdoutLines: T.backupStream()) + [timeout, timeout]
+        _ = await env.engine.runSet(set, trigger: .scheduled)
+        let retry = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        #expect(retry == .failed("Mirror copy skipped: connection timed out"))
+        #expect(env.fake.script.isEmpty)
+        #expect(env.entries(kind: .backup).map(\.status) == [.success])
+        #expect(env.entries(kind: .copy).map(\.status) == [.skipped, .skipped])
+        for entry in env.entries(kind: .copy) {
+            #expect(ConsoleProblem.category(status: entry.status, summary: entry.errorSummary) == .destinationOffline)
+        }
+        try env.stateStore.updateRepoStatus(destId: mirror.id) { $0.record(probe: .reachable, at: T.t0) }
+        #expect(env.repoStatus(mirror)?.lastError == nil)
+        #expect(env.repoStatus(mirror)?.missedCopyReason == "Mirror copy skipped: connection timed out")
+        #expect(env.repoStatus(mirror)?.lastSyncedAt == previous)
+        #expect(!env.resticArgvs.contains { $0.contains("copy") })
+    }
+
+    @Test("a fatal probe never projects process diagnostics into skipped-copy history")
+    func retryProbeDiagnostics() async throws {
+        let url = "s3:https://storage.example.test/backup"
+        let env = T.makeEnv(script: [], reachableSecondaries: [true], firstMirrorURL: url)
+        defer { env.cleanUp() }
+        let set = env.set
+        let mirror = env.secondaries[0]
+        env.fake.script = T.resticCall(["-r", url, "cat", "config"], dest: mirror.id,
+                                       stderr: "Fatal: synthetic diagnostic", exitCode: 1)
+        let retry = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        let safe = "Mirror copy skipped: repository probe failed"
+        #expect(retry == .failed(safe))
+        #expect(env.repoStatus(mirror)?.missedCopyReason == safe)
+        #expect(env.entries(kind: .copy).first?.errorSummary == safe)
+    }
+
+    @Test("a host filter matching no snapshots cannot claim a successful retry")
+    func retryHostFilter() async throws {
+        let env = T.makeEnv(script: [], reachableSecondaries: [true])
+        defer { env.cleanUp() }
+        let set = env.set
+        let mirror = env.secondaries[0]
+        env.secrets.store(secretEnv: ["RESTIC_HOST": "another-machine"], for: mirror.id)
+        env.fake.script = try Self.proof(primary: env.primary, mirror: mirror, primaryListing: Self.one,
+                                         mirrorListing: Self.mirrorOfOne)
+        let retry = await env.engine.retryMirror(set: set, destinationId: mirror.id) { set }
+        #expect(retry == .failed("No primary snapshots are eligible. Check the repository and RESTIC_HOST."))
+        #expect(env.repoStatus(mirror)?.lastSyncedAt == nil)
+        #expect(!env.resticArgvs.contains { $0.contains("copy") })
+    }
+
     // MARK: - Fixtures
 
     /// One `restic snapshots --json` element. `content` picks the tree, so

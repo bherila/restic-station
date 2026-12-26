@@ -275,6 +275,7 @@ struct BackupEngineTests {
         purgeHostnames: [UUID: Set<String>] = [:],
         machineId: String = "example-machine",
         primaryRepoURL: String? = nil,
+        firstMirrorURL: String? = nil,
         onSecretPasswordRead: (@Sendable (UUID) -> Void)? = nil,
         logWriterFactory: (@Sendable (URL) throws -> LogWriter)? = nil,
         stateStoreFileOperations: StateStoreFileOperations? = nil,
@@ -311,7 +312,7 @@ struct BackupEngineTests {
             Destination(
                 id: secondaryIds[index],
                 label: "Mirror \(index + 1)",
-                repoURL: repo("secondary-\(index)", exists: reachable),
+                repoURL: (index == 0 ? firstMirrorURL : nil) ?? repo("secondary-\(index)", exists: reachable),
                 isPrimary: false
             )
         }
@@ -836,7 +837,7 @@ struct BackupEngineTests {
 
     // MARK: - Row 3 — secondary offline
 
-    @Test("row 3: offline secondary gets no run record, only repo-status; its old lastSyncedAt survives")
+    @Test("row 3: an offline mirror has a skipped copy under the successful primary and keeps its old sync time")
     func rowThreeSecondaryOffline() async throws {
         let env = Self.makeEnv(script: [], reachableSecondaries: [false, true])
         defer { env.cleanUp() }
@@ -879,8 +880,12 @@ struct BackupEngineTests {
         }
         #expect(status == .success)
 
-        // No run record of any kind mentions the offline destination.
-        #expect(env.indexEntries.allSatisfy { $0.destId != offline.id })
+        let attempts = env.indexEntries.filter { $0.destId == offline.id }
+        #expect(attempts.map(\.kind) == [.copy])
+        let skipped = try #require(attempts.first)
+        #expect(skipped.status == .skipped)
+        #expect(skipped.groupId == env.entries(kind: .backup).first?.runId)
+        #expect(skipped.errorSummary?.contains("repository path does not exist") == true)
         let offlineStatus = try #require(env.repoStatus(offline))
         #expect(offlineStatus.reachable == false)
         #expect(offlineStatus.lastSyncedAt == staleSync, "staleness still derives from the old sync time")

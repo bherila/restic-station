@@ -290,6 +290,8 @@ public struct RepoStatus: Codable, Equatable, Sendable {
     /// success.
     public var lastSyncedAt: Date?
     public var lastError: String?
+    /// A missed mirror stays visible across later reachability probes.
+    public var missedCopyReason: String?
     /// Why the latest look at this destination needs a human, typed:
     /// `RepoProbeResult.needsAttention`'s case, or a runner refusal of the
     /// same kind. `nil` when the latest probe found nothing to act on, or
@@ -354,7 +356,7 @@ public struct RepoStatus: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case destId, reachable, probedAt, lastSyncedAt, lastError, attention, attentionSince
+        case destId, reachable, probedAt, lastSyncedAt, lastError, missedCopyReason, attention, attentionSince
     }
 
     /// ``attention`` and ``attentionSince`` are read leniently. A value
@@ -369,6 +371,7 @@ public struct RepoStatus: Codable, Equatable, Sendable {
         probedAt = try container.decode(Date.self, forKey: .probedAt)
         lastSyncedAt = try container.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
         lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
+        missedCopyReason = try? container.decodeIfPresent(String.self, forKey: .missedCopyReason)
         attention = (try? container.decodeIfPresent(DestinationAttention.self, forKey: .attention)) ?? nil
         attentionSince = attention == nil
             ? nil
@@ -383,6 +386,7 @@ public struct RepoStatus: Codable, Equatable, Sendable {
         try container.encode(probedAt, forKey: .probedAt)
         try container.encode(lastSyncedAt, forKey: .lastSyncedAt)
         try container.encode(lastError, forKey: .lastError)
+        try container.encode(missedCopyReason, forKey: .missedCopyReason)
         try container.encode(attention, forKey: .attention)
         try container.encode(attentionSince, forKey: .attentionSince)
     }

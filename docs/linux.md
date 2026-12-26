@@ -1490,9 +1490,10 @@ Or set "resticPath" in /tmp/tmp.XXXXXXXXXX/machine.json to point at one you alre
 ```
 
 **Repo unreachable vs. an offline mirror.** `probe-repo` reports reachability directly and
-records it to `state/repo-status-<destId>.json`; a *mirror* that is offline is not an error at
-all — the engine skips it gracefully, tracks staleness, and catches it up in full the next time
-it is reachable (retention is never applied to a mirror that is not caught up). A *primary* that
+records it to `state/repo-status-<destId>.json`; a *mirror* that is offline leaves the primary result intact. The engine records a skipped copy, tracks staleness and catches it up
+on the next reachable backup. To retry sooner, use
+`restic-station-helper run-set --set <uuid> --kind copy --dest <mirror-uuid>`.
+This never takes a backup or runs retention (see `scheduling.md` §Catch up one mirror). A *primary* that
 is unreachable fails the backup — there is no destination to write to. Real output, probing a
 repo and then simulating it going away:
 

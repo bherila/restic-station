@@ -73,6 +73,7 @@ The toolbar's **Effective Plan** sheet lists the union of machine IDs referenced
 ## Runs
 
 - **List**: newest-first, grouped by `groupId` (a scheduled run shows backup + its copies/prunes nested). Columns: time, set, kind icon, destination, status badge, duration, data added. Filter bar: set, kind, status. A `running` run shows a progress bar fed by `current-run-<setId>.json`.
+- Copy details show the current mirror's last verified sync separately from the selected run. For a skipped, failed or warning copy, **Retry Mirror Copy** confirms the enabled destination and asks the helper to catch it up. Changed settings invalidate the confirmation. A retry never advances the backup schedule or runs retention.
 - **Detail**: metadata header (status, trigger, snapshot id monospaced+copyable, files new/changed/unmodified, data added (packed), total processed, duration); scrolling selectable monospaced native text view with noncontiguous layout for long logs — tail -f while running (re-read on StateWatcher events). Displayed text retains the existing one-million-character cap; truncated output is marked and the complete file remains available through Finder. "Reveal log in Finder" button.
 - Toolbar: **Back Up Now** (per-set picker or context), disabled with explanation while that set is busy.
 
