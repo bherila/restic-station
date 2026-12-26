@@ -124,6 +124,12 @@ refuses the retry, except for `RESTIC_HOST`, which selects eligible snapshot
 IDs before launch. Store comparisons may veto a retry but never replace the
 captured values. The password commands still resolve passwords by destination.
 
+The retry checks the stored password and environment for each repository before
+probing it. A successful credential check clears an old store warning even when
+the mirror needs no copy. A temporary store failure keeps the warning. Invalid
+stored credentials still require attention. Only verified sync clears a missed
+copy warning.
+
 ### backup
 ```
 restic -r <primaryRepo> backup --json [--dry-run] [--exclude-cloud-files] [--exclude-caches] [--exclude-larger-than <size>] [--exclude <pat>]... [--iexclude <pat>]... <source>...
