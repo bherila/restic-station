@@ -120,11 +120,12 @@ struct HelperAccessInstructions: View {
 
 /// Don't report setup complete merely because macOS accepted a registration.
 enum AgentSetup: Equatable {
-    case install, migrate, checking, repair, ready
+    case install, migrate, checking, repair, recover, ready
 
     init(enabled: Bool, calendar: Bool, state: LaunchdManager.LoadState) {
         if !enabled { self = .install }
         else if !calendar { self = .migrate }
+        else if state == .legacyConflict { self = .recover }
         else if state == .unchecked { self = .checking }
         else if state == .loaded { self = .ready }
         else { self = .repair }
@@ -135,6 +136,7 @@ enum AgentSetup: Equatable {
         case .install: return "Enable Background Agent"
         case .migrate: return "Use Calendar Schedule"
         case .repair: return "Repair Schedule"
+        case .recover: return "Recover Calendar…"
         case .ready, .checking: return nil
         }
     }
@@ -145,6 +147,7 @@ struct AgentSetupControls: View {
     @EnvironmentObject private var launchd: LaunchdManager
     @ObservedObject var pane: PermissionsPaneModel
     var allowRemoval = false
+    @State private var confirmingRecovery = false
 
     var body: some View {
         let setup = AgentSetup(enabled: launchd.isEnabled, calendar: launchd.calendarInstalled, state: launchd.loadState)
@@ -155,10 +158,20 @@ struct AgentSetupControls: View {
             }
             HStack {
                 if let title = setup.title {
-                    Button(title) { pane.enableAgent(launchd: launchd) }
-                        .disabled(model.configLoadError != nil || model.configChangedOnDisk)
+                    Button(title) {
+                        if setup == .recover { confirmingRecovery = true }
+                        else { pane.enableAgent(launchd: launchd) }
+                    }
+                    .disabled(model.configLoadError != nil || model.configChangedOnDisk)
+                    .alert("Recover the calendar schedule?", isPresented: $confirmingRecovery) {
+                        Button("Cancel", role: .cancel) {}
+                        Button("Recover Calendar") { pane.enableAgent(launchd: launchd, recovering: true) }
+                    } message: {
+                        Text("The older background agent is using the calendar’s name. Remove its registration and "
+                            + "load the saved calendar? Overdue backups and checks may start immediately.")
+                    }
                 }
-                if allowRemoval && launchd.isEnabled {
+                if allowRemoval && launchd.isEnabled && setup != .recover {
                     Button("Remove") { pane.removeAgent(launchd: launchd, model: model) }
                 }
                 if pane.agentOperationInProgress { ProgressView().controlSize(.small) }
@@ -201,6 +214,7 @@ struct BackgroundAgentSection: View {
         case .unchecked: return "Checking whether macOS loaded the helper…"
         case .loaded: return "macOS has loaded the helper. Check the last backup and next due time for each set."
         case .outdated: return "Your schedules differ from the active calendar. Check settings and repair the schedule."
+        case .legacyConflict: return "The older agent is loaded instead of the saved calendar. Choose Recover Calendar."
         case .launchFailed: return LaunchctlCommand.launchFailureMessage
         case .missing: return "macOS hasn’t loaded the helper. Check Login Items, then choose Repair Schedule."
         case .unknown: return "Couldn’t verify the helper with macOS. Check again in Backup Sets → Schedules."
@@ -223,6 +237,7 @@ struct BackgroundAgentSection: View {
             switch launchd.loadState {
             case .loaded: return "Loaded"
             case .outdated: return "Out of date"
+            case .legacyConflict: return "Legacy agent"
             case .launchFailed: return "Launch failed"
             case .missing: return "Not loaded"
             case .unknown: return "Unverified"
@@ -349,14 +364,16 @@ final class PermissionsPaneModel: ObservableObject {
 
     // MARK: Agent registration
 
-    func enableAgent(launchd: LaunchdManager) {
+    func enableAgent(launchd: LaunchdManager, recovering: Bool = false) {
         guard !agentOperationInProgress else { return }
         agentOperationInProgress = true
         agentError = nil
         Task { @MainActor in
             defer { agentOperationInProgress = false }
-            do { try await launchd.register() }
-            catch { agentError = error.localizedDescription }
+            do {
+                if recovering { try await launchd.recoverCalendar() }
+                else { try await launchd.register() }
+            } catch { agentError = error.localizedDescription }
         }
     }
 
