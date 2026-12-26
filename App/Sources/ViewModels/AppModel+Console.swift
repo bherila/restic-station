@@ -15,7 +15,7 @@ extension AppModel {
             ConsoleService(
                 paths: paths, secrets: try secrets.get(), computer: ConsoleComputer(name: name, version: version),
                 hourly: { wanted in
-                    guard ConsoleAgent.isForThisData else { return }
+                    guard ConsoleAgent.isForThisData(paths) else { return }
                     do {
                         if wanted { try await ConsoleAgent().install() } else { try await ConsoleAgent().remove() }
                     } catch {
@@ -36,7 +36,17 @@ extension AppModel {
                 let ended = try await service(problem).disconnect()
                 return ConsoleModel.Disconnected(told: ended?.told, hourlyProblem: problem.text)
             },
-            checkIn: { _ = await helper.run(.checkIn) }
+            checkIn: { await helper.run(.checkIn).isSuccess },
+            inspect: {
+                guard ConsoleAgent.isForThisData(paths) else { return nil }
+                do { try await ConsoleAgent().verify(); return nil }
+                catch { return error.localizedDescription }
+            },
+            repair: { id in
+                let issue = HourlyProblem()
+                try await service(issue).repairHourly(for: id)
+                return issue.text
+            }
         )
     }
 }

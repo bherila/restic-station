@@ -19,7 +19,15 @@ struct Connect: AsyncParsableCommand {
     func run() async throws {
         let paths = AppPaths.default()
         guard let address else {
-            return try Self.printConnection(ConsoleStore(paths: paths).load())
+            let current = try ConsoleStore(paths: paths).load()
+            Self.printConnection(current)
+            #if os(macOS)
+            if current?.ended == false, ConsoleAgent.isForThisData(paths) {
+                do { try await ConsoleAgent().verify() }
+                catch { say("Hourly check-in needs attention: \(error.localizedDescription)") }
+            }
+            #endif
+            return
         }
         let service = try ConsoleReporting.service(paths: paths)
         do {
@@ -31,7 +39,7 @@ struct Connect: AsyncParsableCommand {
             guard let connection else {
                 HelperExit.fail("Not connected.")
             }
-            say("Connected. This computer now reports to \(connection.address), after backups and about once an hour.")
+            say("Connected to \(connection.address). Sending the first report.")
         } catch let error as ConsoleError {
             HelperExit.fail("connect: \(error.localizedDescription)")
         }
@@ -68,6 +76,7 @@ struct Connect: AsyncParsableCommand {
             return
         }
         say("Last check-in: \(connection.lastSuccess.map { $0.formatted(.iso8601) } ?? "none yet").")
+        if connection.contactOverdue() { say("The two-hour check-in is overdue. Email alerts may wait longer.") }
         if let problem = connection.shownProblem() {
             say("The last try didn't work. \(problem.explanation)")
         }

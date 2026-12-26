@@ -210,6 +210,18 @@ public struct ConsoleService: Sendable {
         try store.remove()
     }
 
+    /// Reject a repair requested for a connection that has since ended
+    /// or been replaced, even when the new one has the same address.
+    public func repairHourly(for secretId: UUID) async throws {
+        let lock = store.lock
+        try acquire(lock)
+        defer { lock.release() }
+        guard let current = try store.load(), !current.ended, current.secretId == secretId else {
+            throw ConsoleError.notConnected
+        }
+        await hourly(true)
+    }
+
     // MARK: - Checking in
 
     public enum CheckIn: Equatable, Sendable {
@@ -235,7 +247,9 @@ public struct ConsoleService: Sendable {
     /// - Parameter ifDue: only when there is something new or an hour has
     ///   passed, and not soon after a failure.
     public func checkIn(ifDue: Bool, status: @Sendable () async -> ConsoleStatus) async throws -> CheckIn {
-        guard try store.load() != nil else { return .notConnected }
+        // An interrupted disconnect may have removed only the connection.
+        // A machine that has never connected needn't create a lock directory.
+        if try store.load() == nil, !FileManager.default.fileExists(atPath: paths.locksDir.path) { return .notConnected }
         let lock = store.lock
         do {
             try acquire(lock)
@@ -243,8 +257,14 @@ public struct ConsoleService: Sendable {
             return .busy
         }
         defer { lock.release() }
-        guard var connection = try store.load() else { return .notConnected }
-        if connection.ended { return .ended }
+        guard var connection = try store.load() else {
+            await hourly(false)
+            return .notConnected
+        }
+        if connection.ended {
+            await hourly(false) // retry after a crash or failed bootout
+            return .ended
+        }
 
         // A history that can't be read is something the console should hear about.
         let runs = try? unsentRuns(connection)
@@ -261,6 +281,7 @@ public struct ConsoleService: Sendable {
             connection.problem = error.problem
             connection.ended = error.problem == nil
             try store.save(connection)
+            if connection.ended { await hourly(false) }
             return error.problem.map(CheckIn.failed) ?? .ended
         }
     }

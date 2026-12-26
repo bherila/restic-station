@@ -89,11 +89,11 @@ public enum CommandRegistry {
         CommandCapability("fda-check", json: true, .localStateWrite),
         CommandCapability("purge preview", json: true, .localStateWrite),
         CommandCapability("config acknowledge-migration", json: true, .localStateWrite),
-        // Sends status to the connected web console, and records that it did.
-        CommandCapability("check-in", json: false, .localStateWrite),
         // `--out` creates or replaces the file the caller names.
         CommandCapability("config export", json: false, .localStateWrite),
         // Configuration and host integration.
+        // A revoked key also retires the Mac hourly job.
+        CommandCapability("check-in", json: false, .configurationWrite),
         CommandCapability("config import", json: false, .configurationWrite),
         CommandCapability("config upgrade", json: true, .configurationWrite),
         CommandCapability("secret set", json: false, .configurationWrite),

@@ -110,10 +110,11 @@ Per set (picker or sections):
 - **Web console** (`docs/web-console.md`):
   - Not connected: an address field and "Connect…", with what is sent and what never is.
   - Connecting: a link to the console, the code in large type, and "Cancel", which makes the code useless. When someone has typed it in: their name and email address, with "Connect" and "Don't Connect". Neither is the default button.
-  - Connected: whose account it is (name and email address) with a "Connected" or "Not reporting" badge, the console's address as a link, this Mac's name there, connected since, last check-in, and the last problem in one sentence. "Log Out…" asks first, and says that backups go on.
+  - Connected: whose account it is (name and email address) with a "Connected" or "Check reporting" badge, the console's address as a link, this Mac's name there, connected since, last check-in, and the last problem in one sentence. "Log Out…" asks first, and says that backups go on.
   - Messages about the last action go when the pane is left, or when the connection they were about does.
   - Ended at the console: says so, with the address field to connect again.
-  - The pane reads the connection again every 5 seconds while it is open, because check-ins run in other processes.
+  - Show "Check reporting" until a check-in succeeds and whenever the last check-in failed, two hours have passed since the last success or connection, or the hourly job needs attention. The two-hour promise is independent of email grace. "Check In Now" or "Repair and Check In" checks the job, repairs it where possible and retries the report.
+  - The pane reads the connection again every 5 seconds while it is open, because check-ins run in other processes. On opening and about every 30 seconds, recheck the installed helper and the hourly job. A recent success after a backup doesn't clear a missing-job warning.
 
 ## Onboarding (first launch, no config)
 

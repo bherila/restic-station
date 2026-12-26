@@ -68,6 +68,13 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     /// What it was when the last check-in started.
     public var problemBefore: Problem?
 
+    /// The promise to the server, independent of any extra days before
+    /// an email goes out. A changed clock calls for a fresh check-in too.
+    public func contactOverdue(now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince(lastSuccess ?? connectedAt)
+        return age < 0 || age >= TimeInterval(ConsoleReport.nextContactInSeconds)
+    }
+
     /// The problem to show to a person. While a check-in runs, which takes
     /// less than two minutes, that is the one from before it.
     public func shownProblem(now: Date = Date()) -> Problem? {
