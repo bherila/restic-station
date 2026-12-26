@@ -70,7 +70,7 @@ struct ConsoleReporting {
             paths: paths,
             secrets: try HelperContext.makeSecretStore(paths: paths, runner: DefaultProcessRunner()),
             computer: ConsoleComputer(name: name, version: Version.version),
-            hourly: { $0 ? await installHourlyCheckIn() : await removeHourlyCheckIn() }
+            hourly: { $0 ? await installHourlyCheckIn(paths) : await removeHourlyCheckIn(paths) }
         )
     }
 
@@ -89,16 +89,16 @@ struct ConsoleReporting {
                 running: set.isRunning, nextDue: set.nextDue,
                 destinations: set.destinations.map {
                     ConsoleStatus.Destination(id: $0.id, label: $0.label, primary: $0.isPrimary, reachable: $0.reachable)
-                }
+                }, firstBackupOverdue: set.firstBackupOverdue
             )
         })
     }
 
     // MARK: - The hourly check-in on a Mac
 
-    private static func installHourlyCheckIn() async {
+    private static func installHourlyCheckIn(_ paths: AppPaths) async {
         #if os(macOS)
-        guard ConsoleAgent.isForThisData else { return }
+        guard ConsoleAgent.isForThisData(paths) else { return }
         do {
             try await ConsoleAgent().install()
         } catch {
@@ -107,9 +107,9 @@ struct ConsoleReporting {
         #endif
     }
 
-    private static func removeHourlyCheckIn() async {
+    private static func removeHourlyCheckIn(_ paths: AppPaths) async {
         #if os(macOS)
-        guard ConsoleAgent.isForThisData else { return }
+        guard ConsoleAgent.isForThisData(paths) else { return }
         do {
             try await ConsoleAgent().remove()
         } catch {

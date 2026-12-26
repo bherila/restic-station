@@ -215,7 +215,7 @@ State — not config — is the right XDG base dir for `root`: `config.json` is 
 | `state/repo-status-<destId>.json` | reachability + last-synced info per destination |
 | `state/fda-check.json` | result of the helper's Full Disk Access probe |
 | `locks/config.lock`, `locks/tick.lock`, `locks/destructive-audit.lock`, `locks/run-publication.lock`, `locks/set-<setId>.lock` | config-write, operation-exclusion, and run-publication flock files (see `scheduling.md`) |
-| `locks/console.lock` | one connect, check-in or disconnect at a time; no backup ever waits for it |
+| `locks/console.lock` | One connect, hourly job repair, check-in or disconnect at a time. No backup waits for it. |
 | `locks/health.lock` | stable inode used only by the live `flock(2)` health probe |
 | `state/health.lock`, `runs/health.lock` | stable health-only inodes that verify `flock(2)` on separately mounted state/run filesystems |
 | `locks/.health/`, `state/.health/`, `runs/.health/` | owner-only scratch directories for fresh create/remove probes on each possibly distinct filesystem |

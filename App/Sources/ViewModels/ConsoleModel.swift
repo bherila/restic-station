@@ -15,6 +15,7 @@ final class ConsoleModel: ObservableObject {
         case asking(ConsoleConnection.Owner)
         case connecting
         case loggingOut
+        case repairing
     }
 
     typealias Show = @Sendable (ConsoleService.Code) async -> Void
@@ -28,7 +29,9 @@ final class ConsoleModel: ObservableObject {
         var connect: @Sendable (String, @escaping Show, @escaping Agree) async throws -> Connected?
         /// Removes the hourly check-in too.
         var disconnect: @Sendable () async throws -> Disconnected
-        var checkIn: @Sendable () async -> Void
+        var checkIn: @Sendable () async -> Bool
+        var inspect: @Sendable () async -> String?
+        var repair: @Sendable (UUID) async throws -> String?
     }
 
     struct Connected: Sendable {
@@ -47,6 +50,10 @@ final class ConsoleModel: ObservableObject {
     /// What to say about the last check-in. Kept apart from the connection,
     /// because it also changes with the time alone.
     @Published private(set) var checkInProblem: ConsoleConnection.Problem?
+    @Published private(set) var hourlyProblem: String?
+    @Published private(set) var overdue = false
+    @Published private(set) var helperFailed = false
+    @Published private(set) var sending = false
     @Published private(set) var step = Step.idle
     /// Why the last action or reading the connection didn't work.
     @Published private(set) var problem: String?
@@ -59,6 +66,26 @@ final class ConsoleModel: ObservableObject {
 
     var isConnected: Bool { connection.map { !$0.ended } ?? false }
 
+    var reporting: Bool {
+        isConnected && connection?.lastSuccess != nil && !overdue && !helperFailed
+            && checkInProblem == nil && hourlyProblem == nil
+    }
+
+    private var inspection: UUID?
+
+    /// Recheck launchd on opening Settings and periodically while visible.
+    /// A failed setup survives closing the pane because we inspect the job
+    /// itself, independently of the most recent report.
+    func inspect(_ actions: Actions) async {
+        guard step == .idle, let current = connection, !current.ended else { return }
+        let id = UUID()
+        inspection = id
+        let result = await actions.inspect()
+        guard !Task.isCancelled, inspection == id, step == .idle,
+              current.secretId == connection?.secretId, isConnected else { return }
+        if result != hourlyProblem { hourlyProblem = result }
+    }
+
     /// Also called every few seconds while the pane is open: check-ins happen
     /// in other processes, and so can `connect` and `disconnect`.
     func reload(_ actions: Actions, now: Date = Date()) {
@@ -66,7 +93,14 @@ final class ConsoleModel: ObservableObject {
         do {
             let current = try actions.load()
             // What was said about another connection isn't true of this one.
-            if current?.secretId != connection?.secretId || current?.ended != connection?.ended { clearMessages() }
+            if current?.secretId != connection?.secretId || current?.ended != connection?.ended {
+                clearMessages()
+                hourlyProblem = nil
+                helperFailed = false
+            }
+            if current?.lastSuccess != connection?.lastSuccess { helperFailed = false }
+            let late = current?.contactOverdue(now: now) ?? false
+            if overdue != late { overdue = late }
             if current != connection { connection = current }
             let shown = current?.shownProblem(now: now)
             if shown != checkInProblem { checkInProblem = shown }
@@ -95,14 +129,13 @@ final class ConsoleModel: ObservableObject {
                 if let result {
                     connection = result.connection
                     checkInProblem = result.connection.shownProblem()
-                    notice = result.hourlyProblem.map {
-                        "The hourly check-in couldn’t be set up. \($0) This Mac still reports after scheduled backups."
-                    }
+                    hourlyProblem = result.hourlyProblem
+                    helperFailed = false
+                    overdue = result.connection.contactOverdue()
                     // The console shows something right away. A failure is
                     // recorded with the connection and tried again later.
                     Task {
-                        await actions.checkIn()
-                        reload(actions)
+                        await send(actions, for: result.connection.secretId)
                     }
                 }
             } catch is CancellationError {
@@ -114,6 +147,32 @@ final class ConsoleModel: ObservableObject {
         }
         self.work = work
         return work
+    }
+
+    private func send(_ actions: Actions, for id: UUID) async {
+        guard !sending, connection?.secretId == id else { return }
+        sending = true
+        defer { sending = false }
+        let success = await actions.checkIn()
+        reload(actions)
+        if isConnected, connection?.secretId == id { helperFailed = !success }
+    }
+
+    @discardableResult
+    func retry(_ actions: Actions) -> Task<Void, Never>? {
+        guard step == .idle, !sending, let current = connection, !current.ended else { return nil }
+        begin(.repairing)
+        return Task {
+            do {
+                hourlyProblem = try await actions.repair(current.secretId)
+                step = .idle
+                reload(actions)
+                guard current.secretId == connection?.secretId, isConnected else { return }
+                await send(actions, for: current.secretId)
+            } catch {
+                failed(error, actions)
+            }
+        }
     }
 
     private func show(_ code: ConsoleService.Code) {
@@ -137,7 +196,7 @@ final class ConsoleModel: ObservableObject {
     private var canBeCancelled: Bool {
         switch step {
         case .starting, .waiting: return true
-        case .idle, .asking, .connecting, .loggingOut: return false
+        case .idle, .asking, .connecting, .loggingOut, .repairing: return false
         }
     }
 
@@ -189,6 +248,7 @@ final class ConsoleModel: ObservableObject {
     }
 
     private func begin(_ next: Step) {
+        inspection = nil // never publish a check started before a repair
         step = next
         clearMessages()
     }

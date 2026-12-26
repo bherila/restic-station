@@ -22,7 +22,11 @@ there. `connect` then shows that person's name and email address, and connects
 only after a `y`. Input that ends counts as a no. The code lasts 15 minutes.
 
 In the Mac app the same is in Settings → Web console, which also shows whose
-account this Mac reports to and has "Log Out…" for `disconnect`.
+account this Mac reports to and has "Log Out…" for `disconnect`. Both the pane
+and `connect` without an address check the installed hourly job. Settings
+offers "Repair and Check In" if it finds a problem. Repair keeps the minute from
+an existing saved job. A disabled job needs permission in Login Items first.
+If the job cannot be set up, the pane still tries a report now.
 
 Both sides have to agree: the console never learns about a computer from
 someone who only knows a code, and nobody can add a computer to their account
@@ -38,9 +42,13 @@ Everything that leaves the computer is a field of `ConsoleReport` in
 
 - this computer's name (`machineId`), its platform and Restic Station's version
 - for each backup set on this machine: its id, name, schedule, next due time,
-  whether it is running and whether it needs attention, and for each
+  whether the first backup is overdue (`firstBackupOverdue`), whether it
+  is running and whether it needs attention, and for each
   destination its id, label, whether it is the primary, and whether it was
   reachable
+- `partialConfiguration` is true if the size limits dropped any sets or
+  destinations, false if all fit and absent if the configuration is
+  unreadable (`sets` is null). Earlier clients omit both new fields.
 - for each finished run: its ids, kind, status, trigger, start, end, number of
   new and changed files, bytes added, and the reason for a problem in one word
   such as `storage_full`
@@ -64,8 +72,9 @@ After connecting, the runs already in the history are sent too.
 - **About once an hour**, so that a computer that is merely quiet doesn't look
   lost. On Linux the timer's ticks do this. A Mac only wakes for its schedule,
   so connecting installs a LaunchAgent, `net.herila.ResticStation.check-in`,
-  and disconnecting removes it. It isn't installed for root or when
-  `RESTIC_STATION_DATA_DIR` is set.
+  and disconnecting or learning of revocation removes it. Only the default
+  data folder of a signed-in user can manage the job. Root and custom
+  data folders leave it alone.
 - **During a long run**, every 15 minutes when something is due, because no
   other tick starts on Linux until it ends. This starts as well when the
   computer is connected during the run. On a Mac the hourly job does this
@@ -73,8 +82,9 @@ After connecting, the runs already in the history are sent too.
 
 `--if-due` sends when there is a run the console doesn't have, or an hour has
 passed. After a failure it waits 15 minutes. Each check-in promises the next
-contact within two hours, and the console shows a computer that misses it as
-silent.
+contact within two hours. The Mac warns after two hours without a successful
+report, counting from connection if none succeeded. The console can allow
+a longer grace period before sending email.
 
 Manual runs (`run-set`, the app) are sent by the next check-in.
 
@@ -114,6 +124,9 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 | What happens | Result |
 |---|---|
 | Two check-ins, or a check-in and a `connect` or `disconnect`, at once | `console.lock` lets one through. The others say so, or do nothing. The Mac's hourly job is installed and removed under the same lock. |
+| A missing or old installed helper, a disabled job or an interrupted installation | Settings checks that the helper in Applications supports `check-in`, the saved job is intact and launchd has loaded it. Reports after scheduled backups still run. |
+| A different job has the same label | Leave it alone. A loaded job must match the plist path, installed helper and complete command arguments, with no data directory override. |
+| A stop while removing the hourly job | Save the ended connection or finish removing the local connection first. Delete the owned plist before unloading the job, which can terminate its own check-in. A later check-in retries cleanup without sending anything. |
 | A stop after the person's yes, before the console hears it | The connection is saved first with `confirmed: false`. The next check-in confirms it. If the code has expired by then, the connection ends and `connect` starts again. |
 | A stop between storing the key and writing `console.json` | An unused key stays in the secret store. The console never connected it. |
 | A stop between the console storing runs and recording that here | They are sent again and matched by id. |
@@ -122,10 +135,10 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 | The clock is wrong or changed | A last contact in the future counts as due. The console measures silence with its own clock. |
 | An entry in the history can't be read or sent | It is left out. The ones after it still go. |
 | Work ends while a check-in runs | That one finishes first. The one after it sends the result. |
-| The configuration is so large that the console would refuse the report | Names are cut shorter, and at last only the first destinations of each set are sent. |
+| The configuration is so large that the console would refuse the report | Reports include up to 200 sets and 50 destinations per set. For sets over 800,000 bytes in total, shorten names first, then include only the first 10 destinations of each set. |
 | The history or configuration can't be read | The check-in says that the computer needs attention, and the console keeps the sets it had. |
 | The console is slow, down, or something else answers | Each request takes at most 20 seconds, a check-in about 60, and the process is stopped after 120. On Linux the next tick can start that much later, at most once in 15 minutes. |
-| The console is hostile | It learns what is listed above, can't redirect a request, and can't change anything here. |
+| The console is hostile | It learns what is listed above, can't redirect a request, and can end its own connection, which removes its hourly job. It cannot change backups. |
 | `console.json` is damaged or from a newer version | It is an error, never "not connected". |
 
 ## Files
