@@ -5708,6 +5708,9 @@ public final class BackupEngine: Sendable {
             let combined = sourceSettings.merging(targetSettings) { _, target in target }
             try await readOnlySecretPreflight(primary)
             try await readOnlyProbe(primary, destinationSecretEnv: sourceSecrets, expectedExecutableIdentity: executable.identity)
+            // Recheck both stored credentials before clearing a mirror warning.
+            // The probe and copy still use the captured environment.
+            try await readOnlySecretPreflight(mirror)
             let (probe, _) = await probeDestination(
                 mirror, destinationSecretEnv: targetSecrets, expectedExecutableIdentity: executable.identity
             )
