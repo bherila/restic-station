@@ -162,6 +162,7 @@ final class AppModel: ObservableObject {
     var scheduleWarning: String? {
         guard !resolvedConfig.sets.isEmpty, scheduleStateFailure == nil, configLoadError == nil else { return nil }
         if !launchd.isEnabled { return launchd.diagnostic ?? "Check background agent registration." }
+        if launchd.loadState == .legacyConflict { return "The older agent is blocking the calendar. Choose Recover Calendar in Schedules." }
         if let error = launchd.calendarError { return error }
         if launchd.loadState == .outdated { return "The loaded calendar does not match your schedules. Repair it in Schedules." }
         if launchd.loadState == .launchFailed { return LaunchctlCommand.launchFailureMessage }

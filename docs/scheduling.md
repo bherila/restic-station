@@ -55,6 +55,30 @@ coalesces missed calendar events on wake. The user must be logged in.
 - Check the helper’s Full Disk Access separately. Run Re-check to obtain
   current evidence between widely spaced backups.
 
+### When the older registration blocks the calendar
+
+A login can leave a valid calendar on disk while the earlier embedded agent
+owns the same launchd label. Even a job that failed to spawn can occupy it.
+In Schedules or setup, choose **Recover Calendar** and confirm. Loading the
+saved calendar can start overdue work immediately.
+
+Recovery requires the installed app, its enabled ServiceManagement registration
+and a complete launchd description of the submitted interval job, including the
+parent bundle, helper and tick arguments. The installer and tick locks protect
+the check and unregister step. The app verifies the signed bundle, binds the
+helper bytes and requires the managed plist to match this machine's current
+plan. It leaves that file in place. With a busy lock, an edited plan, an
+unrecognized job or incomplete evidence, it stops.
+
+Only after ServiceManagement reports the registration gone and launchd confirms
+the label is free does the app release the tick lock and bootstrap the same
+file. It checks the loaded path, helper, arguments and calendar marker and
+waits for a fresh helper probe. A probe shows that the helper started. Check
+the backup history separately for completion. If interrupted, check Schedules
+again. A remaining old registration can be recovered again. If the label is
+free, use Repair Schedule. Recovery never boots out an unknown job, restores a
+legacy registration or rewrites the calendar after an ambiguous result.
+
 ## Linux: systemd user timer
 
 There is no app on Linux, so scheduling is installed from the helper itself:

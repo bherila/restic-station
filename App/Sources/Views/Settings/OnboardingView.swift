@@ -406,14 +406,14 @@ struct OnboardingView: View {
         switch setup {
         case .ready: return .ok
         case .checking: return .inProgress
-        case .install, .repair, .migrate: return .warning
+        case .install, .repair, .migrate, .recover: return .warning
         }
     }
 
     private var agentLabel: String {
         switch setup {
         case .ready: return "Calendar loaded"
-        case .migrate: return "Legacy agent"
+        case .migrate, .recover: return "Legacy agent"
         case .checking: return "Checking…"
         case .install: return launchd.needsApproval ? "Requires approval" : "Not enabled"
         case .repair: return launchd.loadState == .launchFailed ? "Launch failed" : "Check schedule"

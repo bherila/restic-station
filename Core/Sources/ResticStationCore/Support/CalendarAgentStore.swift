@@ -39,15 +39,20 @@ public struct CalendarAgentStore: Sendable {
     public func apply(_ action: Action) async throws -> Bool {
         guard ProcessInfo.processInfo.environment["RESTIC_STATION_DATA_DIR", default: ""].isEmpty,
               getuid() != 0 else { throw CalendarAgentError.unmanaged }
-        try paths.ensureDirectories()
-        let lock = FileLock(path: paths.locksDir.appendingPathComponent("calendar.lock"), trustedRoot: paths.root)
-        try CalendarAgentStore.acquire(lock)
+        let lock = try installerLock()
         defer { lock.release() }
         return try await replace(action, with: action == .remove ? nil : Self.currentPlan(paths: paths))
     }
 
-    private var domain: String { "gui/\(getuid())" }
-    private func command(_ args: [String], missingOK: Bool = false) async throws -> ProcessResult {
+    func installerLock() throws -> FileLock {
+        try paths.ensureDirectories()
+        let lock = FileLock(path: paths.locksDir.appendingPathComponent("calendar.lock"), trustedRoot: paths.root)
+        try CalendarAgentStore.acquire(lock)
+        return lock
+    }
+
+    var domain: String { "gui/\(getuid())" }
+    func command(_ args: [String], missingOK: Bool = false) async throws -> ProcessResult {
         let result = try await runner.run(
             [LaunchctlCommand.executablePath] + args, env: nil, currentDirectory: nil,
             onStdoutLine: nil, onStderrLine: nil, timeout: 10
@@ -58,7 +63,7 @@ public struct CalendarAgentStore: Sendable {
         return result
     }
 
-    private func read() throws -> Data? {
+    func read() throws -> Data? {
         var info = stat()
         guard lstat(file.path, &info) == 0 else {
             if errno == ENOENT { return nil }
@@ -88,14 +93,19 @@ public struct CalendarAgentStore: Sendable {
         DurableFile.syncDirectoryAfterInstall(of: file)
     }
 
+    func checkDirectory() throws {
+        let directory = file.deletingLastPathComponent()
+        var info = stat()
+        guard lstat(directory.path, &info) == 0, info.st_uid == getuid(),
+              info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o022 == 0 else { throw CalendarAgentError.unmanaged }
+    }
+
     @discardableResult
     func replace(_ action: Action, with plan: CalendarAgent?) async throws -> Bool {
         let fm = FileManager.default
         let directory = file.deletingLastPathComponent()
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        var info = stat()
-        guard lstat(directory.path, &info) == 0, info.st_uid == getuid(),
-              info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o022 == 0 else { throw CalendarAgentError.unmanaged }
+        try checkDirectory()
         let previous = try read()
         if action == .update && previous == nil { return false } // removal always wins over a queued edit
         let next = try plan?.propertyList()

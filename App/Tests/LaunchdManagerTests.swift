@@ -76,5 +76,7 @@ struct ScheduleCheckTests {
             #expect(AgentSetup(enabled: true, calendar: true, state: state) == .repair)
         }
         #expect(AgentSetup(enabled: true, calendar: true, state: .loaded) == .ready)
+        #expect(LaunchdManager.LoadState.legacyConflict.needsAttention)
+        #expect(AgentSetup(enabled: true, calendar: true, state: .legacyConflict) == .recover)
     }
 }

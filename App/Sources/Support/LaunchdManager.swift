@@ -40,7 +40,7 @@ public final class LaunchdManager: ObservableObject {
     public let embeddedAgentExists: Bool
 
     enum LoadState: Equatable, Sendable {
-        case unchecked, loaded, missing, launchFailed, outdated, unknown
+        case unchecked, loaded, missing, launchFailed, outdated, unknown, legacyConflict
 
         init(exitCode: Int32?, output: Data = Data()) {
             switch exitCode {
@@ -50,7 +50,7 @@ public final class LaunchdManager: ObservableObject {
             }
         }
 
-        var needsAttention: Bool { self == .outdated || self == .missing || self == .unknown || self == .launchFailed }
+        var needsAttention: Bool { self == .outdated || self == .missing || self == .unknown || self == .launchFailed || self == .legacyConflict }
     }
 
     @Published private(set) var loadState: LoadState = .unchecked
@@ -110,7 +110,10 @@ public final class LaunchdManager: ObservableObject {
             // Returning from System Settings or changing registration supersedes an old probe.
             guard let self, self.probeGeneration == generation else { return }
             let state = LoadState(exitCode: result?.exitCode, output: result?.stdout ?? Data())
-            if self.calendarInstalled, state == .loaded, let result {
+            if self.calendarInstalled, self.service.status == .enabled, let result,
+               CalendarAgentStore.isLegacyJob(result) {
+                self.loadState = .legacyConflict
+            } else if self.calendarInstalled, state == .loaded, let result {
                 let plan = await Task.detached { try? CalendarAgentStore.currentPlan() }.value
                 guard self.probeGeneration == generation else { return }
                 self.loadState = plan?.matches(result.stdout) == true ? .loaded : .outdated
@@ -149,6 +152,22 @@ public final class LaunchdManager: ObservableObject {
             try await removeLegacy()
         }
         try await CalendarAgentStore().apply(.enable)
+        calendarError = nil
+    }
+
+    /// Invoked only after confirmation. A stale alert must never fall
+    /// through to ordinary registration or remove a different job.
+    func recoverCalendar() async throws {
+        defer { refreshStatus() }
+        guard installedApp, embeddedAgentExists, loadState == .legacyConflict,
+              HelperInvoker.helperURL.path == CalendarAgent.helper else { throw CalendarAgentError.unmanaged }
+        try await CalendarAgentStore().recoverLegacy(
+            unregister: {
+                guard self.service.status == .enabled else { throw CalendarAgentError.unmanaged }
+                try await self.service.unregister()
+            },
+            removed: { self.service.status == .notRegistered }
+        )
         calendarError = nil
     }
 
