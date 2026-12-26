@@ -19,6 +19,15 @@ struct RunDetailView: View {
     @State private var metadata: RunMetadata?
     @State private var followTail = true
     @State private var didCopySnapshotId = false
+    @State private var confirmation: MirrorConfirmation?
+    @State private var retryResult: (run: String, message: String)?
+
+    private struct MirrorConfirmation: Identifiable {
+        let id: UUID
+        let setId: UUID
+        let label: String
+        let fingerprint: String
+    }
 
 
     var body: some View {
@@ -30,6 +39,21 @@ struct RunDetailView: View {
         }
         .navigationTitle("Restic Station")
         .navigationSubtitle(subtitle)
+        .alert(item: $confirmation) { target in
+            Alert(
+                title: Text("Retry copy to \(target.label)?"),
+                message: Text("Copy all missing eligible snapshots from the current primary. This won’t take a backup, change the schedule or run retention."),
+                primaryButton: .default(Text("Retry Copy")) {
+                    let selected = runId
+                    Task {
+                        let result = await model.retryMirror(setId: target.setId, destId: target.id,
+                                                             expectedConfig: target.fingerprint)
+                        retryResult = (selected, result.message)
+                    }
+                },
+                secondaryButton: .cancel()
+            )
+        }
         .onAppear { reload() }
         .onChange(of: runId) { _, _ in reload() }
         // Every filesystem/notification event the watcher coalesces is also
@@ -84,6 +108,8 @@ struct RunDetailView: View {
 
     private func reload() {
         metadata = model.runMetadata(runId: runId)
+        confirmation = nil
+        retryResult = nil
         followTail = true
         didCopySnapshotId = false
         refresh()
@@ -100,6 +126,35 @@ struct RunDetailView: View {
     }
 
     // MARK: - Header
+
+    @ViewBuilder
+    private func mirrorStatus(setId: UUID, destId: UUID) -> some View {
+        if let set = model.resolvedConfig.sets.first(where: { $0.id == setId }),
+           let mirror = set.destinations.first(where: { $0.id == destId && !$0.isPrimary }) {
+            LabeledContent("Last verified sync") {
+                if let date = model.repoStatus(destId: destId)?.lastSyncedAt {
+                    Text(RunFormat.relative(date)).help(RunFormat.absolute(date))
+                } else {
+                    Text("None recorded")
+                }
+            }
+            if status == .skipped || status == .failed || status == .warning {
+                Button("Retry Mirror Copy…") {
+                    let fingerprint = MaintenanceBinding.effectiveSetFingerprint(
+                        machineId: model.machine.machineId, set: set, configFingerprint: model.configFingerprint,
+                        machineFingerprint: ConfigStore(paths: model.paths).machineFileFingerprint(),
+                        resticExecutableIdentity: nil
+                    )
+                    confirmation = MirrorConfirmation(id: destId, setId: setId, label: mirror.label, fingerprint: fingerprint)
+                }
+                .disabled(model.backUpNowUnavailableReason(setId: setId) != nil || model.configChangedOnDisk
+                          || model.configLoadError != nil || model.machineLoadError != nil)
+                if let result = retryResult, result.run == runId {
+                    Text(result.message).font(.callout).textSelection(.enabled)
+                }
+            }
+        }
+    }
 
     private var header: some View {
         Form {
@@ -126,6 +181,9 @@ struct RunDetailView: View {
                 }
                 LabeledContent("Backup set", value: setName)
                 LabeledContent("Destination", value: model.destinationLabel(setId: setId, destId: destId))
+                if kind == .copy, let setId, let destId {
+                    mirrorStatus(setId: setId, destId: destId)
+                }
                 LabeledContent("Kind") {
                     Label(kind.label, systemImage: kind.symbolName)
                 }

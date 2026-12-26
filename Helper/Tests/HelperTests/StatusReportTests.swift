@@ -439,6 +439,7 @@ struct StatusReportTests {
         #expect(text.contains("\"reachable\" : null"))
         #expect(text.contains("\"lastSyncedAt\" : null"))
         #expect(text.contains("\"lastError\" : null"))
+        #expect(text.contains("\"missedCopyReason\" : null"))
         #expect(text.contains("\"secretProblem\" : null"))
     }
 

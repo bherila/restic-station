@@ -2,13 +2,14 @@ import ArgumentParser
 import Foundation
 import ResticStationCore
 
-/// `run-set --set <uuid> [--kind backup|check|prune]` — the manual-trigger
+/// `run-set --set <uuid> [--kind backup|check|copy|prune] [--dest <uuid>]` — the manual-trigger
 /// entry point (`docs/tasks/T10-helper-cli.md`): "Back Up Now" and friends
 /// from the app spawn exactly this.
 struct RunSet: AsyncParsableCommand {
     enum Kind: String, ExpressibleByArgument, CaseIterable {
         case backup
         case check
+        case copy
         case prune
     }
 
@@ -24,7 +25,17 @@ struct RunSet: AsyncParsableCommand {
     @Option(name: .long, help: "Which operation to run.")
     var kind: Kind = .backup
 
-    /// Accepted and ignored. An app built before `retention plan` sends it
+    @Option(name: .long, help: "For --kind copy only, the enabled mirror UUID. Copies missing snapshots without a backup or retention.")
+    var dest: UUID?
+
+    func validate() throws {
+        guard (kind == .copy) == (dest != nil) else {
+            throw ValidationError("--kind copy requires --dest, and only copy accepts --dest.")
+        }
+    }
+
+    /// For a copy, bind to the effective set the app showed for confirmation.
+    /// Ignored for other actions. An app built before `retention plan` sends it
     /// with `--kind prune`, and should get that kind's own refusal rather
     /// than a usage error.
     @Option(name: .long, parsing: .unconditional, help: .hidden)
@@ -45,7 +56,7 @@ struct RunSet: AsyncParsableCommand {
         }
 
         let context = try await HelperContext.make(.migrating)
-        // `scheduled`: backup and check are both things this machine *does
+        // `scheduled`: backup, copy and check are things this machine *does
         // to* a set, so a set disabled here must not run — unlike the
         // repository utilities, which use `addressable`.
         guard let backupSet = context.scheduled.set(id: set) else {
@@ -66,6 +77,32 @@ struct RunSet: AsyncParsableCommand {
         case .check:
             let outcome = await context.engine.runCheck(backupSet, trigger: .manual)
             handle(outcome)
+        case .copy:
+            guard let dest else { throw ValidationError("Choose a mirror with --dest.") }
+            let paths = context.paths
+            let id = backupSet.id
+            let store = context.configStore
+            let machineId = context.scheduled.machineId
+            let machineFingerprint = store.machineFileFingerprint()
+            let binding = MaintenanceBinding.effectiveSetFingerprint(
+                machineId: machineId, set: backupSet, configFingerprint: try store.currentFileFingerprint(),
+                machineFingerprint: machineFingerprint, resticExecutableIdentity: nil
+            )
+            if let expectedConfig, expectedConfig != binding {
+                HelperExit.fail("Settings changed. Reload the set and review the mirror before retrying.")
+            }
+            let result = await context.engine.retryMirror(set: backupSet, destinationId: dest) {
+                let views = try HelperContext.loadViews(paths: paths, configStore: store, access: .inspecting)
+                guard views.scheduled.machineId == machineId,
+                      store.machineFileFingerprint() == machineFingerprint else { return nil }
+                return views.scheduled.set(id: id)
+            }
+            switch result {
+            case .current: print("Mirror is already up to date.")
+            case .copied: print("Mirror copy verified.")
+            case .busy: HelperExit.fail("Another operation for this backup set is already running.", code: 2)
+            case .failed(let reason): HelperExit.fail(reason)
+            }
         case .prune:
             // Refused at the top; here only because the switch is exhaustive.
             throw CLIFailure(code: .operationNotAllowed, message: Self.pruneRefusal)

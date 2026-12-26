@@ -605,13 +605,13 @@ public final class BackupEngine: Sendable {
             let (probe, _) = await probeDestination(secondary)
             record(probe: probe, for: secondary)
             guard probe == .reachable else {
-                // Offline mirrors are *expected* (an external disk that is
-                // not plugged in). No run record — the UI surfaces this as
-                // staleness computed from `lastSyncedAt`
-                // (`docs/scheduling.md` §Staleness).
-                logWarning(
-                    "BackupEngine: skipping secondary \"\(secondary.label)\": \(describe(probe))"
-                )
+                // A later probe must not erase the reason this backup missed
+                // a mirror. Keep the primary's own result intact.
+                do {
+                    try recordMissedCopy(probe, setId: set.id, mirror: secondary, trigger: trigger, groupId: groupId)
+                } catch {
+                    infrastructureFailures.append("Could not record a skipped mirror copy: \(error)")
+                }
                 continue
             }
 
@@ -5538,6 +5538,9 @@ public final class BackupEngine: Sendable {
             // The launch revalidation's query saw it (#152); already recorded.
             logWriter?.appendLine("restic did not run: \(error.message)")
             return .didNotRun(reason: error.message, preflightFailure: error.preflightFailure)
+        } catch let error as CopyRefusal {
+            logWriter?.appendLine(error.message)
+            return .didNotRun(reason: error.message, preflightFailure: .reason(error.message))
         } catch let error as RetentionLaunchRefusal {
             logWriter?.appendLine("restic did not run: \(error.message)")
             return .didNotRun(reason: error.message, preflightFailure: .reason(error.message))
@@ -5626,6 +5629,196 @@ public final class BackupEngine: Sendable {
             logWarning("BackupEngine: \(reason)")
             return reason
         }
+    }
+
+    /// Only fixed messages go to history. An offline reason can otherwise
+    /// contain arbitrary process diagnostics or names from a local path.
+    @discardableResult
+    private func recordMissedCopy(
+        _ probe: RepoProbeResult, setId: UUID, mirror: Destination, trigger: RunTrigger, groupId: String?
+    ) throws -> String {
+        let detail: String
+        switch probe {
+        case .offline("timed out"): detail = "connection timed out"
+        case .offline("volume not mounted"): detail = "volume not mounted"
+        case .offline("repository path does not exist"): detail = "repository path does not exist"
+        case .error(.fatal): detail = "repository probe failed"
+        case .error(let code): detail = code.userFacingMessage
+        case .needsAttention(.cloudRepositoryNotHydrated, _): detail = "download the repository files first"
+        case .needsAttention: detail = "check the mirror credentials"
+        default: detail = "destination unavailable"
+        }
+        let reason = "Mirror copy skipped: " + detail
+        logWarning("BackupEngine: \(reason)")
+        let run = try runStore.begin(kind: .copy, setId: setId, destId: mirror.id, trigger: trigger, groupId: groupId)
+        try runStore.finish(run, status: .skipped, errorSummary: reason)
+        try stateStore.updateRepoStatus(destId: mirror.id) { $0.missedCopyReason = reason }
+        return reason
+    }
+
+    public enum MirrorRetryResult: Equatable, Sendable {
+        case current, copied, busy, failed(String)
+    }
+
+    /// Copy only the missing content of one enabled mirror. The helper resolves
+    /// the scheduling view again under the set lock, at launch and on completion.
+    /// This path never calls runSet, advances its clock or runs retention.
+    public func retryMirror(set: BackupSet, destinationId: UUID,
+                            currentSet: @escaping @Sendable () throws -> BackupSet?) async -> MirrorRetryResult {
+        guard let primary = set.destinations.first(where: \.isPrimary),
+              let mirror = set.destinations.first(where: { $0.id == destinationId && !$0.isPrimary }),
+              let configured = config.sets.first(where: { $0.id == set.id }),
+              configured.destinations.contains(primary), configured.destinations.contains(mirror)
+        else { return .failed("Choose an enabled mirror of this set.") }
+
+        let (lock, acquisition) = acquireSetLock(setId: set.id)
+        switch acquisition {
+        case .acquired: break
+        case .busy: return .busy
+        case .failed(let error): return .failed("Backup set lock unavailable: \(error)")
+        }
+        defer { lock.release() }
+        let changed = "The backup set changed. Reload the configuration before retrying."
+        @Sendable func checkSet() throws {
+            guard try currentSet() == set else { throw CopyRefusal(message: changed) }
+            for dest in [primary, mirror] {
+                guard try self.pendingPurgePatterns(setId: set.id, set: set, destinationId: dest.id).isEmpty else {
+                    throw CopyRefusal(message: "A purge is pending. Run a normal backup first.")
+                }
+            }
+        }
+        do {
+            try checkSet()
+            guard let executable = restic.maintenanceExecutable() else {
+                return .failed("Cannot verify the restic executable.")
+            }
+            // Capture both sides once. A later comparison can refuse a
+            // changed store, but must never supply the child's credentials.
+            let sourceSecrets = try await restic.maintenanceSecretEnvironment(for: primary)
+            let targetSecrets = try await restic.maintenanceSecretEnvironment(for: mirror)
+            let sourceSettings = primary.nonSecretEnv.merging(sourceSecrets) { _, secret in secret }
+            let targetSettings = mirror.nonSecretEnv.merging(targetSecrets) { _, secret in secret }
+            // restic has one environment for both repositories. Only the
+            // host selector has its own rule (mirror wins, then use IDs).
+            for (key, value) in sourceSettings where key != "RESTIC_HOST" {
+                if let other = targetSettings[key], other != value {
+                    return .failed("The primary and mirror require conflicting environment settings.")
+                }
+            }
+            let combined = sourceSettings.merging(targetSettings) { _, target in target }
+            try await readOnlySecretPreflight(primary)
+            try await readOnlyProbe(primary, destinationSecretEnv: sourceSecrets, expectedExecutableIdentity: executable.identity)
+            let (probe, _) = await probeDestination(
+                mirror, destinationSecretEnv: targetSecrets, expectedExecutableIdentity: executable.identity
+            )
+            record(probe: probe, for: mirror)
+            guard probe == .reachable else {
+                let reason = try recordMissedCopy(probe, setId: set.id, mirror: mirror, trigger: .manual, groupId: nil)
+                return .failed(reason)
+            }
+            let copy = ResticInvocation(
+                destination: mirror, fromDestination: primary, destinationSecretEnv: targetSecrets,
+                fromDestinationSecretEnv: sourceSecrets, expectedExecutableIdentity: executable.identity
+            )
+            let environment = try await restic.environment(for: copy)
+            let host = environment["RESTIC_HOST"].flatMap { $0.isEmpty ? nil : $0 }
+
+            // An ordinary snapshot listing may omit unreadable snapshots. Use
+            // the independent storage inventory too, as for a mirror proof.
+            @Sendable func read(_ destination: Destination, forLaunch: Bool = false) async throws -> RepositoryEvidence {
+                let own = destination.isPrimary ? sourceSecrets : targetSecrets
+                return try await self.repositoryEvidence(ResticInvocation(
+                    destination: destination, destinationSecretEnv: forLaunch ? combined : own,
+                    expectedExecutableIdentity: executable.identity, ignoresHostFilter: true
+                ))
+            }
+            let source = try await read(primary)
+            let target = try await read(mirror)
+            guard source.repositoryId != target.repositoryId else {
+                return .failed("The primary and mirror have the same repository ID.")
+            }
+            let candidates = MirrorCopySelection.candidates(requested: [], host: host, primary: source.snapshots)
+            guard !candidates.isEmpty else {
+                return .failed("No primary snapshots are eligible. Check the repository and RESTIC_HOST.")
+            }
+            let held = Set(target.snapshots.map(\.content))
+            let missing = candidates.filter { !held.contains($0.content) }.map(\.id)
+            guard missing.count <= ResticCommand.maximumSnapshotIDs else {
+                return .failed("Too many snapshots for a bounded retry. Run a normal backup instead.")
+            }
+            @Sendable func unchanged() async throws {
+                guard try await self.restic.maintenanceSecretEnvironment(for: primary) == sourceSecrets,
+                      try await self.restic.maintenanceSecretEnvironment(for: mirror) == targetSecrets else {
+                    throw CopyRefusal(message: "The copy environment changed. Try again.")
+                }
+                try checkSet()
+            }
+            if missing.isEmpty {
+                try await unchanged()
+                try saveSync(mirror)
+                return .current
+            }
+
+            // Never issue an unbounded copy. A new snapshot must not be
+            // smuggled into this generation or silently counted as mirrored.
+            let command = ResticCommand.copy(toRepo: mirror.repoURL, fromRepo: primary.repoURL, snapshotIDs: missing)
+            defer { try? stateStore.clearCurrentRun(setId: set.id) }
+            let result = await performChild(
+                kind: .copy, setId: set.id, destination: mirror, trigger: .manual, groupId: nil,
+                phase: "copying-\(mirror.id.uuidString)", command: command, invocation: copy, streamProgress: false,
+                chooseCommand: {
+                    .run(command, copy, confirm: {
+                        do {
+                            let latest = try await read(primary)
+                            let copied = try await read(mirror)
+                            try await unchanged()
+                            let now = MirrorCopySelection.candidates(requested: [], host: host, primary: latest.snapshots)
+                            guard latest.repositoryId == source.repositoryId, copied.repositoryId == target.repositoryId,
+                                  !now.isEmpty, MirrorCopySelection.afterCopy(
+                                    considered: Set(candidates.map(\.content)), primary: now, mirror: copied.snapshots
+                                  ) == .complete else {
+                                return .doubtful("The mirror could not be confirmed current after the retry.")
+                            }
+                            return .complete
+                        } catch {
+                            return .doubtful("Could not verify both repositories after the retry.")
+                        }
+                    })
+                },
+                launchPreflight: {
+                    // An otherwise disjoint variable from the other side
+                    // can change the account selected by a backend. Require
+                    // the combined copy settings to reach the same IDs.
+                    let latest = try await read(primary, forLaunch: true)
+                    let current = try await read(mirror, forLaunch: true)
+                    guard latest.repositoryId == source.repositoryId, current.repositoryId == target.repositoryId,
+                          Set(latest.snapshots.map(\.id)) == Set(source.snapshots.map(\.id)),
+                          Set(current.snapshots.map(\.id)) == Set(target.snapshots.map(\.id)) else {
+                        throw CopyRefusal(message: "A repository changed before the copy. Try again.")
+                    }
+                    try await unchanged()
+                }
+            )
+            switch result {
+            case .deferred(let reason): return .failed(reason)
+            case .infrastructureFailure(let failure): return .failed(failure.reason)
+            case .completed(let child):
+                if let failure = child.infrastructureFailureReason { return .failed(failure) }
+                guard child.child.status == .success, !child.leftSnapshotsBehind else {
+                    return .failed("Mirror retry could not confirm a complete copy. See the run log.")
+                }
+                try saveSync(mirror)
+                return .copied
+            }
+        } catch let error as CopyRefusal {
+            return .failed(error.message)
+        } catch {
+            return .failed("Cannot verify this set and both repositories. Check their status before retrying.")
+        }
+    }
+
+    private struct CopyRefusal: Error, Sendable {
+        let message: String
     }
 
     /// Writes exactly one `.skipped` index record — the "another run for
@@ -5842,11 +6035,20 @@ public final class BackupEngine: Sendable {
     /// `lastSyncedAt` = end of the last successful `backup` (primary) or
     /// `copy` (secondary), per `docs/data-model.md` §repo-status.
     private func markSynced(_ destination: Destination) {
-        updateRepoStatus(destId: destination.id) { status in
+        do {
+            try saveSync(destination)
+        } catch {
+            logWarning("BackupEngine: could not save sync status for destination \(destination.id): \(error)")
+        }
+    }
+
+    private func saveSync(_ destination: Destination) throws {
+        try stateStore.updateRepoStatus(destId: destination.id) { status in
             // restic just ran against this repository, past the runner's own
             // online-only check, so it answered as a reachable probe would.
             status.record(probe: .reachable, at: self.now())
             status.lastSyncedAt = self.now()
+            status.missedCopyReason = nil
         }
     }
 

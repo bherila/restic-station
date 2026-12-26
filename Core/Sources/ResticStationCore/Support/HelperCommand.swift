@@ -22,6 +22,7 @@ public enum HelperCommand: Equatable, Sendable {
     case tick
     /// `run-set --set <uuid> --kind backup` — "Back Up Now".
     case backUpNow(setId: UUID)
+    case retryMirror(setId: UUID, destId: UUID, expectedConfig: String)
     /// `run-set --set <uuid> --kind prune [--expected-config <fingerprint>]`.
     /// **Always refused** by the helper (#82), and never sent by the app
     /// while ``ManualRetentionApplyAvailability`` is closed. Goes away when
@@ -80,6 +81,8 @@ public enum HelperCommand: Equatable, Sendable {
             // Attached form so a fingerprint can never be reparsed as an option.
             if let expectedConfig { argv.append("--expected-config=\(expectedConfig)") }
             return argv
+        case .retryMirror(let setId, let destId, let expectedConfig):
+            return Self.runSet(setId: setId, kind: "copy") + ["--dest", Self.render(destId), "--expected-config=\(expectedConfig)"]
         case .check(let setId):
             return Self.runSet(setId: setId, kind: "check")
         case .maintenancePrune(let setId, let destId, let expectedDestination, let dryRun, let json):
