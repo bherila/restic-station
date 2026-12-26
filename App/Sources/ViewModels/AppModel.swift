@@ -902,6 +902,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func retryMirror(setId: UUID, destId: UUID, expectedConfig: String) async -> HelperResult {
+        if let reason = backUpNowUnavailableReason(setId: setId) { return .failed(output: reason) }
+        pendingActionSetIds.insert(setId)
+        defer {
+            pendingActionSetIds.remove(setId)
+            refresh()
+        }
+        return await helper.run(.retryMirror(setId: setId, destId: destId, expectedConfig: expectedConfig))
+    }
+
     func clearLastHelperMessage() {
         lastHelperMessage = nil
     }

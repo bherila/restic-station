@@ -115,6 +115,15 @@ restic -r <secondaryRepo> init --json --from-repo <primaryRepo> --copy-chunker-p
 plus env: destination's password/env as usual, **and** `RESTIC_FROM_PASSWORD_COMMAND=/usr/bin/security find-generic-password -s restic-station -a <primary-uuid> -w` (and primary's secret env merged in — note: if primary and secondary both need conflicting env like two different `AWS_SECRET_ACCESS_KEY`s, use `--from-password-command` CLI flag for the password; conflicting *other* secret env across two S3 accounts is a known v1 limitation — document in UI as "two S3 destinations in one set must use the same credentials" and revisit post-v1).
 Output (`init-secondary.json`): same `initialized` message. Without `--copy-chunker-params` deduplication between primary and mirror is destroyed — the flag is non-negotiable.
 
+### Manual mirror retry
+
+The helper captures both secret environments once. It checks each repository
+with its own credentials and then verifies the same repository and snapshot
+IDs under the combined settings that the copy will use. A conflicting variable
+refuses the retry, except for `RESTIC_HOST`, which selects eligible snapshot
+IDs before launch. Store comparisons may veto a retry but never replace the
+captured values. The password commands still resolve passwords by destination.
+
 ### backup
 ```
 restic -r <primaryRepo> backup --json [--dry-run] [--exclude-cloud-files] [--exclude-caches] [--exclude-larger-than <size>] [--exclude <pat>]... [--iexclude <pat>]... <source>...

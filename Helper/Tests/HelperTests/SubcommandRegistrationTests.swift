@@ -110,6 +110,20 @@ import Testing
     #expect(names == ["export", "import", "validate", "show", "upgrade", "acknowledge-migration"])
 }
 
+@Test func retryMirrorBindsTheDestinationAndCannotDefaultToBackup() throws {
+    let set = UUID()
+    let mirror = UUID()
+    let command = HelperCommand.retryMirror(setId: set, destId: mirror, expectedConfig: "settings")
+    let parsed = try #require(HelperMain.parseAsRoot(command.argv) as? RunSet)
+    #expect(parsed.kind == .copy)
+    #expect(parsed.set == set)
+    #expect(parsed.dest == mirror)
+    #expect(parsed.expectedConfig == "settings")
+    let base = ["run-set", "--set", set.uuidString]
+    #expect(throws: (any Error).self) { try HelperMain.parseAsRoot(base + ["--kind", "copy"]) }
+    #expect(throws: (any Error).self) { try HelperMain.parseAsRoot(base + ["--dest", mirror.uuidString]) }
+}
+
 @Test func setsExposesListOnly() {
     let names: [String?] = Sets.configuration.subcommands.map { subcommand in
         subcommand.configuration.commandName

@@ -16,7 +16,7 @@ import Testing
 //   RunSet.swift        commandName: "run-set"
 //                       @Option(name: .long) var set: UUID          → --set
 //                       @Option(name: .long) var kind: Kind = .backup → --kind
-//                       enum Kind: String { case backup, check, prune }
+//                       enum Kind: String { case backup, check, copy, prune }
 //   InitSecondary.swift commandName: "init-secondary"
 //                       @Option(name: .long) var set: UUID          → --set
 //                       @Option(name: .long) var dest: UUID         → --dest
@@ -57,6 +57,12 @@ private let destId = UUID(uuidString: "0B7A50D4-9C3E-4F5B-9A0E-8E1F2C3D4A5B")!
         expected.append("6B29FC40-CA47-1067-B31D-00DD010662DA")
         expected.append(contentsOf: ["--kind", "backup"])
         #expect(HelperCommand.backUpNow(setId: setId).argv == expected)
+    }
+
+    @Test func retryMirror() {
+        let command = HelperCommand.retryMirror(setId: setId, destId: destId, expectedConfig: "settings")
+        #expect(command.argv == ["run-set", "--set", setId.uuidString, "--kind", "copy",
+                                 "--dest", destId.uuidString, "--expected-config=settings"])
     }
 
     @Test func prune() {

@@ -555,7 +555,9 @@ assert_run3() {
     [[ -n "$group_id" && "$group_id" != "$RUN2_GROUP_ID" ]] || fail "$step" "expected a new groupId, got '$group_id'"
 
     copy_count="$(idx_count copy "" "$SET_ID" "$SECONDARY_DEST_ID" "$group_id")"
-    [[ "$copy_count" -eq 0 ]] || fail "$step" "expected no copy record for the offline secondary, found $copy_count"
+    [[ "$copy_count" -eq 1 ]] || fail "$step" "expected exactly one mirror result, found $copy_count"
+    [[ "$(idx_count copy skipped "$SET_ID" "$SECONDARY_DEST_ID" "$group_id")" -eq 1 ]] \
+        || fail "$step" "expected a skipped copy in the backup group"
 
     local reachable secondary_synced
     reachable="$(json_field "$DATA_DIR/state/repo-status-${SECONDARY_DEST_ID}.json" reachable)"

@@ -475,7 +475,7 @@ Secret-env item is optional (absent for local/sftp destinations without credenti
 A scheduled set run produces **multiple** index lines: one `backup` (primary),
 one `purge` per applicable destination whenever active `purgeExcludes` exist
 (one per destination whose watermark still has that pattern pending), one
-`copy` per attempted secondary (up to three when
+`copy` per attempted secondary (one skipped record if its probe refused, up to three when
 snapshots kept arriving, `restic-cli.md` §Copying after a purge),
 and one `prune` per repo where retention ran. They share a `groupId` field (=
 the backup's runId) so the UI can nest them. A purge whose launch carries
@@ -786,13 +786,16 @@ cannot violate one of these is bookkeeping, not danger.
   "reachable": false,
   "probedAt": "2026-07-26T20:57:10Z",
   "lastSyncedAt": "2026-07-12T02:31:00Z",
+  "missedCopyReason": null,
   "lastError": null,
   "attention": null,
   "attentionSince": null
 }
 ```
 
-`lastSyncedAt` for a secondary = end time of the last successful `copy` that is known to have left it with every snapshot it should have. A copy limited to a purge's own snapshots does not count, nor does one that left some behind (`restic-cli.md` §Copying after a purge). For the primary = end of last successful `backup`. Staleness (UI + menubar warning): `now − lastSyncedAt > stalenessWarningDays`. These times are for display only. A clock change, a copied state directory or a change made outside the app can make them wrong, so they are never evidence that a mirror may be pruned (#111).
+`missedCopyReason` is a fixed message for a skipped mirror probe or null. Older records lack this field. Reachability changes only the probe result. A successful sync clears the missed copy reason.
+
+`lastSyncedAt` for a secondary is the last confirmed sync, including a manual retry that proved the mirror already held every eligible snapshot. A copy limited to a purge's own snapshots does not count, nor does one that left some behind (`restic-cli.md` §Copying after a purge). For the primary = end of last successful `backup`. Staleness (UI + menubar warning): `now − lastSyncedAt > stalenessWarningDays`. These times are for display only. A clock change, a copied state directory or a change made outside the app can make them wrong, so they are never evidence that a mirror may be pruned (#111).
 
 `attention` is the latest probe's typed reason a human must act (`RepoProbeResult.needsAttention`, the same values as §state/secret-attention's `attention`), or `null` when that probe answered anything else: reachable, offline, or a restic error. `attentionSince` is when it was first seen and is kept while it stays the same. Every probe writer goes through `RepoStatus.record(probe:at:)`: the engine's probes, the tick's 30-minute reprobe, `probe-repo`, and a successful `backup`, `copy` or `init`, which count as a reachable probe. The one other writer is the runner's own refusal of a repository with online-only files, which sets `cloud_repository_not_hydrated` with `RepoStatus.note(attention:at:)`, along with `reachable: false` and `lastError`, and leaves `probedAt` alone because it was not a probe. An unknown `attention` value, from a newer build, reads as `null` rather than failing the record. **Set health reads only `cloud_repository_not_hydrated` from this field (#180):** a local repository in iCloud Drive or a File Provider folder with online-only files. It shows as that destination's attention, worded "not downloaded", unless the destination also has a secret-attention record, which wins. Unlike a secret problem it has no pre-flight to clear it, so the next probe that finds every file local clears it, at the latest on the tick's 30-minute reprobe. The secret values the probe also reports are not projected: `state/secret-attention`, which the secret pre-flight keeps true, owns them.
 
@@ -1128,6 +1131,7 @@ Five things `status` will **not** do quietly, all of which would make it report 
           "reachable": true,
           "stale": false,
           "lastSyncedAt": "2026-07-25T02:31:00.000Z",
+          "missedCopyReason": null,
           "lastError": null,
           "secretProblem": null
         }
