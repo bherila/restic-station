@@ -616,6 +616,22 @@ Only a complete match advances sync time. A current mirror needs no copy.
 An interruption or a changed repository can leave work to retry. No sync time
 can authorize later retention.
 
+**If the primary and mirror report the same repository ID**, the retry stops
+before copying. Check where both destinations resolve. Two paths can point
+to the same storage, and a file-by-file clone also keeps the original ID.
+If you cannot rule out two paths to the same storage, pause the schedule
+while you check. An ordinary backup can run retention.
+
+If you have verified that the stores are separate, the next ordinary backup
+can still [copy eligible snapshots](restic-cli.md#copy-mirror-primary--secondary).
+Check the copy result in Runs and look for the missing snapshots on the
+mirror. A successful copy leaves the IDs unchanged, so the helper still
+refuses manual retries and manual mirror pruning.
+
+When setting up a new mirror, use `init-secondary`
+on an empty destination to share chunking parameters while giving the
+mirror its own ID.
+
 ## What the app does (and doesn't)
 
 The app is macOS-only; on Linux the helper is the whole product.
