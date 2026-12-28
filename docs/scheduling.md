@@ -567,7 +567,7 @@ The operation-exclusion locks use `flock(2)` `LOCK_EX | LOCK_NB` on files under 
 | `set-<setId>.lock` | any run touching that set (scheduled or manual, incl. restore & prune) | one operation per set at a time |
 | `health.lock` | a live health probe | exercise the backing filesystem's actual `flock(2)` support without contending with production work |
 | `state/health.lock`, `runs/health.lock` | a live health probe | exercise `flock(2)` on state/run filesystems when they are separate mounts |
-| `console.lock` | `connect`, `check-in`, `remote-changes allow`/`stop`/`review` or `disconnect` | one at a time; never taken by a backup, and not part of locking health (`web-console.md`) |
+| `console.lock` | `connect`, `check-in`, `remote-changes allow`/`stop`/`review` or `disconnect` | one at a time. A review waits up to ten seconds for it, the others don't; never taken by a backup, and not part of locking health (`web-console.md`) |
 | `secrets.lock` | any secret-store mutation | serialize file-backend read-modify-write and keychain capture/update/conditional rollback across app and helper CLI |
 | `state/schedule-state.lock` | a schedule-state mutation; for purge, the trusted read through rewrite completion and watermark commit | serialize schedule timestamps, check cursors, and purge watermarks across sets; bind destructive state evidence through use |
 | `state/preview-tokens.lock` | a preview-token mutation | preserve single-use destructive capabilities across sets |

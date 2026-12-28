@@ -50,9 +50,9 @@ public struct RemoteChangeLog: Codable, Sendable {
             if let newValue { entries.append(newValue) }
             // A console can ask for nonsense as often as it likes. That must
             // not push out what was really changed, or what someone here said
-            // no to.
+            // no to. The newest always stays, so that it isn't done after all.
             while entries.count > Self.most {
-                entries.remove(at: entries.firstIndex { $0.outcome == .refused && $0.refusal != .saidNo } ?? 0)
+                entries.remove(at: entries.dropLast().firstIndex { $0.outcome == .refused && $0.refusal != .saidNo } ?? 0)
             }
         }
     }
