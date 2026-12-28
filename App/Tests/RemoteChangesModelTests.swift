@@ -188,12 +188,12 @@ struct RemoteChangesModelTests {
             decide: { _ in await gate.wait(); world.note("decided"); return .applied }
         )]
         await model.open(actions(world)).value
-        let decided = model.decide(true, actions(world))
+        model.decide(true, actions(world))
         #expect(!model.canAllow && model.decide(false, actions(world)) == nil && model.later() == nil)
-        await model.close(actions(world)).value
+        let closed = model.close(actions(world))
         await gate.open()
-        await decided?.value
-        #expect(world.events == ["finish", "decided", "finish"])
+        await closed.value
+        #expect(world.events == ["decided", "finish"]) // a check-in before could get in its way
         #expect(model.question == nil && model.end == nil)
     }
 

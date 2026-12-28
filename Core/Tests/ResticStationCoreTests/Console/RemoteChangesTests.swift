@@ -393,14 +393,14 @@ import Testing
         let lock = ConsoleStore(paths: paths).lock, waits = Waits()
         let patient = ConsoleService(
             paths: paths, client: service.client, secrets: service.secrets, computer: service.computer,
-            identity: service.identity, now: service.now, pause: { _ in if waits.next() == 3 { lock.release() } }
+            identity: service.identity, now: service.now, pause: { if waits.next($0) == 3 { lock.release() } }
         )
         guard case .acquired = lock.acquire() else { Issue.record("no lock"); return }
         let waiting = try #require(try await patient.waitingChanges().first)
         #expect(waits.count == 3)
         guard case .acquired = lock.acquire() else { Issue.record("no lock"); return }
         await #expect(throws: ConsoleError.busy) { try await patient.decide(waiting, yes: true) }
-        #expect(waits.count == 23)
+        #expect(waits.count == 23 && waits.seconds == 11.5) // ten more
         lock.release()
         #expect(try await patient.decide(waiting, yes: true) == .applied)
     }
@@ -580,6 +580,8 @@ private final class RemoteCount: @unchecked Sendable {
 private final class Waits: @unchecked Sendable {
     private let lock = NSLock()
     private var made = 0
+    private var waited: TimeInterval = 0
     var count: Int { lock.withLock { made } }
-    func next() -> Int { lock.withLock { made += 1; return made } }
+    var seconds: TimeInterval { lock.withLock { waited } }
+    func next(_ seconds: TimeInterval) -> Int { lock.withLock { made += 1; waited += seconds; return made } }
 }
