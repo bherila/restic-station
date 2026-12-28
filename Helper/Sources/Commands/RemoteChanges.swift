@@ -35,7 +35,7 @@ struct RemoteChangesAllow: AsyncParsableCommand {
     func run() async throws {
         let paths = AppPaths.default()
         let connection = try RemoteChanges.connection()
-        if connection.allowsChanges == true {
+        if connection.allowsChanges {
             say("The console may already ask for changes here.")
             return
         }
@@ -87,6 +87,7 @@ struct RemoteChangesStop: AsyncParsableCommand {
         say("The console can't change anything here any more.")
         // It then forgets the folders, and refuses what is still open.
         _ = try? await ConsoleReporting.checkIn(service, ifDue: false)
+        await ConsoleReporting.updateCalendar(.default())
     }
 }
 
@@ -138,9 +139,10 @@ struct RemoteChangesReview: AsyncParsableCommand {
         case .applied: say("Done.\n")
         case .refused: say("Refused. Everything stays as it is, and the console is told.\n")
         case .gone: say("Nothing was changed: it was taken back on the console, or replaced. Run this again to see.\n")
+        case .decidedAlready: say("Nothing was changed now: someone here already decided about it. See `remote-changes log`.\n")
         case .changedMeanwhile: say("Nothing was changed, because the settings here changed meanwhile. Run this again.\n")
         }
-        return decision != .gone && decision != .changedMeanwhile
+        return decision == .applied || decision == .refused(.saidNo)
     }
 
     static func describe(_ waiting: ConsoleService.WaitingChange) -> String {

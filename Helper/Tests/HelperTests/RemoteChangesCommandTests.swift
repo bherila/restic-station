@@ -10,7 +10,7 @@ import Testing
         let paths = AppPaths(root: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         try paths.ensureDirectories()
         defer { try? FileManager.default.removeItem(at: paths.root) }
-        try Data(#"{"version":1,"entries":[\#(entries)]}"#.utf8).write(to: paths.remoteChangesFile)
+        try Data(#"{"version":1,"schedules":{},"entries":[\#(entries)]}"#.utf8).write(to: paths.remoteChangesFile)
         return try RemoteChangeLog.load(paths).entries
     }
 

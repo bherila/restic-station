@@ -15,7 +15,7 @@ extension ConsoleService {
         guard var current = try store.load(), !current.ended, current.secretId == connection else {
             throw ConsoleError.notConnectedHere
         }
-        current.allowsChanges = allowed
+        current.permission = allowed ? current.permission ?? UUID() : nil
         try store.save(current)
     }
 
@@ -28,6 +28,7 @@ extension ConsoleService {
         /// The set as it would be backed up on this computer.
         public let set: BackupSet
         let connection: UUID
+        let permission: UUID?
         /// The `config.json` that it was checked against.
         let config: String
     }
@@ -37,6 +38,8 @@ extension ConsoleService {
         case refused(RemoteChange.Refusal)
         /// Taken back on the console, or replaced by another one.
         case gone
+        /// Someone here was quicker.
+        case decidedAlready
         /// The settings here aren't the ones that were shown any more.
         case changedMeanwhile
     }
@@ -52,9 +55,10 @@ extension ConsoleService {
     /// are looked at again, because the person may have taken their time.
     public func decide(_ waiting: WaitingChange, yes: Bool) async throws -> Decision {
         try await connected { connection, key in
-            guard connection.secretId == waiting.connection else { return .gone }
+            guard connection.secretId == waiting.connection, connection.permission == waiting.permission else { return .gone }
             let change = waiting.change
             var log = try RemoteChangeLog.load(paths)
+            guard log[change, over: connection.secretId] == nil else { return .decidedAlready }
             guard yes else {
                 try refuse(change, .saidNo, setName: waiting.before.name, over: connection, in: &log)
                 try? await answer(change, "refused", .saidNo, over: connection, key: key)
@@ -84,7 +88,7 @@ extension ConsoleService {
         try acquire(lock)
         defer { lock.release() }
         guard let connection = try store.load(), !connection.ended, connection.confirmed else { throw ConsoleError.notConnectedHere }
-        guard connection.allowsChanges == true else { throw ConsoleError.changesOff }
+        guard connection.allowsChanges else { throw ConsoleError.changesOff }
         guard let identity else { throw ConsoleError.noIdentity }
         guard connection.computer == identity else { throw ConsoleError.copied }
         guard let key = try? await secrets.password(destId: connection.secretId) else { throw ConsoleError.keyUnreadable }
@@ -135,7 +139,7 @@ extension ConsoleService {
                       let set = config.resolved(for: machine).config.sets.first(where: { $0.id == change.setId }) else { continue }
                 waiting.append(WaitingChange(
                     change: change, reasons: reasons, before: before, after: after, set: set,
-                    connection: connection.secretId, config: snapshot.fingerprint
+                    connection: connection.secretId, permission: connection.permission, config: snapshot.fingerprint
                 ))
                 try await answer(change, "waiting", over: connection, key: key)
             }

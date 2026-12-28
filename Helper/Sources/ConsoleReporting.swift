@@ -101,12 +101,14 @@ struct ConsoleReporting {
     /// A Mac wakes up for the times in a calendar job, which has to follow a
     /// schedule that the console changed. Does nothing when it already does.
     ///
+    /// Also once the console may not ask any more: what it changed stays.
+    ///
     /// Never from the calendar job itself or what it started: replacing it
     /// would stop this process half way. The hourly check-in does it then.
     static func updateCalendar(_ paths: AppPaths) async {
         #if os(macOS)
         guard ProcessInfo.processInfo.environment["RESTIC_STATION_CALENDAR"] == nil,
-              (try? ConsoleStore(paths: paths).load())?.allowsChanges == true, ConsoleAgent.isForThisData(paths) else { return }
+              (try? RemoteChangeLog.load(paths))?.hasSchedules == true, ConsoleAgent.isForThisData(paths) else { return }
         // Busy, or switched off by hand: `status` says so, and the next
         // check-in tries again.
         _ = try? await CalendarAgentStore().apply(.update)

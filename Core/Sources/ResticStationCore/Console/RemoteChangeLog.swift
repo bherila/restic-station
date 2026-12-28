@@ -43,11 +43,22 @@ public struct RemoteChangeLog: Codable, Sendable {
     /// Oldest first.
     public internal(set) var entries: [Entry] = []
 
+    /// When the console last changed each set's schedule, by the set's id.
+    /// Apart from the entries, because those can be pushed out.
+    private var schedules: [String: Date] = [:]
+    /// The Mac's wake-up times may have to follow.
+    public var hasSchedules: Bool { !schedules.isEmpty }
+
     subscript(change: RemoteChange, over connection: UUID) -> Entry? {
         get { entries.last { $0.connection == connection && $0.changeId == change.id } }
         set {
             entries.removeAll { $0.connection == connection && $0.changeId == change.id }
-            if let newValue { entries.append(newValue) }
+            if let newValue {
+                entries.append(newValue)
+                if newValue.outcome != .refused, newValue.after?.schedule != nil {
+                    schedules[newValue.setId.uuidString] = newValue.at
+                }
+            }
             // A console can ask for nonsense as often as it likes. That must
             // not push out what was really changed.
             while entries.count > Self.most {
@@ -56,10 +67,7 @@ public struct RemoteChangeLog: Codable, Sendable {
         }
     }
 
-    /// When the console last changed this set's schedule.
-    func lastSchedule(of set: UUID) -> Date? {
-        entries.filter { $0.setId == set && $0.outcome != .refused && $0.after?.schedule != nil }.map(\.at).max()
-    }
+    func lastSchedule(of set: UUID) -> Date? { schedules[set.uuidString] }
 
     /// One that can't be read is an error, never an empty one: it holds what
     /// someone here said no to.

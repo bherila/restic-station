@@ -69,7 +69,7 @@ import Testing
     @Test func aConnectionFromBeforeThisAllowsNothing() throws {
         try Data(#"{"version":1,"address":"https://console.example.com","owner":{"name":"Alex","email":"alex@example.com"},"secretId":"6F9619FF-8B86-D011-B42D-00C04FC964AA","connectedAt":"2026-01-01T00:00:00.000Z","confirmed":true,"ended":false,"sentRuns":0}"#.utf8)
             .write(to: paths.consoleFile)
-        #expect(try world.connection().allowsChanges == nil)
+        #expect(try world.connection().allowsChanges == false)
     }
 
     /// The yes was for that person on that console.
@@ -79,9 +79,9 @@ import Testing
         _ = try await service.disconnect()
         #expect(throws: ConsoleError.notConnectedHere) { try service.allowChanges(true, over: first) }
         try await world.connect(service)
-        #expect(try world.connection().allowsChanges != true)
+        #expect(try world.connection().allowsChanges == false)
         #expect(throws: ConsoleError.notConnectedHere) { try service.allowChanges(true, over: first) }
-        #expect(try world.connection().allowsChanges != true)
+        #expect(try world.connection().allowsChanges == false)
     }
 
     @Test func turningItOffEndsIt() async throws {
@@ -338,11 +338,35 @@ import Testing
         let shown = try await waiting(service)
         try service.allowChanges(false, over: try world.connection().secretId)
         await #expect(throws: ConsoleError.changesOff) { try await service.decide(shown, yes: true) }
+        // Allowed again, over the same connection.
+        try service.allowChanges(true, over: try world.connection().secretId)
+        #expect(try await service.decide(shown, yes: true) == .gone)
         _ = try await service.disconnect()
         try await world.connect(service)
         try service.allowChanges(true, over: try world.connection().secretId)
         #expect(try await service.decide(shown, yes: true) == .gone)
         #expect(try set().sources.count == 2)
+    }
+
+    /// Allowing it when it is allowed already takes nothing away.
+    @Test func allowingTwiceKeepsAnOpenQuestion() async throws {
+        let service = try await allowed()
+        let shown = try await waiting(service)
+        try service.allowChanges(true, over: try world.connection().secretId)
+        #expect(try await service.decide(shown, yes: true) == .applied)
+    }
+
+    /// Two people, or two windows, look at the same question.
+    @Test(arguments: [true, false])
+    func theFirstDecisionStays(_ first: Bool) async throws {
+        let service = try await allowed()
+        let shown = try await waiting(service), alsoShown = try await waiting(service)
+        console.replace = { $0.what.hasSuffix("/answer") ? .curl(28) : nil } // so the console still offers it
+        _ = try await service.decide(shown, yes: first)
+        let before = try log()
+        #expect(try await service.decide(alsoShown, yes: !first) == .decidedAlready)
+        #expect(try log() == before)
+        #expect(try set().sources == (first ? ["/home/sam"] : ["/home/sam/Documents", "/home/sam/Letters"]))
     }
 
     @Test func aCopyOfTheDataFolderChangesNothing() async throws {
@@ -369,6 +393,24 @@ import Testing
         }
         #expect(log.entries.count == RemoteChangeLog.most)
         #expect(log.entries.filter { $0.outcome == .applied }.count == 10)
+    }
+
+    /// It decides whether another one needs a yes.
+    @Test func theLastScheduleIsKeptWhenItsEntryIsPushedOut() throws {
+        let connection = UUID(), at = Date(timeIntervalSince1970: 1_772_362_800)
+        var log = RemoteChangeLog()
+        for id in 0...RemoteChangeLog.most {
+            let change = try Settings.single(Settings.json(#""name":"Papers""#, id: id))
+            log[change, over: connection] = .init(
+                at: at + Double(id), connection: connection, changeId: id, setId: Settings.setId, setName: nil, askedBy: "x",
+                outcome: .applied, approved: false, after: id == 0 ? .init(schedule: .hourly(minute: 1)) : .init(name: "x")
+            )
+        }
+        #expect(!log.entries.contains { $0.changeId == 0 })
+        try log.save(paths)
+        let saved = try RemoteChangeLog.load(paths)
+        #expect(saved.lastSchedule(of: Settings.setId) == at)
+        #expect(saved.hasSchedules && !RemoteChangeLog().hasSchedules)
     }
 
     @Test func theLogIsPrivate() async throws {

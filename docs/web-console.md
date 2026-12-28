@@ -174,7 +174,8 @@ nothing can be. A change never raises the file's schema version.
 
 `remote-changes.json` records each change before it is made and what became of
 it, whoever asked. `remote-changes log` shows it. On a Mac the calendar job is
-updated after the check-in, because it holds the schedule's times.
+updated after a check-in, because it holds the schedule's times. That goes on
+after `remote-changes stop`, because the changed schedule stays.
 
 ### What can go wrong there
 
@@ -186,7 +187,8 @@ updated after the check-in, because it holds the schedule's times.
 | A stop while a change is made | The log says "started". If the settings are what was asked for, it was done. Otherwise it is refused as interrupted and not tried again, because someone may have undone it. |
 | The change is taken back or replaced, or the asker's role ends, while someone here thinks about it | It isn't in the list that is fetched after the yes. Nothing changes. |
 | The console can't be reached after a yes | Nothing changes. A no counts anyway, and is told later. |
-| `remote-changes stop` or a new connection while someone decides | The yes counts for nothing. |
+| `remote-changes stop` or a new connection while someone decides | The yes counts for nothing, also when it is allowed again meanwhile. |
+| Two people here decide about the same change | The first decision stays. |
 | The log can't be read or written | Nothing is changed, because it holds what someone here said no to. Reports go on. |
 | The console is older, slow or sends nonsense | No change is made. The report goes out. |
 | The console is hostile, and changes are allowed | It can rename sets, move schedules to less often or another time, and keep more. To delete older backups sooner, or to have other folders read, it needs a yes here. A schedule moved to once a week makes backups rarer. That stays visible here, in the app and in `remote-changes log`. |
@@ -226,7 +228,7 @@ updated after the check-in, because it holds the schedule's times.
 | `secretId` | the key's id in the secret store |
 | `computer` | hash of this computer's own id |
 | `connectedAt`, `confirmed`, `ended` | |
-| `allowsChanges` | `true` while the console may ask for changes. Missing in files from before that, which counts as no |
+| `permission` | an id while the console may ask for changes, a new one each time it is allowed. Missing means no |
 | `sentRuns`, `lastSentRunId` | how far the history was sent |
 | `lastAttempt`, `lastSuccess`, `problem`, `problemBefore` | the last check-in; `problem` is `unfinished` while it runs, and for its first two minutes `problemBefore`, the one from before it, is shown instead; otherwise it is one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied`, `noIdentity` |
 
@@ -234,7 +236,8 @@ updated after the check-in, because it holds the schedule's times.
 `version` `1` and up to 500 `entries`: the connection and number of the change,
 its set, who asked, when it was done, whether someone here said yes, `outcome`
 (`started`, `applied` or `refused`) and why, and the settings before and after.
-When it is full, the oldest refused ones go first. It stays when the computer
+When it is full, the oldest refused ones go first. `schedules` holds when the
+console last changed each set's schedule, whatever became of the entry. It stays when the computer
 is disconnected.
 
 `secret list` doesn't show the console's key, because it lists destinations.

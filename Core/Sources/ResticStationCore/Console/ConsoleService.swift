@@ -335,7 +335,7 @@ public struct ConsoleService: Sendable {
         }
 
         // First, so that the report has the settings as they are afterwards.
-        if connection.allowsChanges == true {
+        if connection.allowsChanges {
             do {
                 try await handleChanges(connection, key: key, until: started.addingTimeInterval(Self.timeForChanges))
             } catch ConsoleError.notConnected {
@@ -351,7 +351,7 @@ public struct ConsoleService: Sendable {
             let batch = Array(runs[sent...].prefix(ConsoleReport.runsPerReport))
             let report = ConsoleReport(
                 status: status, runs: batch, moreRuns: sent + batch.count < runs.count, computer: computer, now: now(),
-                allowsChanges: connection.allowsChanges == true
+                allowsChanges: connection.allowsChanges
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.withoutEscapingSlashes]

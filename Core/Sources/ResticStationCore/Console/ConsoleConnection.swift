@@ -58,8 +58,10 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     /// The console may not have heard this computer's yes yet.
     public var confirmed = false
     /// Someone here allowed the console to ask for other settings. Kept with
-    /// the connection, so it ends with it. Files from before this have none.
-    public var allowsChanges: Bool?
+    /// the connection, so it ends with it. A new id each time, so that a yes
+    /// from before it was turned off counts for nothing afterwards.
+    var permission: UUID?
+    public var allowsChanges: Bool { permission != nil }
     /// The console said that this key no longer works. Nothing is sent again.
     public var ended = false
     /// How many entries of `runs/index.jsonl` it has, and the last of them.

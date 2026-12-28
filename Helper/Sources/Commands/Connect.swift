@@ -77,7 +77,7 @@ struct Connect: AsyncParsableCommand {
             return
         }
         say("Last check-in: \(connection.lastSuccess.map { $0.formatted(.iso8601) } ?? "none yet").")
-        say(connection.allowsChanges == true
+        say(connection.allowsChanges
             ? "It may ask for other backup settings here. `remote-changes stop` ends that."
             : "It can't change anything here. `remote-changes allow` lets it ask.")
         if connection.contactOverdue() { say("The two-hour check-in is overdue. Email alerts may wait longer.") }
@@ -108,6 +108,8 @@ struct Disconnect: AsyncParsableCommand {
             case .leftAlone:
                 say("This data folder may be a copy of another computer's. That computer stays connected, so leave it on the console.")
             }
+            // No hourly check-in does it any more.
+            await ConsoleReporting.updateCalendar(.default())
         } catch let error as ConsoleError {
             HelperExit.fail("disconnect: \(error.localizedDescription)")
         }
