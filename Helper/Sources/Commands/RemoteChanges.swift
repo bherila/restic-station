@@ -59,12 +59,15 @@ struct RemoteChangesAllow: AsyncParsableCommand {
         \(connection.owner.name) (\(connection.owner.email)), and the people who look after their computers on \
         \(connection.address), may then ask this computer for:
 
-          - another name for a backup set, another schedule, or keeping more backups. This computer does that by itself.
-          - other folders, or anything that deletes older backups sooner. That waits until someone here says yes, \
+          - another name for a backup set, less frequent backups, or keeping more of them. This computer does that by itself.
+          - other folders, or anything that could delete older backups sooner: keeping fewer, more frequent backups, \
+        or a next one that comes sooner than planned. That waits until someone here says yes, \
         with `remote-changes review`.
 
         Nothing else can be changed from there: no repository, command, exclusion or password, and nothing can be \
         restored or deleted. The console also gets the names of the folders that are backed up.
+
+        If other computers use the same config.json without being named in it, a change counts for them too.
 
         """
     }
@@ -103,9 +106,11 @@ struct RemoteChangesReview: AsyncParsableCommand {
         let service = try ConsoleReporting.service(paths: paths)
         var failed = false
         do {
-            let waiting = try await service.waitingChanges()
-            if waiting.isEmpty { say("Nothing waits for a yes here.") }
-            for change in waiting {
+            var shown: Set<Int> = []
+            // Fetched again after each, because a yes changes the settings
+            // that the others are about.
+            while let change = try await service.waitingChanges().first(where: { !shown.contains($0.change.id) }) {
+                shown.insert(change.change.id)
                 say(Self.describe(change))
                 if change.reasons.contains(.fewerBackups) {
                     do {
@@ -122,6 +127,7 @@ struct RemoteChangesReview: AsyncParsableCommand {
                 default: say("Until you decide, everything stays as it is.\n")
                 }
             }
+            if shown.isEmpty { say("Nothing waits for a yes here.") }
         } catch let error as ConsoleError {
             HelperExit.fail("remote-changes review: \(error.localizedDescription)")
         } catch let error as ConfigStoreError {
@@ -154,9 +160,9 @@ struct RemoteChangesReview: AsyncParsableCommand {
             switch reason {
             case .folders: break
             case .fewerBackups: lines.append("Keeping fewer backups deletes older ones for good.")
-            case .moreOften: lines.append("Backing up more often makes older backups go sooner, for good.")
-            case .scheduleAgain:
-                lines.append("The console already changed this schedule a short while ago. Extra backups make older ones go sooner.")
+            case .moreOften: lines.append("Backing up more often can delete older backups sooner, for good, also those of others in the same repository.")
+            case .sooner:
+                lines.append("The next backup would come sooner than planned now. Extra backups can delete older ones sooner, for good.")
             }
         }
         return lines.joined(separator: "\n")
@@ -231,8 +237,8 @@ struct RemoteChangesLog: AsyncParsableCommand {
 enum RemoteChangeText {
     static func differences(from before: RemoteSettings, to after: RemoteSettings) -> [String] {
         var lines: [String] = []
-        if before.name != after.name { lines.append(name(before.name, after.name)) }
-        if before.folders != after.folders { lines += folders(before.folders, after.folders) }
+        if !before.name.utf8.elementsEqual(after.name.utf8) { lines.append(name(before.name, after.name)) }
+        if before.folders.map({ Data($0.utf8) }) != after.folders.map({ Data($0.utf8) }) { lines += folders(before.folders, after.folders) }
         if before.schedule != after.schedule { lines.append(schedule(before.schedule, after.schedule)) }
         if before.keep != after.keep { lines.append(keep(before.keep, after.keep)) }
         return lines
@@ -250,12 +256,14 @@ enum RemoteChangeText {
     private static func name(_ old: String, _ new: String) -> String { "Name: \"\(clean(old))\" becomes \"\(clean(new))\"" }
 
     private static func folders(_ old: [String], _ new: [String]) -> [String] {
-        let added = new.filter { !old.contains($0) }.map { folder in
+        // Byte for byte, as a file system on Linux tells them apart.
+        let oldBytes = Set(old.map { Data($0.utf8) }), newBytes = Set(new.map { Data($0.utf8) })
+        let added = new.filter { !oldBytes.contains(Data($0.utf8)) }.map { folder in
             var isFolder = ObjCBool(false)
             let there = FileManager.default.fileExists(atPath: folder, isDirectory: &isFolder)
             return "Also backs up \(clean(folder))\(there ? "" : " (not found here now)")"
         }
-        let removed = old.filter { !new.contains($0) }.map { "No longer backs up \(clean($0))" }
+        let removed = old.filter { !newBytes.contains(Data($0.utf8)) }.map { "No longer backs up \(clean($0))" }
         return added.isEmpty && removed.isEmpty ? ["The same folders in another order"] : added + removed
     }
 

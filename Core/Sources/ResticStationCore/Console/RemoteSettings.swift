@@ -76,10 +76,12 @@ public struct RemoteSettings: Equatable, Sendable {
 
     /// Whether old backups would be deleted that are kept now.
     static func keepsFewer(_ wanted: RetentionPolicy?, than now: RetentionPolicy?) -> Bool {
-        guard let wanted, !wanted.isEmpty else { return false }
-        guard let now, !now.isEmpty else { return true }
+        guard let wanted, !wanted.isEmpty, wanted != now else { return false }
+        // restic keeps every backup when no rule keeps any, or one is negative.
+        let rules = RetentionPolicy.kinds.compactMap { now?[keyPath: $0] }
+        guard rules.contains(where: { $0 > 0 }), !rules.contains(where: { $0 < 0 }) else { return true }
         // A backup stays when any of the rules keeps it.
-        return RetentionPolicy.kinds.contains { (now[keyPath: $0] ?? 0) > (wanted[keyPath: $0] ?? 0) }
+        return RetentionPolicy.kinds.contains { (now?[keyPath: $0] ?? 0) > (wanted[keyPath: $0] ?? 0) }
     }
 }
 
@@ -89,16 +91,14 @@ extension RetentionPolicy {
     }
 }
 
-extension Schedule {
-    /// The time from one backup to the next.
-    var interval: TimeInterval {
-        switch self {
-        case .everyMinutes(let minutes): return TimeInterval(minutes) * 60
-        case .hourly: return 3600
-        case .daily: return 86_400
-        case .weekly: return 7 * 86_400
-        }
-    }
+/// Byte for byte. To Swift, an "é" written in two ways is the same text. To a
+/// Linux file system those are two folders.
+extension String {
+    func isExactly(_ other: String) -> Bool { utf8.elementsEqual(other.utf8) }
+}
+
+extension [String] {
+    func isExactly(_ other: [String]) -> Bool { elementsEqual(other) { $0.isExactly($1) } }
 }
 
 /// What someone on the console wants changed about one set. Text in it isn't
@@ -132,8 +132,8 @@ public struct RemoteChange: Equatable, Sendable {
         case fewerBackups
         /// More backups in the same time push older ones out sooner.
         case moreOften
-        /// Another one so soon could do the same.
-        case scheduleAgain
+        /// So does moving the next one forward, again and again.
+        case sooner
     }
 
     public let id: Int
@@ -159,8 +159,8 @@ public struct RemoteChange: Equatable, Sendable {
     /// What to do about it here.
     /// - Parameters:
     ///   - machineId: this computer's own id, or nil when it isn't in use.
-    ///   - lastSchedule: when the console last changed this set's schedule.
-    func plan(in config: AppConfig, for machineId: String?, lastSchedule: Date?, now: Date) -> Plan {
+    ///   - state: when the backups last started.
+    func plan(in config: AppConfig, for machineId: String?, state: ScheduleStateReadResult, now: Date, calendar: Calendar = .current) -> Plan {
         if let refusal { return .refused(refusal) }
         guard let machineId else { return .refused(.notChangeable) }
         guard let current = RemoteSettings.all(in: config, for: machineId)[setId],
@@ -168,12 +168,12 @@ public struct RemoteChange: Equatable, Sendable {
 
         let wanted = applied(to: current)
         // First, because its own version is new once it was applied.
-        if wanted == current { return .nothingToDo }
+        if wanted.version == current.version { return .nothingToDo }
         guard basedOn == current.version else { return .refused(.changedThere) }
 
         var fields: [RemoteSettings.Field] = []
-        if wanted.name != current.name { fields.append(.name) }
-        if wanted.folders != current.folders { fields.append(.folders) }
+        if !wanted.name.isExactly(current.name) { fields.append(.name) }
+        if !wanted.folders.isExactly(current.folders) { fields.append(.folders) }
         if wanted.schedule != current.schedule { fields.append(.schedule) }
         if wanted.keep != current.keep { fields.append(.keep) }
         guard fields.allSatisfy(current.changeable.contains) else { return .refused(.notChangeable) }
@@ -203,14 +203,41 @@ public struct RemoteChange: Equatable, Sendable {
         var reasons: [Reason] = []
         if fields.contains(.folders) { reasons.append(.folders) }
         if RemoteSettings.keepsFewer(wanted.keep, than: current.keep) { reasons.append(.fewerBackups) }
-        if fields.contains(.schedule), wanted.keep != nil {
-            if wanted.schedule.interval < current.schedule.interval {
+        // Whatever this set keeps: the policy of any set, on any computer,
+        // covers all backups in a repository that they share.
+        if fields.contains(.schedule) {
+            if ScheduleMath.approximatePeriod(of: wanted.schedule) < ScheduleMath.approximatePeriod(of: current.schedule) {
                 reasons.append(.moreOften)
-            } else if let lastSchedule, now.timeIntervalSince(lastSchedule) < max(current.schedule.interval, 86_400) {
-                reasons.append(.scheduleAgain)
+            } else if Self.isSooner(wanted.schedule, than: current.schedule, state: state, setId: setId, now: now, calendar: calendar) {
+                reasons.append(.sooner)
             }
         }
         return reasons.isEmpty ? .byItself(changed) : .needsYes(changed, reasons)
+    }
+
+    /// Whether the next backup would come before the one that is planned now.
+    /// A change that can only put it off never adds a backup, however often
+    /// the console asks for one.
+    private static func isSooner(
+        _ wanted: Schedule, than current: Schedule, state: ScheduleStateReadResult, setId: UUID, now: Date, calendar: Calendar
+    ) -> Bool {
+        let last: Date?
+        switch state {
+        case .missing: last = nil
+        case .valid(let state): last = state.sets[setId]?.lastBackupStart
+        case .corrupt: return true // not known
+        }
+        func next(_ schedule: Schedule, after start: Date?) -> Date {
+            ScheduleMath.nextDue(after: start.map { min($0, now) }, schedule: schedule, calendar: calendar)
+        }
+        let planned = next(current, after: last)
+        if next(wanted, after: last) < planned { return true }
+        // One that is due may be starting right now, still by the old
+        // schedule. Then it is the one after it that counts.
+        guard planned <= now + 300 else { return false }
+        let start = max(planned, now)
+        return ScheduleMath.nextDue(after: start, schedule: wanted, calendar: calendar)
+            < ScheduleMath.nextDue(after: start, schedule: current, calendar: calendar)
     }
 
     func applied(to current: RemoteSettings) -> RemoteSettings {
@@ -226,11 +253,18 @@ public struct RemoteChange: Equatable, Sendable {
         func plain(_ text: String, most: Int) -> Bool {
             (1...most).contains(text.unicodeScalars.count) && ConsoleText.printable(text, most: most) == text
         }
-        return (wanted.name == current.name
+        func rare(_ schedule: Schedule) -> Bool {
+            if case .everyMinutes(let minutes) = schedule { return minutes > 7 * 24 * 60 }
+            return false
+        }
+        let known = Set(current.folders.map { Data($0.utf8) })
+        return (wanted.name.isExactly(current.name)
                 || plain(wanted.name, most: 200) && wanted.name == wanted.name.trimmingCharacters(in: .whitespacesAndNewlines))
-            && (wanted.folders == current.folders || (1...100).contains(wanted.folders.count)
+            && (wanted.folders.isExactly(current.folders) || (1...100).contains(wanted.folders.count)
                 && Set(wanted.folders.map { Data($0.utf8) }).count == wanted.folders.count
-                && wanted.folders.allSatisfy { current.folders.contains($0) || plain($0, most: 1000) })
+                && wanted.folders.allSatisfy { known.contains(Data($0.utf8)) || plain($0, most: 1000) })
+            // Backups that never come would look like a schedule.
+            && (wanted.schedule == current.schedule || !rare(wanted.schedule))
             && (wanted.keep == current.keep || wanted.keep.map { policy in
                 RetentionPolicy.kinds.compactMap { policy[keyPath: $0] }.allSatisfy((1...10_000).contains)
             } != false)
@@ -282,14 +316,18 @@ extension RemoteChange {
         }
         let kinds = ["last", "hourly", "daily", "weekly", "monthly", "yearly"]
         let keepKeys = (json["keep"] as? [String: Any]).map { Set($0.keys) }
-        guard fields.contains(where: { json[$0] != nil }), !fields.contains(where: { json[$0] is NSNull }),
+        // `Schedule` ignores what it doesn't know, so what is left is compared.
+        let schedule = json["schedule"] as? [String: Any]
+        let parts = ["everyMinutes": ["minutes"], "hourly": ["minute"], "daily": ["hour", "minute"], "weekly": ["weekday", "hour", "minute"]]
+        guard schedule == nil || Set(schedule!.keys) == Set(["kind"] + (parts[schedule!["kind"] as? String ?? ""] ?? [])),
+              fields.contains(where: { json[$0] != nil }), !fields.contains(where: { json[$0] is NSNull }),
               keepKeys == nil || keepKeys == Set(kinds), let wanted = try? JSONDecoder().decode(Wanted.self, from: data) else {
             refusal = .notValid
             return
         }
         name = wanted.name
         folders = wanted.folders
-        schedule = wanted.schedule
+        self.schedule = wanted.schedule
         keep = wanted.keep.map {
             RetentionPolicy(
                 keepLast: $0.last, keepHourly: $0.hourly, keepDaily: $0.daily,

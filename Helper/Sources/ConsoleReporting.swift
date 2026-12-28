@@ -108,7 +108,7 @@ struct ConsoleReporting {
     static func updateCalendar(_ paths: AppPaths) async {
         #if os(macOS)
         guard ProcessInfo.processInfo.environment["RESTIC_STATION_CALENDAR"] == nil,
-              (try? RemoteChangeLog.load(paths))?.hasSchedules == true, ConsoleAgent.isForThisData(paths) else { return }
+              (try? RemoteChangeLog.load(paths))?.entries.isEmpty == false, ConsoleAgent.isForThisData(paths) else { return }
         // Busy, or switched off by hand: `status` says so, and the next
         // check-in tries again.
         _ = try? await CalendarAgentStore().apply(.update)

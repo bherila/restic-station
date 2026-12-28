@@ -29,8 +29,9 @@ extension ConsoleService {
         public let set: BackupSet
         let connection: UUID
         let permission: UUID?
-        /// The `config.json` that it was checked against.
+        /// The `config.json` and `machine.json` that it was checked against.
         let config: String
+        let machine: String
     }
 
     public enum Decision: Equatable, Sendable {
@@ -66,14 +67,14 @@ extension ConsoleService {
             }
             guard try await fetchChanges(connection, key: key).contains(change) else { return .gone }
             let snapshot = try ConfigStore(paths: paths).snapshotWithoutMigrating()
-            guard snapshot.fingerprint == waiting.config, let machine = try RemoteSettings.machineId(paths: paths),
+            guard snapshot.fingerprint == waiting.config, machineFile == waiting.machine, let machine = try RemoteSettings.machineId(paths: paths),
                   case .needsYes(let config, waiting.reasons) = change.plan(
-                      in: snapshot.config, for: machine, lastSchedule: log.lastSchedule(of: change.setId), now: now()
+                      in: snapshot.config, for: machine, state: scheduleState, now: now()
                   ), RemoteSettings.all(in: config, for: machine)[change.setId] == waiting.after
             else { return .changedMeanwhile }
             do {
                 try apply(change, config, over: snapshot.fingerprint, from: waiting.before, approved: true, connection, in: &log)
-            } catch ConfigStoreError.changedOnDisk {
+            } catch let error as ConfigStoreError where error.leftUntouched {
                 return .changedMeanwhile
             }
             try? await answer(change, "applied", over: connection, key: key)
@@ -82,6 +83,9 @@ extension ConsoleService {
     }
 
     // MARK: -
+
+    private var machineFile: String { ConfigStore(paths: paths).machineFileFingerprint() }
+    private var scheduleState: ScheduleStateReadResult { StateStore(paths: paths).readScheduleStateResult() }
 
     private func connected<T: Sendable>(_ body: (ConsoleConnection, String) async throws -> T) async throws -> T {
         let lock = store.lock
@@ -101,17 +105,20 @@ extension ConsoleService {
         let changes = try await fetchChanges(connection, key: key)
         guard !changes.isEmpty else { return [] }
         var log = try RemoteChangeLog.load(paths)
-        var waiting: [WaitingChange] = []
+        var needYes: [RemoteChange] = []
+        var sets: Set<UUID> = []
         for change in changes where now() < deadline {
             // Its answer got lost. What was decided stays decided.
             if let known = log[change, over: connection.secretId], known.outcome != .started {
                 try await answer(change, known.outcome.rawValue, known.refusal, over: connection, key: key)
                 continue
             }
+            // A console has one for each set. Any others wait for the next time.
+            guard sets.insert(change.setId).inserted else { continue }
             let snapshot = try ConfigStore(paths: paths).snapshotWithoutMigrating()
             let machine = try RemoteSettings.machineId(paths: paths)
             let before = machine.flatMap { RemoteSettings.all(in: snapshot.config, for: $0)[change.setId] }
-            let plan = change.plan(in: snapshot.config, for: machine, lastSchedule: log.lastSchedule(of: change.setId), now: now())
+            let plan = change.plan(in: snapshot.config, for: machine, state: scheduleState, now: now())
             // Whether it was saved isn't known. Doing it again could undo what
             // someone here did since. They can ask for it again.
             if log[change, over: connection.secretId] != nil, plan != .nothingToDo {
@@ -134,15 +141,26 @@ extension ConsoleService {
                 guard let before else { continue }
                 try apply(change, config, over: snapshot.fingerprint, from: before, approved: false, connection, in: &log)
                 try await answer(change, "applied", over: connection, key: key)
-            case .needsYes(let config, let reasons):
-                guard let before, let machine, let after = RemoteSettings.all(in: config, for: machine)[change.setId],
-                      let set = config.resolved(for: machine).config.sets.first(where: { $0.id == change.setId }) else { continue }
-                waiting.append(WaitingChange(
-                    change: change, reasons: reasons, before: before, after: after, set: set,
-                    connection: connection.secretId, permission: connection.permission, config: snapshot.fingerprint
-                ))
-                try await answer(change, "waiting", over: connection, key: key)
+            case .needsYes: needYes.append(change)
             }
+        }
+
+        // Last, because a yes counts only for the file as it is now, with
+        // everything in it that was done above.
+        guard !needYes.isEmpty else { return [] }
+        let snapshot = try ConfigStore(paths: paths).snapshotWithoutMigrating(), machineFile = machineFile
+        guard let machine = try RemoteSettings.machineId(paths: paths) else { return [] }
+        var waiting: [WaitingChange] = []
+        for change in needYes where now() < deadline {
+            guard case .needsYes(let config, let reasons) = change.plan(in: snapshot.config, for: machine, state: scheduleState, now: now()),
+                  let before = RemoteSettings.all(in: snapshot.config, for: machine)[change.setId],
+                  let after = RemoteSettings.all(in: config, for: machine)[change.setId],
+                  let set = config.resolved(for: machine).config.sets.first(where: { $0.id == change.setId }) else { continue }
+            waiting.append(WaitingChange(
+                change: change, reasons: reasons, before: before, after: after, set: set, connection: connection.secretId,
+                permission: connection.permission, config: snapshot.fingerprint, machine: machineFile
+            ))
+            try await answer(change, "waiting", over: connection, key: key)
         }
         return waiting
     }
@@ -187,8 +205,8 @@ extension ConsoleService {
         let after = change.applied(to: before)
         func values(_ settings: RemoteSettings) -> RemoteChangeLog.Entry.Values {
             RemoteChangeLog.Entry.Values(
-                name: after.name == before.name ? nil : settings.name,
-                folders: after.folders == before.folders ? nil : settings.folders,
+                name: after.name.isExactly(before.name) ? nil : settings.name,
+                folders: after.folders.isExactly(before.folders) ? nil : settings.folders,
                 schedule: after.schedule == before.schedule ? nil : settings.schedule,
                 keep: after.keep == before.keep ? nil : settings.keep ?? RetentionPolicy()
             )
@@ -202,13 +220,24 @@ extension ConsoleService {
         try log.save(paths)
         do {
             try ConfigStore(paths: paths).save(config, ifUnchangedFrom: fingerprint)
-        } catch ConfigStoreError.changedOnDisk {
-            log = logBefore // nothing was saved
+        } catch let error as ConfigStoreError where error.leftUntouched {
+            log = logBefore
             try log.save(paths)
-            throw ConfigStoreError.changedOnDisk
+            throw error
         }
         entry.outcome = .applied
         log[change, over: connection.secretId] = entry
         try log.save(paths)
+    }
+}
+
+private extension ConfigStoreError {
+    /// The save ended before it replaced anything. After any other error that
+    /// isn't certain.
+    var leftUntouched: Bool {
+        switch self {
+        case .changedOnDisk, .writeLockBusy, .writeLockUnusable: return true
+        default: return false
+        }
     }
 }

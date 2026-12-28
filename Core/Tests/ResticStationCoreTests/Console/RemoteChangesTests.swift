@@ -135,18 +135,79 @@ import Testing
         #expect(try log().map(\.outcome) == (answer == "1 waiting" ? [] : [.refused]))
     }
 
-    /// Two in a row, each "in two minutes", push old backups out.
-    @Test func aSecondScheduleWaits() async throws {
+    /// The next backup is due at `schedule`, counted from the last one.
+    @Test func aSoonerBackupWaitsAndALaterOneDoesNot() async throws {
         let service = try await allowed()
-        try ask(#""schedule":{"kind":"daily","hour":1,"minute":0}"#)
+        var config = try store.snapshot().config
+        config.sets[0].schedule = .everyMinutes(1440)
+        try store.save(config)
+        let started = world.clock.now - 3600
+        _ = try StateStore(paths: paths).updateScheduleState(setId: Settings.setId) { $0.lastBackupStart = started }
+        try ask(#""schedule":{"kind":"everyMinutes","minutes":10080}"#)
         _ = try await checkIn(service)
-        try ask(#""schedule":{"kind":"daily","hour":2,"minute":0}"#, id: 2)
-        _ = try await checkIn(service)
-        #expect(console.answers == ["1 applied", "2 waiting"])
-        #expect(try set().schedule == .daily(hour: 1, minute: 0))
-        world.clock.advance(86_401)
-        _ = try await checkIn(service)
-        #expect(try set().schedule == .daily(hour: 2, minute: 0))
+        #expect(try set().schedule == .everyMinutes(10_080))
+        try ask(#""schedule":{"kind":"weekly","weekday":3,"hour":1,"minute":0}"#, id: 2)
+        let waiting = try await service.waitingChanges()
+        #expect(waiting.map(\.reasons) == [[.sooner]])
+        #expect(try set().schedule == .everyMinutes(10_080))
+        try Data("{".utf8).write(to: paths.stateDir.appendingPathComponent("schedule-state.json"))
+        #expect(try await service.waitingChanges().map(\.reasons) == [[.sooner]])
+        #expect(console.answers == ["1 applied", "2 waiting", "2 waiting"])
+    }
+
+    /// One that is done by itself must not spoil the yes for another one.
+    @Test func severalAtOnceCanAllBeDecided() async throws {
+        let service = try await allowed()
+        var config = try store.snapshot().config
+        let ids = [UUID(), UUID()]
+        config.sets += ids.map { id in
+            BackupSet(
+                id: id, name: "More", sources: ["/more"], schedule: .daily(hour: 1, minute: 0),
+                destinations: [Destination(id: UUID(), label: "Office", repoURL: "/srv/\(id)", isPrimary: true)]
+            )
+        }
+        try store.save(config)
+        let settings = RemoteSettings.all(in: config, for: try machine)
+        func change(_ id: Int, _ set: UUID, _ fields: String) -> String {
+            #"{"id":\#(id),"setId":"\#(set.uuidString)","basedOn":"\#(settings[set]!.version)","askedBy":"Alex",\#(fields)}"#
+        }
+        console.changes = [
+            change(1, Settings.setId, #""folders":["/etc"]"#), change(2, ids[0], #""folders":["/srv"]"#), change(3, ids[1], #""name":"Papers""#),
+            // A second one for the same set waits for the next time.
+            change(4, ids[1], #""name":"Letters""#),
+        ]
+        let first = try await service.waitingChanges()
+        #expect(first.map(\.change.id) == [1, 2])
+        #expect(console.answers == ["3 applied", "1 waiting", "2 waiting"])
+        #expect(try await service.decide(first[0], yes: true) == .applied)
+        #expect(try await service.decide(first[1], yes: true) == .changedMeanwhile)
+        console.changes = [change(2, ids[0], #""folders":["/srv"]"#)]
+        let second = try await service.waitingChanges()
+        #expect(try await service.decide(try #require(second.first), yes: true) == .applied)
+        #expect(try store.snapshot().config.sets.map(\.sources) == [["/etc"], ["/srv"], ["/more"]])
+    }
+
+    /// Someone else is writing `config.json` right then.
+    @Test func aLockedConfigurationIsTriedAgain() async throws {
+        _ = try await allowed()
+        try ask(#""name":"Papers""#)
+        let lock = FileLock(path: paths.configLockFile, trustedRoot: paths.root), clock = world.clock, asked = console, count = RemoteCount()
+        let service = world.service(now: {
+            // The third time is after it was read, for the line in the log.
+            if asked.requests.last?.what == "GET /settings-changes" {
+                count.times += 1
+                if count.times == 3 { _ = lock.acquire() }
+            }
+            return clock.now
+        })
+        await #expect(throws: ConfigStoreError.writeLockBusy(path: paths.configLockFile.path)) { try await service.waitingChanges() }
+        lock.release()
+        #expect(count.times >= 3)
+        #expect(try set().name == "Documents")
+        #expect(try log() == [])
+        #expect(console.answers == [])
+        #expect(try await checkIn(world.service()) == .done(runs: 0))
+        #expect(try set().name == "Papers")
     }
 
     // MARK: - A console that is away, old or broken
@@ -331,6 +392,13 @@ import Testing
         #expect(try await service.decide(shown, yes: true) == .changedMeanwhile)
         #expect(try set().sources.count == 2)
         #expect(try log().isEmpty)
+
+        // What this computer is, too.
+        let again = try await waiting(service)
+        var machineFile = try Data(contentsOf: paths.machineFile)
+        machineFile.append(Data("\n".utf8))
+        try machineFile.write(to: paths.machineFile)
+        #expect(try await service.decide(again, yes: true) == .changedMeanwhile)
     }
 
     @Test func aYesDoesNotCountAfterItWasTurnedOffOrConnectedAnew() async throws {
@@ -395,24 +463,6 @@ import Testing
         #expect(log.entries.filter { $0.outcome == .applied }.count == 10)
     }
 
-    /// It decides whether another one needs a yes.
-    @Test func theLastScheduleIsKeptWhenItsEntryIsPushedOut() throws {
-        let connection = UUID(), at = Date(timeIntervalSince1970: 1_772_362_800)
-        var log = RemoteChangeLog()
-        for id in 0...RemoteChangeLog.most {
-            let change = try Settings.single(Settings.json(#""name":"Papers""#, id: id))
-            log[change, over: connection] = .init(
-                at: at + Double(id), connection: connection, changeId: id, setId: Settings.setId, setName: nil, askedBy: "x",
-                outcome: .applied, approved: false, after: id == 0 ? .init(schedule: .hourly(minute: 1)) : .init(name: "x")
-            )
-        }
-        #expect(!log.entries.contains { $0.changeId == 0 })
-        try log.save(paths)
-        let saved = try RemoteChangeLog.load(paths)
-        #expect(saved.lastSchedule(of: Settings.setId) == at)
-        #expect(saved.hasSchedules && !RemoteChangeLog().hasSchedules)
-    }
-
     @Test func theLogIsPrivate() async throws {
         let service = try await allowed()
         try ask(#""name":"Papers""#)
@@ -453,4 +503,8 @@ import Testing
 private actor RemoteOnce {
     private var done = false
     func go() -> Bool { defer { done = true }; return !done }
+}
+
+private final class RemoteCount: @unchecked Sendable {
+    var times = 0
 }

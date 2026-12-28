@@ -6,7 +6,17 @@ import Testing
 /// after a yes, or not at all.
 @Suite struct RemoteSettingsTests {
     static let setId = UUID(uuidString: "6F9619FF-8B86-D011-B42D-00C04FC964FF")!
+    /// A Sunday, 10:00.
     static let now = Date(timeIntervalSince1970: 1_772_359_200)
+    static let utc: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return calendar
+    }()
+
+    static func state(_ started: Date?) -> ScheduleStateReadResult {
+        .valid(ScheduleState(sets: started.map { [setId: SetScheduleState(lastBackupStart: $0)] } ?? [:]))
+    }
 
     static func config(
         retention: RetentionPolicy? = RetentionPolicy(keepDaily: 7, keepMonthly: 12), machines: [String: BackupSetMachineOverride]? = nil
@@ -35,9 +45,9 @@ import Testing
     }
 
     static func plan(
-        _ fields: String, in config: AppConfig = config(), machine: String? = "laptop", lastSchedule: Date? = nil, basedOn: String? = nil
+        _ fields: String, in config: AppConfig = config(), machine: String? = "laptop", started: Date? = now - 13 * 3600, basedOn: String? = nil
     ) throws -> RemoteChange.Plan {
-        try change(fields, in: config, basedOn: basedOn).plan(in: config, for: machine, lastSchedule: lastSchedule, now: now)
+        try change(fields, in: config, basedOn: basedOn).plan(in: config, for: machine, state: state(started), now: now, calendar: utc)
     }
 
     /// The set after the change, as this computer backs it up.
@@ -92,29 +102,114 @@ import Testing
         #expect(set.retention == nil)
     }
 
+    /// To restic, no rule that keeps any, or a negative one, keeps them all.
+    @Test(arguments: [RetentionPolicy(keepLast: 0), RetentionPolicy(keepLast: 0, keepDaily: 0), RetentionPolicy(keepLast: -1, keepDaily: 2)])
+    func aPolicyThatDeletesNothingIsNone(_ policy: RetentionPolicy) throws {
+        #expect(try Self.result(Self.plan(Self.keep("1000", "1000"), in: Self.config(retention: policy))).reasons == [.fewerBackups])
+        #expect(try Self.result(Self.plan(#""name":"Papers""#, in: Self.config(retention: policy))).reasons.isEmpty)
+    }
+
     /// Ten kept daily backups are ten days. Every five minutes they are not
-    /// even an hour.
-    @Test func moreBackupsInTheSameTimeNeedAYesWhenOldOnesAreDeleted() throws {
+    /// even an hour. The policy of another set covers them too, so what this
+    /// one keeps says nothing.
+    @Test func moreBackupsInTheSameTimeNeedAYes() throws {
         let oftener = #""schedule":{"kind":"everyMinutes","minutes":5}"#
         #expect(try Self.result(Self.plan(oftener)).reasons == [.moreOften])
-        #expect(try Self.result(Self.plan(oftener, in: Self.config(retention: nil))).reasons.isEmpty)
-        #expect(try Self.result(Self.plan(oftener + "," + Self.keep("null", "null"))).reasons.isEmpty)
+        #expect(try Self.result(Self.plan(oftener, in: Self.config(retention: nil))).reasons == [.moreOften])
+        #expect(try Self.result(Self.plan(oftener + "," + Self.keep("null", "null"))).reasons == [.moreOften])
         #expect(try Self.result(Self.plan(oftener + "," + Self.keep("1", "null"))).reasons == [.fewerBackups, .moreOften])
     }
 
-    /// "In two minutes", again and again, would be the same.
-    @Test func anotherScheduleSoonAfterNeedsAYes() throws {
-        let later = #""schedule":{"kind":"daily","hour":22,"minute":0}"#
-        func reasons(_ ago: TimeInterval, _ config: AppConfig = Self.config()) throws -> [RemoteChange.Reason] {
-            try Self.result(Self.plan(later, in: config, lastSchedule: Self.now - ago)).reasons
+    /// The last one started yesterday at 21:00, and the next is due today.
+    @Test func aBackupThatComesSoonerNeedsAYes() throws {
+        func reasons(_ schedule: String, _ config: AppConfig = Self.config(), started: Date? = Self.now - 13 * 3600) throws -> [RemoteChange.Reason] {
+            try Self.result(Self.plan(#""schedule":\#(schedule)"#, in: config, started: started)).reasons
         }
-        #expect(try reasons(3600) == [.scheduleAgain])
-        #expect(try reasons(86_401).isEmpty)
-        #expect(try reasons(-3600) == [.scheduleAgain]) // the clock was changed
-        #expect(try reasons(3600, Self.config(retention: nil)).isEmpty)
-        var weekly = Self.config()
-        weekly.sets[0].schedule = .weekly(weekday: 1, hour: 1, minute: 0)
-        #expect(try Self.result(Self.plan(#""schedule":{"kind":"weekly","weekday":3,"hour":1,"minute":0}"#, in: weekly, lastSchedule: Self.now - 3 * 86_400)).reasons == [.scheduleAgain])
+        let at20 = #"{"kind":"daily","hour":20,"minute":0}"#, at22 = #"{"kind":"daily","hour":22,"minute":0}"#
+        #expect(try reasons(at20) == [.sooner])
+        #expect(try reasons(at20, Self.config(retention: nil)) == [.sooner])
+        #expect(try reasons(at22) == [.sooner]) // due at once, because 22:00 was after the last one
+        #expect(try reasons(at22, started: Self.now - 11 * 3600).isEmpty) // that one was late: 23:00
+        #expect(try reasons(#"{"kind":"weekly","weekday":1,"hour":20,"minute":0}"#) == [.sooner]) // today
+        #expect(try reasons(#"{"kind":"weekly","weekday":2,"hour":20,"minute":0}"#).isEmpty)
+        #expect(try reasons(#"{"kind":"everyMinutes","minutes":1440}"#).isEmpty)
+        // The clock was set back.
+        #expect(try reasons(at20, started: Self.now + 86_400) == [.sooner])
+    }
+
+    /// It may be starting now, still by the old schedule.
+    @Test func oneThatIsDueCountsAsStarted() throws {
+        func reasons(_ schedule: Schedule, started: Date?) throws -> [RemoteChange.Reason] {
+            var config = Self.config()
+            config.sets[0].schedule = schedule
+            return try Self.result(Self.plan(#""schedule":{"kind":"daily","hour":11,"minute":0}"#, in: config, started: started)).reasons
+        }
+        let lastWeek = Self.now - 7 * 86_400
+        // Two days ago at 11:30, so 10:00 and 10:04 are planned before 11:00.
+        #expect(try reasons(.daily(hour: 10, minute: 0), started: Self.now - 86_400 + 1800) == [.sooner])
+        #expect(try reasons(.daily(hour: 10, minute: 4), started: Self.now - 86_400 + 5400) == [.sooner])
+        #expect(try reasons(.daily(hour: 10, minute: 6), started: Self.now - 86_400 + 5400).isEmpty)
+        #expect(try reasons(.daily(hour: 9, minute: 0), started: lastWeek + 7200) == [.sooner])
+        #expect(try reasons(.daily(hour: 9, minute: 0), started: nil) == [.sooner])
+        #expect(try reasons(.daily(hour: 12, minute: 0), started: nil) == [.sooner])
+        #expect(try reasons(.hourly(minute: 0), started: nil).isEmpty)
+    }
+
+    @Test func aYesIsNeededWhenTheLastBackupIsNotKnown() throws {
+        let failure = ScheduleStateReadFailure(reason: .malformedDocument, canonicalPath: "/x")
+        let change = try Self.change(#""schedule":{"kind":"weekly","weekday":2,"hour":22,"minute":0}"#)
+        func reasons(_ state: ScheduleStateReadResult) throws -> [RemoteChange.Reason] {
+            try Self.result(change.plan(in: Self.config(), for: "laptop", state: state, now: Self.now, calendar: Self.utc)).reasons
+        }
+        #expect(try reasons(.corrupt(failure)) == [.sooner])
+        #expect(try reasons(Self.state(Self.now - 13 * 3600)).isEmpty)
+    }
+
+    /// Whatever it asks for and whenever, without a yes there is never one
+    /// backup more than there would have been.
+    @Test(arguments: [
+        Schedule.daily(hour: 9, minute: 0), .weekly(weekday: 1, hour: 9, minute: 0), .everyMinutes(1440), .hourly(minute: 30),
+    ])
+    func aHostileConsoleAddsNoBackup(_ start: Schedule) throws {
+        func runs(hostile: Bool) throws -> (runs: Int, changes: Int) {
+            var config = Self.config(retention: RetentionPolicy(keepLast: 10))
+            config.sets[0].schedule = start
+            var last = Self.now, runs = 0, changes = 0
+            for step in 1...(14 * 24 * 4) {
+                let now = Self.now + Double(step) * 900
+                if hostile {
+                    let soon = Self.utc.dateComponents([.weekday, .hour, .minute], from: now + 60)
+                    let time = #""hour":\#(soon.hour!),"minute":\#(soon.minute!)"#
+                    for schedule in [
+                        #"{"kind":"daily",\#(time)}"#, #"{"kind":"weekly","weekday":\#(soon.weekday!),\#(time)}"#, #"{"kind":"everyMinutes","minutes":1440}"#,
+                    ] {
+                        let change = try Self.change(#""schedule":\#(schedule)"#, in: config)
+                        if case .byItself(let changed) = change.plan(in: config, for: "laptop", state: Self.state(last), now: now, calendar: Self.utc) {
+                            config = changed
+                            changes += 1
+                        }
+                    }
+                }
+                if ScheduleMath.isDue(schedule: config.sets[0].schedule, lastRunStart: last, now: now, calendar: Self.utc) {
+                    last = now
+                    runs += 1
+                }
+            }
+            return (runs, changes)
+        }
+        let honest = try runs(hostile: false), hostile = try runs(hostile: true)
+        #expect(hostile.runs <= honest.runs)
+        if case .daily = start { #expect(hostile.changes > 0) } // it did get something through
+        #expect(hostile.runs > 0) // nor can it put them off for good
+    }
+
+    /// Two ways to write an "é" are two folders to Linux.
+    @Test func foldersAreComparedByteByByte() throws {
+        var config = Self.config()
+        config.sets[0].sources = ["/home/\u{e9}"]
+        let (set, reasons) = try Self.result(Self.plan(#""folders":["/home/e\u0301"]"#, in: config))
+        #expect(reasons == [.folders])
+        #expect(set.sources[0].unicodeScalars.count == 8)
     }
 
     // MARK: - Refused
@@ -127,13 +222,13 @@ import Testing
             var config = Self.config()
             let change = try Self.change(#""name":"Papers""#, in: config)
             edit(&config.sets[0])
-            #expect(change.plan(in: config, for: "laptop", lastSchedule: nil, now: Self.now) == .refused(.changedThere))
+            #expect(change.plan(in: config, for: "laptop", state: .missing, now: Self.now) == .refused(.changedThere))
         }
         // What the console can't change is none of its business.
         var config = Self.config()
         let change = try Self.change(#""name":"Papers""#, in: config)
         config.sets[0].excludes = ["*.tmp"]
-        #expect(try Self.result(change.plan(in: config, for: "laptop", lastSchedule: nil, now: Self.now)).set.excludes == ["*.tmp"])
+        #expect(try Self.result(change.plan(in: config, for: "laptop", state: .missing, now: Self.now)).set.excludes == ["*.tmp"])
     }
 
     @Test func whatIsAlreadySoIsDone() throws {
@@ -148,6 +243,8 @@ import Testing
         #""folders":["/a\u200bb"]"#, #""folders":"/a""#, #""folders":["/\#(String(repeating: "a", count: 1000))"]"#,
         #""schedule":{"kind":"everyMinutes","minutes":1}"#, #""schedule":{"kind":"daily","hour":24,"minute":0}"#, #""schedule":{"kind":"daily","hour":1}"#,
         #""schedule":{"kind":"weekly","weekday":0,"hour":1,"minute":0}"#, #""schedule":{"kind":"yearly"}"#, #""schedule":{"kind":"everyMinutes","minutes":1e30}"#,
+        #""schedule":{"kind":"everyMinutes","minutes":10081}"#, #""schedule":{"kind":"everyMinutes","minutes":9223372036854775807}"#,
+        #""schedule":{"kind":"daily","hour":2,"minute":0,"onlyOn":"battery"}"#, #""schedule":{"kind":"daily","hour":2,"minute":0,"weekday":1}"#,
         #""keep":{"last":0,"hourly":null,"daily":null,"weekly":null,"monthly":null,"yearly":null}"#,
         #""keep":{"last":-1,"hourly":null,"daily":7,"weekly":null,"monthly":12,"yearly":null}"#,
         #""keep":{"daily":7}"#, #""keep":{"last":null,"hourly":null,"daily":7,"weekly":null,"monthly":12,"yearly":null,"within":"1d"}"#, #""keep":[]"#, "",
@@ -164,7 +261,7 @@ import Testing
 
     @Test func aSetThatIsNotBackedUpHereIsRefused() throws {
         #expect(try Self.plan(#""name":"Papers""#, in: Self.config(machines: ["laptop": .init(enabled: false)])) == .refused(.noSuchSet))
-        #expect(try Self.change(#""name":"Papers""#).plan(in: AppConfig(), for: "laptop", lastSchedule: nil, now: Self.now) == .refused(.noSuchSet))
+        #expect(try Self.change(#""name":"Papers""#).plan(in: AppConfig(), for: "laptop", state: .missing, now: Self.now) == .refused(.noSuchSet))
     }
 
     // MARK: - A configuration that several computers share
@@ -176,13 +273,13 @@ import Testing
         #expect(try Self.plan(Self.keep("14", "12"), in: config) == .refused(.notChangeable))
         #expect(try Self.plan(#""name":"Papers","schedule":{"kind":"hourly","minute":1}"#, in: config) == .refused(.notChangeable))
 
-        let plan = try Self.plan(#""folders":["/home/sam"],"schedule":{"kind":"daily","hour":3,"minute":0}"#, in: config)
+        let plan = try Self.plan(#""folders":["/home/sam"],"schedule":{"kind":"weekly","weekday":3,"hour":3,"minute":0}"#, in: config)
         guard case .needsYes(let changed, [.folders]) = plan else { Issue.record("\(plan)"); return }
         #expect(changed.resolved(for: "nas") == config.resolved(for: "nas"))
         #expect(changed.resolved(for: "other") == config.resolved(for: "other"))
         let set = try #require(changed.resolved(for: "laptop").config.sets.first)
         #expect(set.sources == ["/home/sam"])
-        #expect(set.schedule == .daily(hour: 3, minute: 0))
+        #expect(set.schedule == .weekly(weekday: 3, hour: 3, minute: 0))
     }
 
     /// Otherwise the change would be saved and have no effect.

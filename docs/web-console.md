@@ -149,11 +149,11 @@ so its report has the result.
 | Change | |
 |---|---|
 | Another name | by itself |
-| Another schedule | by itself, unless one of the two rows below fits |
-| Backups more often, while a retention policy is set | needs a yes: older backups go sooner |
-| Another schedule within a day (for a weekly one, a week) of the last one from the console, while a retention policy is set | needs a yes: "in two minutes", again and again, would do the same |
+| Backups less often, when the next one doesn't come sooner than planned now | by itself |
+| Backups more often | needs a yes: older backups go sooner. Also without a policy, because the one of any set, on any computer, covers the whole repository |
+| Any schedule with which the next backup would come sooner than planned now | needs a yes: "in two minutes", again and again, would do the same. That is usual for another time of day, because the new time has already passed since the last backup, so one is due at once. While a backup is due or `schedule-state.json` can't be read, the one after it counts too, or a yes is needed |
 | Keeping more, or every backup | by itself |
-| A lower number of any kind, or a first retention policy | needs a yes |
+| A lower number of any kind, or a first retention policy | needs a yes. One with only zeros or with a negative number counts as none, because restic then keeps everything |
 | Other folders, also fewer or in another order | needs a yes: a new folder can hold what nobody here wants to give away, and one that is gone is no longer backed up |
 
 `remote-changes review` shows each change that needs a yes. When it keeps fewer
@@ -165,12 +165,15 @@ again.
 
 **A yes counts for exactly what was shown.** After it, the changes are fetched
 again and `config.json` is read again. If the change isn't there word for word
-any more, or a single byte of the file is different, nothing is changed.
+any more, or a single byte of that file or of `machine.json` is different,
+nothing is changed. So `review` fetches again after each answer.
 
 **When settings are shared.** While `config.json` mentions another computer, only
 folders and schedule can be changed, and only as an override for this one.
 With `RESTIC_STATION_MACHINE_ID` set, or in a file from an older schema,
-nothing can be. A change never raises the file's schema version.
+nothing can be. A change never raises the file's schema version. A
+`config.json` that several computers use without naming any of them doesn't
+look shared: a change then counts for all of them. `remote-changes allow` says so.
 
 `remote-changes.json` records each change before it is made and what became of
 it, whoever asked. `remote-changes log` shows it. On a Mac the calendar job is
@@ -182,7 +185,7 @@ after `remote-changes stop`, because the changed schedule stays.
 | What happens | Result |
 |---|---|
 | Someone here changes the settings while a change is on its way | It names the version it was made from, and is refused as `changed_there`. |
-| Someone here saves while a change is being made | The change is saved only over the exact file it was checked against. The next check-in tries again. |
+| Someone here saves while a change is being made | The change is saved only over the exact file it was checked against, and not while `config.json` is locked. The next check-in tries again. |
 | The answer gets lost | The console offers the change again. The log knows its number for this connection, and only the answer is repeated, even if someone here has undone the change since. |
 | A stop while a change is made | The log says "started". If the settings are what was asked for, it was done. Otherwise it is refused as interrupted and not tried again, because someone may have undone it. |
 | The change is taken back or replaced, or the asker's role ends, while someone here thinks about it | It isn't in the list that is fetched after the yes. Nothing changes. |
@@ -191,7 +194,7 @@ after `remote-changes stop`, because the changed schedule stays.
 | Two people here decide about the same change | The first decision stays. |
 | The log can't be read or written | Nothing is changed, because it holds what someone here said no to. Reports go on. |
 | The console is older, slow or sends nonsense | No change is made. The report goes out. |
-| The console is hostile, and changes are allowed | It can rename sets, move schedules to less often or another time, and keep more. To delete older backups sooner, or to have other folders read, it needs a yes here. A schedule moved to once a week makes backups rarer. That stays visible here, in the app and in `remote-changes log`. |
+| The console is hostile, and changes are allowed | It can rename sets, put backups off, up to once a week, and keep more. A change that it makes without a yes never adds a backup, however many it asks for. To delete older backups sooner, or to have other folders read, it needs a yes here. That stays visible here, in the app and in `remote-changes log`. |
 | Names with control characters, or ones that change the direction of text | The change is refused. What is shown here has none. |
 | A copy of the data folder | It makes no changes, as it sends no reports. |
 
@@ -236,8 +239,7 @@ after `remote-changes stop`, because the changed schedule stays.
 `version` `1` and up to 500 `entries`: the connection and number of the change,
 its set, who asked, when it was done, whether someone here said yes, `outcome`
 (`started`, `applied` or `refused`) and why, and the settings before and after.
-When it is full, the oldest refused ones go first. `schedules` holds when the
-console last changed each set's schedule, whatever became of the entry. It stays when the computer
+When it is full, the oldest refused ones go first. It stays when the computer
 is disconnected.
 
 `secret list` doesn't show the console's key, because it lists destinations.
