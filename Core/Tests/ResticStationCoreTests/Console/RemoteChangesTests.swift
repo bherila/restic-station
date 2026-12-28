@@ -386,6 +386,25 @@ import Testing
         #expect(try log().map(\.approved) == [true])
     }
 
+    /// The check-in after the last review may still be running.
+    @Test func aReviewWaitsForACheckInToEnd() async throws {
+        let service = try await allowed()
+        try ask(#""folders":["/home/sam"]"#)
+        let lock = ConsoleStore(paths: paths).lock, waits = Waits()
+        let patient = ConsoleService(
+            paths: paths, client: service.client, secrets: service.secrets, computer: service.computer,
+            identity: service.identity, now: service.now, pause: { if waits.next($0) == 3 { lock.release() } }
+        )
+        guard case .acquired = lock.acquire() else { Issue.record("no lock"); return }
+        let waiting = try #require(try await patient.waitingChanges().first)
+        #expect(waits.count == 3)
+        guard case .acquired = lock.acquire() else { Issue.record("no lock"); return }
+        await #expect(throws: ConsoleError.busy) { try await patient.decide(waiting, yes: true) }
+        #expect(waits.count == 23 && waits.seconds == 11.5) // ten more
+        lock.release()
+        #expect(try await patient.decide(waiting, yes: true) == .applied)
+    }
+
     @Test func aNoIsKeptEvenWhenTheConsoleIsAway() async throws {
         let service = try await allowed()
         let waiting = try await waiting(service)
@@ -505,6 +524,7 @@ import Testing
                 outcome: id < most - 1 ? .applied : .refused, refusal: id < most - 1 ? nil : id == most ? .notValid : .saidNo,
                 approved: false
             )
+            #expect(log.entries.last?.changeId == id)
         }
         #expect(log.entries.count == most)
         #expect(log.entries.suffix(2).map(\.changeId) == [most - 1, most + 1])
@@ -555,4 +575,13 @@ private actor RemoteOnce {
 
 private final class RemoteCount: @unchecked Sendable {
     var times = 0
+}
+
+private final class Waits: @unchecked Sendable {
+    private let lock = NSLock()
+    private var made = 0
+    private var waited: TimeInterval = 0
+    var count: Int { lock.withLock { made } }
+    var seconds: TimeInterval { lock.withLock { waited } }
+    func next(_ seconds: TimeInterval) -> Int { lock.withLock { made += 1; waited += seconds; return made } }
 }

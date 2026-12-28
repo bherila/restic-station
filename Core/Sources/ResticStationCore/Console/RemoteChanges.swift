@@ -90,7 +90,18 @@ extension ConsoleService {
 
     private func connected<T: Sendable>(_ body: (ConsoleConnection, String) async throws -> T) async throws -> T {
         let lock = store.lock
-        try acquire(lock)
+        // A check-in, such as the one after the last review, is usually done
+        // within seconds.
+        var tries = 0
+        while true {
+            do {
+                try acquire(lock)
+                break
+            } catch ConsoleError.busy where tries < 20 {
+                tries += 1
+                try await pause(0.5)
+            }
+        }
         defer { lock.release() }
         guard let connection = try store.load(), !connection.ended, connection.confirmed else { throw ConsoleError.notConnectedHere }
         guard connection.allowsChanges else { throw ConsoleError.changesOff }
