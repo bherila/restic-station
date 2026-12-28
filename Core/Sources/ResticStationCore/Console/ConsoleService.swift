@@ -337,7 +337,9 @@ public struct ConsoleService: Sendable {
         // First, so that the report has the settings as they are afterwards.
         if connection.allowsChanges {
             do {
-                try await handleChanges(connection, key: key, until: started.addingTimeInterval(Self.timeForChanges))
+                connection.waitingChanges = try await handleChanges(
+                    connection, key: key, until: started.addingTimeInterval(Self.timeForChanges)
+                ).count
             } catch ConsoleError.notConnected {
                 throw CheckInFailure(problem: nil)
             } catch {

@@ -132,7 +132,7 @@ public struct RemoteChange: Equatable, Sendable {
         case fewerBackups
         /// More backups in the same time push older ones out sooner.
         case moreOften
-        /// So does moving the next one forward, again and again.
+        /// So does another time, again and again.
         case sooner
     }
 
@@ -206,9 +206,10 @@ public struct RemoteChange: Equatable, Sendable {
         // Whatever this set keeps: the policy of any set, on any computer,
         // covers all backups in a repository that they share.
         if fields.contains(.schedule) {
-            if ScheduleMath.approximatePeriod(of: wanted.schedule) < ScheduleMath.approximatePeriod(of: current.schedule) {
+            let period = ScheduleMath.approximatePeriod(of: wanted.schedule), nowPeriod = ScheduleMath.approximatePeriod(of: current.schedule)
+            if period < nowPeriod {
                 reasons.append(.moreOften)
-            } else if Self.isSooner(wanted.schedule, than: current.schedule, state: state, setId: setId, now: now, calendar: calendar) {
+            } else if period == nowPeriod || Self.isSooner(wanted.schedule, than: current.schedule, state: state, setId: setId, now: now, calendar: calendar) {
                 reasons.append(.sooner)
             }
         }
@@ -216,8 +217,6 @@ public struct RemoteChange: Equatable, Sendable {
     }
 
     /// Whether the next backup would come before the one that is planned now.
-    /// A change that can only put it off never adds a backup, however often
-    /// the console asks for one.
     private static func isSooner(
         _ wanted: Schedule, than current: Schedule, state: ScheduleStateReadResult, setId: UUID, now: Date, calendar: Calendar
     ) -> Bool {
@@ -228,7 +227,7 @@ public struct RemoteChange: Equatable, Sendable {
         case .corrupt: return true // not known
         }
         func next(_ schedule: Schedule, after start: Date?) -> Date {
-            ScheduleMath.nextDue(after: start.map { min($0, now) }, schedule: schedule, calendar: calendar)
+            ScheduleMath.nextDue(after: start, schedule: schedule, calendar: calendar)
         }
         let planned = next(current, after: last)
         if next(wanted, after: last) < planned { return true }

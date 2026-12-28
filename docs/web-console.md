@@ -149,9 +149,9 @@ so its report has the result.
 | Change | |
 |---|---|
 | Another name | by itself |
-| Backups less often, when the next one doesn't come sooner than planned now | by itself |
+| Backups less often | by itself, unless the next one would come sooner than planned now. While one is due, the one after it counts too. When `schedule-state.json` can't be read, it needs a yes |
 | Backups more often | needs a yes: older backups go sooner. Also without a policy, because the one of any set, on any computer, covers the whole repository |
-| Any schedule with which the next backup would come sooner than planned now | needs a yes: "in two minutes", again and again, would do the same. That is usual for another time of day, because the new time has already passed since the last backup, so one is due at once. While a backup is due or `schedule-state.json` can't be read, the one after it counts too, or a yes is needed |
+| As often as now, at another time | needs a yes: "in two minutes", again and again, would do the same. Usually the new time has already passed since the last backup, so one is due at once |
 | Keeping more, or every backup | by itself |
 | A lower number of any kind, or a first retention policy | needs a yes. One with only zeros or with a negative number counts as none, because restic then keeps everything |
 | Other folders, also fewer or in another order | needs a yes: a new folder can hold what nobody here wants to give away, and one that is gone is no longer backed up |
@@ -161,7 +161,8 @@ backups, it first asks every destination with the new policy and says how many
 would be deleted and how old the oldest is. If one of them can't be looked at,
 the change can't be allowed then. Enter, or input that ends, decides nothing.
 The numbers are what is there at that moment. The next scheduled backup looks
-again.
+again. On a Mac, Settings → Web console and a banner do the same as the commands
+(`ui-spec.md`).
 
 **A yes counts for exactly what was shown.** After it, the changes are fetched
 again and `config.json` is read again. If the change isn't there word for word
@@ -194,7 +195,7 @@ after `remote-changes stop`, because the changed schedule stays.
 | Two people here decide about the same change | The first decision stays. |
 | The log can't be read or written | Nothing is changed, because it holds what someone here said no to. Reports go on. |
 | The console is older, slow or sends nonsense | No change is made. The report goes out. |
-| The console is hostile, and changes are allowed | It can rename sets, put backups off, up to once a week, and keep more. A change that it makes without a yes never adds a backup, however many it asks for. To delete older backups sooner, or to have other folders read, it needs a yes here. That stays visible here, in the app and in `remote-changes log`. |
+| The console is hostile, and changes are allowed | It can rename sets, put backups off, up to once a week, and keep more. A change without a yes makes backups less frequent. It can add one extra backup only after one that started very late. To delete older backups sooner, or to have other folders read, it needs a yes here. That stays visible here, in the app and in `remote-changes log`. |
 | Names with control characters, or ones that change the direction of text | The change is refused. What is shown here has none. |
 | A copy of the data folder | It makes no changes, as it sends no reports. |
 
@@ -232,6 +233,7 @@ after `remote-changes stop`, because the changed schedule stays.
 | `computer` | hash of this computer's own id |
 | `connectedAt`, `confirmed`, `ended` | |
 | `permission` | an id while the console may ask for changes, a new one each time it is allowed. Missing means no |
+| `waitingChanges` | how many waited for a yes at the last check-in, for the app's banner |
 | `sentRuns`, `lastSentRunId` | how far the history was sent |
 | `lastAttempt`, `lastSuccess`, `problem`, `problemBefore` | the last check-in; `problem` is `unfinished` while it runs, and for its first two minutes `problemBefore`, the one from before it, is shown instead; otherwise it is one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied`, `noIdentity` |
 

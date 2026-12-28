@@ -51,6 +51,71 @@ extension AppModel {
     }
 }
 
+@MainActor
+extension AppModel {
+    /// Deciding about what the web console asks for, on the same Core code as
+    /// the helper's `remote-changes`.
+    var remoteChangeActions: RemoteChangesModel.Actions {
+        let paths = paths
+        let helper = helper
+        let name = machine.machineId
+        let secrets = Result { try makeSecretStore() }
+        let runner = Result { try MaintenanceLookup.resticRunner(self) }
+        let service: @Sendable () throws -> ConsoleService = {
+            ConsoleService(
+                paths: paths, secrets: try secrets.get(), computer: ConsoleComputer(name: name, version: ""), hourly: { _ in }
+            )
+        }
+        return RemoteChangesModel.Actions(
+            allow: { try service().allowChanges($0, over: $1) },
+            waiting: {
+                let made = try service()
+                return try await made.waitingChanges().map { waiting in
+                    RemoteChangesModel.Question(
+                        id: waiting.change.id, askedBy: waiting.change.askedBy, askedAt: waiting.change.askedAt,
+                        setName: RemoteChangeText.clean(waiting.before.name),
+                        changes: RemoteChangeText.differences(from: waiting.before, to: waiting.after),
+                        warnings: waiting.reasons.compactMap(RemoteChangeText.warning),
+                        count: waiting.reasons.contains(.fewerBackups) ? { @Sendable in
+                            await Self.deletions(waiting.set, runner: runner)
+                        } : nil,
+                        decide: { try await made.decide(waiting, yes: $0) }
+                    )
+                }
+            },
+            log: { try RemoteChangeLog.load(paths).entries.reversed() },
+            // The helper tells the console, and sets the Mac's wake-up times.
+            finish: { [weak self] in
+                _ = await helper.run(.checkIn)
+                await self?.reloadConfigFromDisk()
+            }
+        )
+    }
+
+    /// From every destination, with the policy that was asked for. One that
+    /// can't be looked at makes all of it unknown.
+    private nonisolated static func deletions(
+        _ set: BackupSet, runner: Result<ResticRunner, any Error>
+    ) async -> RemoteChangesModel.Deletions {
+        guard let policy = set.retention, !policy.isEmpty else { return .unknown("There is no retention policy to look at.") }
+        let previews: [DestinationForgetPreview]
+        do {
+            previews = await MaintenanceModel.dryRun(set: set, policy: policy, runner: try runner.get())
+        } catch {
+            return .unknown(error.localizedDescription)
+        }
+        if let failed = previews.first(where: { $0.failure != nil }) {
+            return .unknown("\(RemoteChangeText.clean(failed.label)): \(failed.failure ?? "")")
+        }
+        guard !previews.isEmpty else { return .unknown("This set has no destination on this Mac.") }
+        return .known(previews.map {
+            RemoteChangesModel.Removal(
+                label: $0.label, removed: $0.removeCount, all: $0.removeCount + $0.keepCount, oldest: $0.remove.map(\.time).min()
+            )
+        })
+    }
+}
+
 private final class HourlyProblem: @unchecked Sendable {
     private let lock = NSLock()
     private var value: String?

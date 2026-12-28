@@ -61,7 +61,7 @@ struct RemoteChangesAllow: AsyncParsableCommand {
 
           - another name for a backup set, less frequent backups, or keeping more of them. This computer does that by itself.
           - other folders, or anything that could delete older backups sooner: keeping fewer, more frequent backups, \
-        or a next one that comes sooner than planned. That waits until someone here says yes, \
+        or another time for them. That waits until someone here says yes, \
         with `remote-changes review`.
 
         Nothing else can be changed from there: no repository, command, exclusion or password, and nothing can be \
@@ -156,15 +156,7 @@ struct RemoteChangesReview: AsyncParsableCommand {
         var lines = ["\(waiting.change.askedBy) asked\(when) for other settings of \"\(clean(waiting.before.name))\":", ""]
         lines += RemoteChangeText.differences(from: waiting.before, to: waiting.after).map { "  - \($0)" }
         lines.append("")
-        for reason in waiting.reasons {
-            switch reason {
-            case .folders: break
-            case .fewerBackups: lines.append("Keeping fewer backups deletes older ones for good.")
-            case .moreOften: lines.append("Backing up more often can delete older backups sooner, for good, also those of others in the same repository.")
-            case .sooner:
-                lines.append("The next backup would come sooner than planned now. Extra backups can delete older ones sooner, for good.")
-            }
-        }
+        lines += waiting.reasons.compactMap(RemoteChangeText.warning)
         return lines.joined(separator: "\n")
     }
 
@@ -182,14 +174,14 @@ struct RemoteChangesReview: AsyncParsableCommand {
                 throw CLIFailure.classifyRepositoryQuery(error, setId: waiting.set.id)
             }
         }
-        return (lines + ["The next scheduled backup does this. It looks again at what there is then.", ""]).joined(separator: "\n")
+        return (lines + [RemoteChangeText.deletedLater, ""]).joined(separator: "\n")
     }
 
     static func deletions(_ preview: RetentionPreview, label: String) -> String {
         let removed = preview.groups.flatMap(\.remove)
-        guard let oldest = removed.map(\.time).min() else { return "\(clean(label)): no backup would be deleted now." }
-        return "\(clean(label)): \(removed.count) of \(removed.count + preview.keepCount) backups would be deleted for good, "
-            + "the oldest from \(oldest.formatted(date: .abbreviated, time: .omitted))."
+        return RemoteChangeText.deletions(
+            of: removed.count, from: removed.count + preview.keepCount, oldest: removed.map(\.time).min(), label: label
+        )
     }
 }
 
@@ -216,81 +208,10 @@ struct RemoteChangesLog: AsyncParsableCommand {
     }
 
     static func describe(_ entry: RemoteChangeLog.Entry) -> String {
-        let set = entry.setName.map { "\"\(clean($0))\"" } ?? "an unknown set"
-        let yes = entry.approved ? ", allowed here" : ""
-        let what: String
-        switch entry.outcome {
-        case .applied: what = "changed\(yes)"
-        case .refused: what = "refused, because \(entry.refusal?.explanation ?? "it couldn't be done")"
-        case .started: what = "started\(yes), and it isn't known whether it was finished"
-        }
-        var lines = ["\(entry.at.formatted(.iso8601))  \(set): \(what). \(entry.askedBy) asked."]
-        if let before = entry.before, let after = entry.after {
-            lines += RemoteChangeText.differences(from: before, to: after).map { "  - \($0)" }
-        }
+        let lines = ["\(entry.at.formatted(.iso8601))  \(RemoteChangeText.outcome(of: entry))"]
+            + RemoteChangeText.differences(in: entry).map { "  - \($0)" }
         return lines.joined(separator: "\n")
     }
 }
 
-/// A change in words. Names of sets and folders are cleaned, because those
-/// from a console can be anything.
-enum RemoteChangeText {
-    static func differences(from before: RemoteSettings, to after: RemoteSettings) -> [String] {
-        var lines: [String] = []
-        if !before.name.utf8.elementsEqual(after.name.utf8) { lines.append(name(before.name, after.name)) }
-        if before.folders.map({ Data($0.utf8) }) != after.folders.map({ Data($0.utf8) }) { lines += folders(before.folders, after.folders) }
-        if before.schedule != after.schedule { lines.append(schedule(before.schedule, after.schedule)) }
-        if before.keep != after.keep { lines.append(keep(before.keep, after.keep)) }
-        return lines
-    }
-
-    static func differences(from before: RemoteChangeLog.Entry.Values, to after: RemoteChangeLog.Entry.Values) -> [String] {
-        var lines: [String] = []
-        if let old = before.name, let new = after.name { lines.append(name(old, new)) }
-        if let old = before.folders, let new = after.folders { lines += folders(old, new) }
-        if let old = before.schedule, let new = after.schedule { lines.append(schedule(old, new)) }
-        if let old = before.keep, let new = after.keep { lines.append(keep(old, new)) }
-        return lines
-    }
-
-    private static func name(_ old: String, _ new: String) -> String { "Name: \"\(clean(old))\" becomes \"\(clean(new))\"" }
-
-    private static func folders(_ old: [String], _ new: [String]) -> [String] {
-        // Byte for byte, as a file system on Linux tells them apart.
-        let oldBytes = Set(old.map { Data($0.utf8) }), newBytes = Set(new.map { Data($0.utf8) })
-        let added = new.filter { !oldBytes.contains(Data($0.utf8)) }.map { folder in
-            var isFolder = ObjCBool(false)
-            let there = FileManager.default.fileExists(atPath: folder, isDirectory: &isFolder)
-            return "Also backs up \(clean(folder))\(there ? "" : " (not found here now)")"
-        }
-        let removed = old.filter { !newBytes.contains(Data($0.utf8)) }.map { "No longer backs up \(clean($0))" }
-        return added.isEmpty && removed.isEmpty ? ["The same folders in another order"] : added + removed
-    }
-
-    private static func schedule(_ old: Schedule, _ new: Schedule) -> String { "Schedule: \(text(old)) becomes \(text(new))" }
-
-    private static func keep(_ old: RetentionPolicy?, _ new: RetentionPolicy?) -> String { "Keeps: \(text(old)) becomes \(text(new))" }
-
-    static func text(_ schedule: Schedule) -> String {
-        func time(_ hour: Int, _ minute: Int) -> String { String(format: "%02d:%02d", hour, minute) }
-        switch schedule {
-        case .everyMinutes(let minutes): return "every \(minutes) minutes"
-        case .hourly(let minute): return "every hour, \(minute) minutes past"
-        case .daily(let hour, let minute): return "every day at \(time(hour, minute))"
-        case .weekly(let weekday, let hour, let minute):
-            let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-            return "every \(days.indices.contains(weekday - 1) ? days[weekday - 1] : "week") at \(time(hour, minute))"
-        }
-    }
-
-    static func text(_ policy: RetentionPolicy?) -> String {
-        let parts = policy.map {
-            [($0.keepLast, "last"), ($0.keepHourly, "hourly"), ($0.keepDaily, "daily"), ($0.keepWeekly, "weekly"),
-             ($0.keepMonthly, "monthly"), ($0.keepYearly, "yearly")].compactMap { count, kind in count.map { "\($0) \(kind)" } }
-        } ?? []
-        return parts.isEmpty ? "every backup" : parts.joined(separator: ", ")
-    }
-}
-
-/// Without what could move the cursor or hide text in a terminal.
-private func clean(_ text: String) -> String { ConsoleText.printable(text, most: 1000) }
+private func clean(_ text: String) -> String { RemoteChangeText.clean(text) }

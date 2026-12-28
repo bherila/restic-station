@@ -338,6 +338,28 @@ import Testing
 
     // MARK: - A yes here
 
+    /// The app shows a banner for it, without asking the console.
+    @Test func aCheckInRecordsWhetherAYesIsNeeded() async throws {
+        let service = try await allowed()
+        #expect(try world.connection().asksForYes == false)
+        try ask(#""folders":["/home/sam"]"#)
+        _ = try await checkIn(service)
+        #expect(try world.connection().waitingChanges == 1)
+        #expect(try world.connection().asksForYes)
+        // The console can't be asked, so it is still the last thing known.
+        console.replace = { $0.what == "GET /settings-changes" ? .http(500, "") : nil }
+        console.changes = []
+        _ = try await checkIn(service)
+        #expect(try world.connection().asksForYes)
+        console.replace = nil
+        _ = try await checkIn(service)
+        #expect(try world.connection().asksForYes == false)
+        try ask(#""folders":["/home/sam"]"#)
+        _ = try await checkIn(service)
+        try service.allowChanges(false, over: try world.connection().secretId)
+        #expect(try world.connection().asksForYes == false)
+    }
+
     private func waiting(_ service: ConsoleService, _ fields: String = #""folders":["/home/sam"]"#) async throws -> ConsoleService.WaitingChange {
         try ask(fields)
         let waiting = try await service.waitingChanges()
@@ -461,6 +483,22 @@ import Testing
         }
         #expect(log.entries.count == RemoteChangeLog.most)
         #expect(log.entries.filter { $0.outcome == .applied }.count == 10)
+    }
+
+    /// Otherwise a yes in another window would still count after it.
+    @Test func aNoStaysInAFullLog() throws {
+        var log = RemoteChangeLog()
+        let connection = UUID()
+        for id in 0...RemoteChangeLog.most {
+            let change = try Settings.single(Settings.json(#""name":"Papers""#, id: id))
+            log[change, over: connection] = .init(
+                at: Date(), connection: connection, changeId: id, setId: change.setId, setName: nil, askedBy: "x",
+                outcome: id < RemoteChangeLog.most ? .applied : .refused, approved: false
+            )
+        }
+        #expect(log.entries.count == RemoteChangeLog.most)
+        #expect(log.entries.last?.outcome == .refused)
+        #expect(log.entries.first?.changeId == 1)
     }
 
     @Test func theLogIsPrivate() async throws {

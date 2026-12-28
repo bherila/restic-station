@@ -49,9 +49,10 @@ public struct RemoteChangeLog: Codable, Sendable {
             entries.removeAll { $0.connection == connection && $0.changeId == change.id }
             if let newValue { entries.append(newValue) }
             // A console can ask for nonsense as often as it likes. That must
-            // not push out what was really changed.
+            // not push out what was really changed. Nor the last one, which may
+            // be a no.
             while entries.count > Self.most {
-                entries.remove(at: entries.firstIndex { $0.outcome == .refused } ?? 0)
+                entries.remove(at: entries.dropLast().firstIndex { $0.outcome == .refused } ?? 0)
             }
         }
     }

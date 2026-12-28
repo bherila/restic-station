@@ -207,6 +207,7 @@ final class AppModel: ObservableObject {
     /// Kept here and not in its pane: connecting goes on while the person is
     /// in the browser, also when the Settings window is closed meanwhile.
     let console = ConsoleModel()
+    let remoteChanges = RemoteChangesModel()
     let configSnapshotLoader: @Sendable () async throws -> ConfigSnapshot
     let configRevisionLoader: @Sendable () async throws -> String
     /// Injectable only so transaction tests can deterministically race a
@@ -736,6 +737,8 @@ final class AppModel: ObservableObject {
     }
 
     private func recomputeDerivedState() {
+        // A check-in in the background may have found a change that waits for a yes.
+        console.reload(load: { [paths] in try ConsoleStore(paths: paths).load() })
         // The file's version is known only while the loaded config is what is
         // on disk; otherwise the warning stays.
         let onDiskVersion = configFileProblem == nil && stateWatcher.configFileFingerprint == configFingerprint

@@ -62,6 +62,8 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     /// from before it was turned off counts for nothing afterwards.
     var permission: UUID?
     public var allowsChanges: Bool { permission != nil }
+    /// How many changes waited for a yes at the last check-in. Shown by the app.
+    public var waitingChanges: Int?
     /// The console said that this key no longer works. Nothing is sent again.
     public var ended = false
     /// How many entries of `runs/index.jsonl` it has, and the last of them.
@@ -72,6 +74,9 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     public var problem: Problem?
     /// What it was when the last check-in started.
     public var problemBefore: Problem?
+
+    /// Something waits for a yes here, as far as the last check-in knows.
+    public var asksForYes: Bool { !ended && allowsChanges && waitingChanges ?? 0 > 0 }
 
     /// The promise to the server, independent of any extra days before
     /// an email goes out. A changed clock calls for a fresh check-in too.
