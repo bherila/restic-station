@@ -62,6 +62,8 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     /// from before it was turned off counts for nothing afterwards.
     var permission: UUID?
     public var allowsChanges: Bool { permission != nil }
+    /// How many changes waited for a yes at the last check-in. Shown by the app.
+    public var waitingChanges: Int?
     /// The console said that this key no longer works. Nothing is sent again.
     public var ended = false
     /// How many entries of `runs/index.jsonl` it has, and the last of them.
@@ -72,6 +74,9 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     public var problem: Problem?
     /// What it was when the last check-in started.
     public var problemBefore: Problem?
+
+    /// Something waits for a yes here, as far as the last check-in knows.
+    public var asksForYes: Bool { !ended && allowsChanges && waitingChanges ?? 0 > 0 }
 
     /// The promise to the server, independent of any extra days before
     /// an email goes out. A changed clock calls for a fresh check-in too.
@@ -170,7 +175,7 @@ public enum ConsoleError: Error, Equatable, LocalizedError {
         case .notConnected: return "The console doesn't know this computer any more."
         case .notConnectedHere: return "This computer isn't connected to a web console."
         case .changesOff:
-            return "The console can't ask for changes here. `remote-changes allow` lets it."
+            return "Changes from the console aren't allowed here. Allow them first, with `remote-changes allow` or in the Mac app's settings."
         case .copied: return ConsoleConnection.Problem.copied.explanation
         case .keyUnreadable: return "This computer's key couldn't be read from where secrets are kept."
         case .damagedLog(let path):

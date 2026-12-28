@@ -89,9 +89,13 @@ final class ConsoleModel: ObservableObject {
     /// Also called every few seconds while the pane is open: check-ins happen
     /// in other processes, and so can `connect` and `disconnect`.
     func reload(_ actions: Actions, now: Date = Date()) {
+        reload(load: actions.load, now: now)
+    }
+
+    func reload(load: () throws -> ConsoleConnection?, now: Date = Date()) {
         guard step == .idle else { return }
         do {
-            let current = try actions.load()
+            let current = try load()
             // What was said about another connection isn't true of this one.
             if current?.secretId != connection?.secretId || current?.ended != connection?.ended {
                 clearMessages()
@@ -109,9 +113,9 @@ final class ConsoleModel: ObservableObject {
                 problem = nil
             }
         } catch {
-            connection = nil
+            if connection != nil { connection = nil }
             loadProblem = true
-            problem = error.localizedDescription
+            if problem != error.localizedDescription { problem = error.localizedDescription }
         }
     }
 

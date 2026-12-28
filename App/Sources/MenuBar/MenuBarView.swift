@@ -59,6 +59,8 @@ struct MenuBarView: View {
                 Divider()
             }
 
+            RemoteChangeMenuLine(console: model.console)
+
             if model.setHealths.isEmpty {
                 // An unreadable config already said why the list is empty.
                 if model.configFileProblem == nil {
@@ -123,6 +125,18 @@ struct MenuBarView: View {
             existing.makeKeyAndOrderFront(nil)
         } else {
             openWindow(id: AppWindowID.main)
+        }
+    }
+}
+
+private struct RemoteChangeMenuLine: View {
+    @ObservedObject var console: ConsoleModel
+
+    var body: some View {
+        if console.connection?.asksForYes == true {
+            Text("The web console asks for a change")
+            Text("Open Restic Station to decide.")
+            Divider()
         }
     }
 }

@@ -129,12 +129,19 @@ import Testing
         #expect(try reasons(at20) == [.sooner])
         #expect(try reasons(at20, Self.config(retention: nil)) == [.sooner])
         #expect(try reasons(at22) == [.sooner]) // due at once, because 22:00 was after the last one
-        #expect(try reasons(at22, started: Self.now - 11 * 3600).isEmpty) // that one was late: 23:00
+        // That one was late, at 23:00. Later ones might not be.
+        #expect(try reasons(at22, started: Self.now - 11 * 3600) == [.sooner])
+        #expect(try reasons(#"{"kind":"everyMinutes","minutes":1440}"#) == [.sooner])
         #expect(try reasons(#"{"kind":"weekly","weekday":1,"hour":20,"minute":0}"#) == [.sooner]) // today
         #expect(try reasons(#"{"kind":"weekly","weekday":2,"hour":20,"minute":0}"#).isEmpty)
-        #expect(try reasons(#"{"kind":"everyMinutes","minutes":1440}"#).isEmpty)
+        #expect(try reasons(#"{"kind":"everyMinutes","minutes":1441}"#).isEmpty)
         // The clock was set back.
         #expect(try reasons(at20, started: Self.now + 86_400) == [.sooner])
+        // Until it reaches the last start, nothing runs. So the one planned
+        // for 11:00 is tomorrow's, and 13:00 today would be an extra one.
+        var at11 = Self.config()
+        at11.sets[0].schedule = .daily(hour: 11, minute: 0)
+        #expect(try reasons(#"{"kind":"weekly","weekday":1,"hour":13,"minute":0}"#, at11, started: Self.now + 7200) == [.sooner])
     }
 
     /// It may be starting now, still by the old schedule.
@@ -142,10 +149,10 @@ import Testing
         func reasons(_ schedule: Schedule, started: Date?) throws -> [RemoteChange.Reason] {
             var config = Self.config()
             config.sets[0].schedule = schedule
-            return try Self.result(Self.plan(#""schedule":{"kind":"daily","hour":11,"minute":0}"#, in: config, started: started)).reasons
+            return try Self.result(Self.plan(#""schedule":{"kind":"weekly","weekday":1,"hour":11,"minute":0}"#, in: config, started: started)).reasons
         }
         let lastWeek = Self.now - 7 * 86_400
-        // Two days ago at 11:30, so 10:00 and 10:04 are planned before 11:00.
+        // Yesterday at 10:30 or 11:30, so today's is planned before 11:00.
         #expect(try reasons(.daily(hour: 10, minute: 0), started: Self.now - 86_400 + 1800) == [.sooner])
         #expect(try reasons(.daily(hour: 10, minute: 4), started: Self.now - 86_400 + 5400) == [.sooner])
         #expect(try reasons(.daily(hour: 10, minute: 6), started: Self.now - 86_400 + 5400).isEmpty)
@@ -178,7 +185,8 @@ import Testing
             for step in 1...(14 * 24 * 4) {
                 let now = Self.now + Double(step) * 900
                 if hostile {
-                    let soon = Self.utc.dateComponents([.weekday, .hour, .minute], from: now + 60)
+                    // Every other time a little later, so that some get through.
+                    let soon = Self.utc.dateComponents([.weekday, .hour, .minute], from: now + (step % 2 == 0 ? 60 : 1200))
                     let time = #""hour":\#(soon.hour!),"minute":\#(soon.minute!)"#
                     for schedule in [
                         #"{"kind":"daily",\#(time)}"#, #"{"kind":"weekly","weekday":\#(soon.weekday!),\#(time)}"#, #"{"kind":"everyMinutes","minutes":1440}"#,
