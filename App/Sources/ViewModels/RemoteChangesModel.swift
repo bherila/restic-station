@@ -60,15 +60,17 @@ final class RemoteChangesModel: ObservableObject {
     @Published private(set) var end: End?
     @Published private(set) var message: String?
     @Published private(set) var log: [RemoteChangeLog.Entry] = []
-    /// Why the switch or the log didn't work.
+    /// Why the switch didn't work.
     @Published private(set) var problem: String?
+    @Published private(set) var logProblem: String?
 
     private var queue: [Question] = []
     /// Decided, or put off. They aren't shown again until it is opened again.
     private var seen: Set<Int> = []
     /// The review that is open. What an earlier one still finds out is ignored.
     private var review: UUID?
-    /// The number that a check-in recorded isn't true any more.
+    /// The helper has to check in: looking already applies what needs no yes,
+    /// also when it fails later.
     private var outOfDate = false
 
     var canAllow: Bool {
@@ -94,7 +96,9 @@ final class RemoteChangesModel: ObservableObject {
         return load(actions)
     }
 
-    private func load(_ actions: Actions) -> Task<Void, Never> {
+    /// - Parameter done: a change was just made. It has to be said when the
+    ///   rest can't be found out.
+    private func load(_ actions: Actions, done: Bool = false) -> Task<Void, Never> {
         let id = UUID()
         review = id
         question = nil
@@ -103,15 +107,20 @@ final class RemoteChangesModel: ObservableObject {
         working = true
         return Task {
             let found = await Result { try await actions.waiting() }
-            guard review == id else { return }
+            outOfDate = true
+            guard review == id else {
+                await tell(actions)
+                return
+            }
             working = false
             switch found {
             case .success(let questions):
                 queue = questions.filter { !seen.contains($0.id) }
-                outOfDate = outOfDate || questions.isEmpty
-                await next(in: id, otherwise: seen.isEmpty ? .nothing : .seen)
+                // `.seen` closes the sheet, so what was said has to be read first.
+                await next(in: id, otherwise: message != nil || seen.isEmpty ? .nothing : .seen)
             case .failure(let error):
-                message = error.localizedDescription
+                let before = done ? "The change was made." : message
+                message = before.map { "\($0) It couldn’t be found out whether something else waits. \(Self.text(error))" } ?? Self.text(error)
                 end = .nothing
             }
         }
@@ -152,7 +161,7 @@ final class RemoteChangesModel: ObservableObject {
             case .success(.applied):
                 // The settings are others now, so the questions that are left
                 // have to be asked about those.
-                await load(actions).value
+                await load(actions, done: true).value
             case .success(.refused):
                 await next(in: id)
             case .success(.gone):
@@ -167,7 +176,7 @@ final class RemoteChangesModel: ObservableObject {
                 message = "Nothing was changed, because the settings here changed meanwhile."
                 await load(actions).value
             case .failure(let error):
-                message = error.localizedDescription
+                message = Self.text(error)
             }
         }
     }
@@ -175,9 +184,13 @@ final class RemoteChangesModel: ObservableObject {
     /// Everything stays as it is until someone decides.
     @discardableResult
     func later() -> Task<Void, Never>? {
-        guard let id = review, !working else { return nil }
+        guard let id = review, let question, !working else { return nil }
         message = nil
-        return Task { await next(in: id) }
+        return Task {
+            // A second click must not skip one that nobody saw.
+            guard review == id, self.question?.id == question.id else { return }
+            await next(in: id)
+        }
     }
 
     @discardableResult
@@ -205,7 +218,7 @@ final class RemoteChangesModel: ObservableObject {
             try actions.allow(allowed, connection.secretId)
             problem = nil
         } catch {
-            problem = error.localizedDescription
+            problem = Self.text(error)
             return nil
         }
         return Task { await actions.finish() }
@@ -215,9 +228,14 @@ final class RemoteChangesModel: ObservableObject {
         do {
             let entries = try Array(actions.log().prefix(10))
             if entries != log { log = entries }
+            if logProblem != nil { logProblem = nil }
         } catch {
-            if problem != error.localizedDescription { problem = error.localizedDescription }
+            if logProblem != Self.text(error) { logProblem = Self.text(error) }
         }
+    }
+
+    private static func text(_ error: any Error) -> String {
+        (error as? ConfigStoreError).map { "\($0)" } ?? error.localizedDescription
     }
 }
 

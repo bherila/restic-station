@@ -207,7 +207,6 @@ final class AppModel: ObservableObject {
     /// Kept here and not in its pane: connecting goes on while the person is
     /// in the browser, also when the Settings window is closed meanwhile.
     let console = ConsoleModel()
-    let remoteChanges = RemoteChangesModel()
     let configSnapshotLoader: @Sendable () async throws -> ConfigSnapshot
     let configRevisionLoader: @Sendable () async throws -> String
     /// Injectable only so transaction tests can deterministically race a

@@ -6,7 +6,7 @@ public enum RemoteChangeText {
     public static func differences(from before: RemoteSettings, to after: RemoteSettings) -> [String] {
         var lines: [String] = []
         if !before.name.isExactly(after.name) { lines.append(name(before.name, after.name)) }
-        if !before.folders.isExactly(after.folders) { lines += folders(before.folders, after.folders) }
+        if !before.folders.isExactly(after.folders) { lines += folders(before.folders, after.folders, looks: true) }
         if before.schedule != after.schedule { lines.append(schedule(before.schedule, after.schedule)) }
         if before.keep != after.keep { lines.append(keep(before.keep, after.keep)) }
         return lines
@@ -15,7 +15,7 @@ public enum RemoteChangeText {
     public static func differences(from before: RemoteChangeLog.Entry.Values, to after: RemoteChangeLog.Entry.Values) -> [String] {
         var lines: [String] = []
         if let old = before.name, let new = after.name { lines.append(name(old, new)) }
-        if let old = before.folders, let new = after.folders { lines += folders(old, new) }
+        if let old = before.folders, let new = after.folders { lines += folders(old, new, looks: false) }
         if let old = before.schedule, let new = after.schedule { lines.append(schedule(old, new)) }
         if let old = before.keep, let new = after.keep { lines.append(keep(old, new)) }
         return lines
@@ -23,10 +23,11 @@ public enum RemoteChangeText {
 
     private static func name(_ old: String, _ new: String) -> String { "Name: \"\(clean(old))\" becomes \"\(clean(new))\"" }
 
-    private static func folders(_ old: [String], _ new: [String]) -> [String] {
+    /// - Parameter looks: whether to say that a new folder isn't there.
+    private static func folders(_ old: [String], _ new: [String], looks: Bool) -> [String] {
         let added = new.filter { folder in !old.contains { $0.isExactly(folder) } }.map { folder in
             var isFolder = ObjCBool(false)
-            let there = FileManager.default.fileExists(atPath: folder, isDirectory: &isFolder)
+            let there = !looks || FileManager.default.fileExists(atPath: folder, isDirectory: &isFolder)
             return "Also backs up \(clean(folder))\(there ? "" : " (not found here now)")"
         }
         let removed = old.filter { folder in !new.contains { $0.isExactly(folder) } }.map { "No longer backs up \(clean($0))" }

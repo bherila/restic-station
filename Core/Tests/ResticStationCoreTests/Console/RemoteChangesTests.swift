@@ -356,8 +356,15 @@ import Testing
         #expect(try world.connection().asksForYes == false)
         try ask(#""folders":["/home/sam"]"#)
         _ = try await checkIn(service)
-        try service.allowChanges(false, over: try world.connection().secretId)
-        #expect(try world.connection().asksForYes == false)
+        var ended = try world.connection()
+        #expect(ended.asksForYes)
+        ended.ended = true
+        #expect(!ended.asksForYes)
+        // Allowed again, nobody knows yet whether something still waits.
+        for allowed in [false, true] {
+            try service.allowChanges(allowed, over: try world.connection().secretId)
+            #expect(try world.connection().asksForYes == false)
+        }
     }
 
     private func waiting(_ service: ConsoleService, _ fields: String = #""folders":["/home/sam"]"#) async throws -> ConsoleService.WaitingChange {
@@ -489,15 +496,18 @@ import Testing
     @Test func aNoStaysInAFullLog() throws {
         var log = RemoteChangeLog()
         let connection = UUID()
-        for id in 0...RemoteChangeLog.most {
+        // Made, then a no, then nonsense, and one more no.
+        let most = RemoteChangeLog.most
+        for id in 0...most + 1 {
             let change = try Settings.single(Settings.json(#""name":"Papers""#, id: id))
             log[change, over: connection] = .init(
                 at: Date(), connection: connection, changeId: id, setId: change.setId, setName: nil, askedBy: "x",
-                outcome: id < RemoteChangeLog.most ? .applied : .refused, approved: false
+                outcome: id < most - 1 ? .applied : .refused, refusal: id < most - 1 ? nil : id == most ? .notValid : .saidNo,
+                approved: false
             )
         }
-        #expect(log.entries.count == RemoteChangeLog.most)
-        #expect(log.entries.last?.outcome == .refused)
+        #expect(log.entries.count == most)
+        #expect(log.entries.suffix(2).map(\.changeId) == [most - 1, most + 1])
         #expect(log.entries.first?.changeId == 1)
     }
 

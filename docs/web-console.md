@@ -241,7 +241,8 @@ after `remote-changes stop`, because the changed schedule stays.
 `version` `1` and up to 500 `entries`: the connection and number of the change,
 its set, who asked, when it was done, whether someone here said yes, `outcome`
 (`started`, `applied` or `refused`) and why, and the settings before and after.
-When it is full, the oldest refused ones go first. It stays when the computer
+When it is full, the oldest refused ones go first, except those that someone
+here said no to. It stays when the computer
 is disconnected.
 
 `secret list` doesn't show the console's key, because it lists destinations.

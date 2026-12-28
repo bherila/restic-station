@@ -5,11 +5,13 @@ import SwiftUI
 struct WebConsoleSettings: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var console: ConsoleModel
-    @ObservedObject var changes: RemoteChangesModel
+    @StateObject private var changes = RemoteChangesModel()
 
     @State private var address = ""
     @State private var confirmsLogOut = false
     @State private var confirmsChanges = false
+    /// The one that was on the screen when the switch was clicked.
+    @State private var mayAsk: ConsoleConnection?
 
     var body: some View {
         Form {
@@ -60,6 +62,18 @@ struct WebConsoleSettings: View {
             Button("Log Out", role: .destructive) { console.logOut(model.consoleActions) }
         } message: {
             Text("This Mac stops reporting to it. Backups go on, and the console keeps what it already has.")
+        }
+        .confirmationDialog(
+            "Let the console ask for other backup settings?", isPresented: $confirmsChanges, presenting: mayAsk
+        ) { connection in
+            Button("Allow") { allowChanges(true, connection) }
+        } message: { connection in
+            Text(verbatim: "\(connection.owner.name) (\(connection.owner.email)), and the people who look after their computers on "
+                + "\(connection.address), can then ask this Mac for another name, other folders, another schedule or another retention "
+                + "policy. Another name, less frequent backups and keeping more happen by themselves. Other folders, another time, and "
+                + "anything else that could delete older backups sooner wait for a yes on this Mac. The console also gets the names of "
+                + "the folders that are backed up. If other computers use the same configuration without settings of their own in it, "
+                + "a change counts for them too.")
         }
     }
 
@@ -132,11 +146,13 @@ struct WebConsoleSettings: View {
             Toggle("Let the console ask for other backup settings", isOn: Binding(
                 get: { connection.allowsChanges },
                 set: { wanted in
-                    if wanted { confirmsChanges = true } else { allowChanges(false, connection) }
+                    guard wanted else { return allowChanges(false, connection) }
+                    mayAsk = connection
+                    confirmsChanges = true
                 }
             ))
-            if let problem = changes.problem {
-                Text(problem).font(.callout).fixedSize(horizontal: false, vertical: true)
+            ForEach([changes.problem, changes.logProblem].compactMap { $0 }, id: \.self) {
+                Text(verbatim: $0).font(.callout).fixedSize(horizontal: false, vertical: true)
             }
             if !changes.log.isEmpty {
                 DisclosureGroup("Last changes") {
@@ -157,16 +173,6 @@ struct WebConsoleSettings: View {
         } footer: {
             footer("Another name, less frequent backups and keeping more are applied by themselves. Other folders, and anything that could "
                 + "delete older backups sooner, wait for your yes here. Nothing else can be changed from there.")
-        }
-        .confirmationDialog("Let the console ask for other backup settings?", isPresented: $confirmsChanges) {
-            Button("Allow") { allowChanges(true, connection) }
-        } message: {
-            Text(verbatim: "\(connection.owner.name) (\(connection.owner.email)), and the people who look after their computers on "
-                + "\(connection.address), can then ask this Mac for another name, other folders, another schedule or another retention "
-                + "policy. Another name, less frequent backups and keeping more happen by themselves. Other folders, "
-                + "another time, and anything else that could delete older backups sooner wait for a yes on this Mac. The console "
-                + "also gets the names of the folders that are backed up. If other computers use the same configuration without settings of their own in it, a "
-                + "change counts for them too.")
         }
     }
 

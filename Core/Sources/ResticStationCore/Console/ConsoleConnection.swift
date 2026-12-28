@@ -175,7 +175,7 @@ public enum ConsoleError: Error, Equatable, LocalizedError {
         case .notConnected: return "The console doesn't know this computer any more."
         case .notConnectedHere: return "This computer isn't connected to a web console."
         case .changesOff:
-            return "The console can't ask for changes here. `remote-changes allow` lets it."
+            return "Changes from the console aren't allowed here. Allow them first, with `remote-changes allow` or in the Mac app's settings."
         case .copied: return ConsoleConnection.Problem.copied.explanation
         case .keyUnreadable: return "This computer's key couldn't be read from where secrets are kept."
         case .damagedLog(let path):

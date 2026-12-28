@@ -4,7 +4,6 @@ import SwiftUI
 /// Shown in every window while the web console waits for a yes here
 /// (`docs/ui-spec.md` §Settings, Web console).
 struct RemoteChangeBanner: View {
-    @EnvironmentObject private var model: AppModel
     @ObservedObject var console: ConsoleModel
     @State private var reviews = false
 
@@ -28,7 +27,7 @@ struct RemoteChangeBanner: View {
             }
         }
         .sheet(isPresented: $reviews) {
-            RemoteChangeSheet(changes: model.remoteChanges)
+            RemoteChangeSheet()
         }
     }
 }
@@ -38,7 +37,8 @@ struct RemoteChangeBanner: View {
 struct RemoteChangeSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var changes: RemoteChangesModel
+    /// Its own: another window can show one too.
+    @StateObject private var changes = RemoteChangesModel()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {

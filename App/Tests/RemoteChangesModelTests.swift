@@ -92,7 +92,20 @@ struct RemoteChangesModelTests {
         await model.later()?.value
         #expect(model.question == nil && model.end == .seen)
         await model.close(actions(world)).value
+        #expect(world.events == ["finish"]) // looking may have applied another one
+    }
+
+    @Test("closing while it still looks tells the console afterwards")
+    func closedWhileLooking() async {
+        let world = World(), model = Model(), gate = Gate()
+        var slow = actions(world)
+        slow.waiting = { await gate.wait(); return [] }
+        let opened = model.open(slow)
+        await model.close(slow).value
         #expect(world.events == [])
+        await gate.open()
+        await opened.value
+        #expect(world.events == ["finish"] && model.end == nil)
     }
 
     @Test("the console is told once, after the last decision")
@@ -140,6 +153,78 @@ struct RemoteChangesModelTests {
         #expect(model.question?.id == 2)
     }
 
+    /// `.seen` would close the sheet before anyone could read it.
+    @Test("that nothing was changed stays on the screen", arguments: [
+        ConsoleService.Decision.gone, .changedMeanwhile, .decidedAlready,
+    ], [false, true])
+    func saidWithNothingLeft(_ result: ConsoleService.Decision, _ afterAnother: Bool) async {
+        let world = World(), model = Model()
+        world.waiting = [question(1, world, result: result)]
+        if afterAnother { world.waiting.insert(question(2, world), at: 0) }
+        await model.open(actions(world)).value
+        if afterAnother { await model.later()?.value }
+        world.waiting = []
+        await model.decide(true, actions(world))?.value
+        #expect(model.message?.hasPrefix("Nothing was changed") == true && model.end == .nothing)
+    }
+
+    @Test("a change that was made is said, also when the rest can't be found out")
+    func awayAfterwards() async {
+        let world = World(), model = Model()
+        world.waiting = [question(1, world)]
+        await model.open(actions(world)).value
+        var away = actions(world)
+        away.waiting = { throw ConfigStoreError.changedOnDisk }
+        await model.decide(true, away)?.value
+        #expect(model.message?.hasPrefix("The change was made.") == true && model.message?.contains("reload the latest settings") == true)
+        #expect(model.end == .nothing)
+    }
+
+    @Test("closing while it decides tells the console afterwards")
+    func closedWhileDeciding() async {
+        let world = World(), model = Model(), gate = Gate()
+        world.waiting = [Model.Question(
+            id: 1, askedBy: "Alex", askedAt: nil, setName: "x", changes: [], warnings: [], count: nil,
+            decide: { _ in await gate.wait(); world.note("decided"); return .applied }
+        )]
+        await model.open(actions(world)).value
+        let decided = model.decide(true, actions(world))
+        #expect(!model.canAllow && model.decide(false, actions(world)) == nil && model.later() == nil)
+        await model.close(actions(world)).value
+        await gate.open()
+        await decided?.value
+        #expect(world.events == ["finish", "decided", "finish"])
+        #expect(model.question == nil && model.end == nil)
+    }
+
+    @Test("two quick clicks on Decide Later skip nothing")
+    func laterTwice() async {
+        let world = World(), model = Model()
+        world.waiting = [question(1, world), question(2, world)]
+        await model.open(actions(world)).value
+        let clicks = [model.later(), model.later()]
+        for click in clicks { await click?.value }
+        #expect(model.question?.id == 2)
+    }
+
+    @Test("the switch and the log say what went wrong, and stop saying it")
+    func settings() async throws {
+        let world = World(), model = Model()
+        let connection = ConsoleConnection(
+            address: "https://console.example.com", owner: .init(name: "Alex Rivera", email: "alex@example.com"),
+            secretId: UUID(), computer: "x", connectedAt: Date()
+        )
+        var bad = actions(world)
+        bad.allow = { _, _ in throw Failed() }
+        bad.log = { throw Failed() }
+        #expect(model.allow(true, over: connection, bad) == nil && model.problem == "It failed.")
+        model.readLog(bad)
+        #expect(model.logProblem == "It failed." && world.events == [])
+        await model.allow(true, over: connection, actions(world))?.value
+        model.readLog(actions(world))
+        #expect(model.problem == nil && model.logProblem == nil && world.events == ["allow true", "finish"])
+    }
+
     @Test("it asks again about a change whose settings moved on")
     func movedOn() async {
         let world = World(), model = Model()
@@ -159,13 +244,13 @@ struct RemoteChangesModelTests {
         await model.open(actions(world)).value
         #expect(model.end == .nothing && model.message == nil)
         await model.close(actions(world)).value
-        #expect(world.events == ["finish"]) // the recorded number was wrong
+        #expect(world.events == ["finish"])
         var away = actions(world)
         away.waiting = { throw Failed() }
         await model.open(away).value
         #expect(model.end == .nothing && model.message == "It failed.")
         await model.close(away).value
-        #expect(world.events == ["finish"])
+        #expect(world.events == ["finish", "finish"]) // it may have failed after it applied one
     }
 
     @Test("numbers that arrive after closing belong to nothing")

@@ -42,7 +42,7 @@ struct SettingsRootView: View {
                 .tabItem { Label("Permissions", systemImage: "lock.shield") }
                 .tag(Pane.permissions)
 
-            WebConsoleSettings(console: model.console, changes: model.remoteChanges)
+            WebConsoleSettings(console: model.console)
                 .tabItem { Label("Web console", systemImage: "globe") }
                 .tag(Pane.webConsole)
         }

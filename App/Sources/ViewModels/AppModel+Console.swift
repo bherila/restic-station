@@ -85,7 +85,9 @@ extension AppModel {
             },
             log: { try RemoteChangeLog.load(paths).entries.reversed() },
             // The helper tells the console, and sets the Mac's wake-up times.
+            // It takes a while, and may make more changes.
             finish: { [weak self] in
+                await self?.reloadConfigFromDisk()
                 _ = await helper.run(.checkIn)
                 await self?.reloadConfigFromDisk()
             }
