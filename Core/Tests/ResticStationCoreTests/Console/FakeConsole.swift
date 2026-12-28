@@ -29,6 +29,7 @@ final class FakeConsole: ProcessRunning, @unchecked Sendable {
     private var _replace: (@Sendable (Request) async -> Reply?)?
     private var _runs: [String: [String: Any]] = [:]
     private var _claimedAfter = 2
+    private var _changes: [String]?
 
     var requests: [Request] { locked { _requests } }
     var checkIns: [Request] { requests.filter { $0.what == "POST /check-ins" } }
@@ -36,6 +37,15 @@ final class FakeConsole: ProcessRunning, @unchecked Sendable {
     var runs: [String: [String: Any]] { locked { _runs } }
     /// Keys that open something.
     var keys: Set<String> { get { locked { _keys } } set { locked { _keys = newValue } } }
+    /// What someone asked for, as JSON. nil: a console from before that.
+    var changes: [String]? { get { locked { _changes } } set { locked { _changes = newValue } } }
+    /// What the computer said about them.
+    var answers: [String] {
+        requests.filter { $0.what.hasSuffix("/answer") }.map {
+            ([$0.what.split(separator: "/")[2].description, $0.body["answer"] as? String, $0.body["reason"] as? String] as [String?])
+                .compactMap { $0 }.joined(separator: " ")
+        }
+    }
     /// Takes the place of an answer. The console has not seen that request.
     var replace: (@Sendable (Request) async -> Reply?)? { get { locked { _replace } } set { locked { _replace = newValue } } }
 
@@ -76,6 +86,15 @@ final class FakeConsole: ProcessRunning, @unchecked Sendable {
             case "POST /check-ins":
                 guard _keys.contains(request.key) else { return Self.notConnected }
                 for run in request.body["runs"] as! [[String: Any]] { _runs[run["id"] as! String] = run }
+                return .http(204, "")
+            case "GET /settings-changes":
+                guard _keys.contains(request.key) else { return Self.notConnected }
+                return _changes.map { .http(200, #"{"data":[\#($0.joined(separator: ","))]}"#) } ?? .http(404, "{}")
+            case let what where what.hasPrefix("POST /settings-changes/") && what.hasSuffix("/answer"):
+                guard _keys.contains(request.key) else { return Self.notConnected }
+                let id = what.split(separator: "/")[2]
+                guard let index = _changes?.firstIndex(where: { $0.contains(#""id":\#(id),"#) }) else { return .http(404, "{}") }
+                if request.body["answer"] as? String != "waiting" { _changes?.remove(at: index) }
                 return .http(204, "")
             default:
                 return .http(404, "")

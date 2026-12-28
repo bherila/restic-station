@@ -1282,7 +1282,9 @@ mirror/restore-only story above).
 Optional: `restic-station-helper connect https://console.example.com` lets a
 web page show this host next to your other computers. Its reports go out with
 the timer's ticks. What is sent, and what never is:
-[`web-console.md`](web-console.md). It needs `curl`.
+[`web-console.md`](web-console.md). It needs `curl`. With `remote-changes allow`
+people can also ask there for another schedule, folders or retention policy,
+and `remote-changes review` decides about those that need a yes on this host.
 
 ## Servers: append-only repositories and mounted sources
 

@@ -76,6 +76,7 @@ public enum CommandRegistry {
         CommandCapability("secret list", json: true, .readOnly),
         CommandCapability("cli status", json: true, .readOnly),
         CommandCapability("timer status", json: false, .readOnly, linuxOnly: true),
+        CommandCapability("remote-changes log", json: false, .readOnly),
         // Bookkeeping. The repository previews read secrets, and the
         // secret pre-flight creates, updates or clears
         // `state/secret-attention-<destId>.json` (a refusal seen only at
@@ -94,6 +95,10 @@ public enum CommandRegistry {
         // Configuration and host integration.
         // A revoked key also retires the Mac hourly job.
         CommandCapability("check-in", json: false, .configurationWrite),
+        CommandCapability("remote-changes allow", json: false, .configurationWrite),
+        CommandCapability("remote-changes stop", json: false, .configurationWrite),
+        // Also previews the retention policy it asks about.
+        CommandCapability("remote-changes review", json: false, .configurationWrite),
         CommandCapability("config import", json: false, .configurationWrite),
         CommandCapability("config upgrade", json: true, .configurationWrite),
         CommandCapability("secret set", json: false, .configurationWrite),

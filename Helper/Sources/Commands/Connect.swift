@@ -57,7 +57,8 @@ struct Connect: AsyncParsableCommand {
 
             \(owner.name) (\(owner.email)) typed in the code.
             They will see this computer's name, its backup sets, schedules and destination labels, and when \
-            each backup ran, how it ended and its size. Never file or folder names, repository addresses or passwords.
+            each backup ran, how it ended and its size. Never file names, repository addresses or passwords. They can't \
+            change anything here unless you allow it later, and only then see the names of the folders.
 
             """
         )
@@ -76,6 +77,9 @@ struct Connect: AsyncParsableCommand {
             return
         }
         say("Last check-in: \(connection.lastSuccess.map { $0.formatted(.iso8601) } ?? "none yet").")
+        say(connection.allowsChanges
+            ? "It may ask for other backup settings here. `remote-changes stop` ends that."
+            : "It can't change anything here. `remote-changes allow` lets it ask.")
         if connection.contactOverdue() { say("The two-hour check-in is overdue. Email alerts may wait longer.") }
         if let problem = connection.shownProblem() {
             say("The last try didn't work. \(problem.explanation)")
@@ -104,6 +108,8 @@ struct Disconnect: AsyncParsableCommand {
             case .leftAlone:
                 say("This data folder may be a copy of another computer's. That computer stays connected, so leave it on the console.")
             }
+            // No hourly check-in does it any more.
+            await ConsoleReporting.updateCalendar(.default())
         } catch let error as ConsoleError {
             HelperExit.fail("disconnect: \(error.localizedDescription)")
         }
@@ -121,7 +127,9 @@ struct CheckIn: AsyncParsableCommand {
     var ifDue = false
 
     func run() async throws {
-        let result = try await ConsoleReporting.checkIn(ConsoleReporting.service(paths: .default()), ifDue: ifDue)
+        let paths = AppPaths.default()
+        let result = try await ConsoleReporting.checkIn(ConsoleReporting.service(paths: paths), ifDue: ifDue)
+        await ConsoleReporting.updateCalendar(paths)
         switch result {
         case .done(let runs): say("Sent, with \(runs) new run\(runs == 1 ? "" : "s").")
         case .notConnected: say("This computer isn't connected to a web console.")
@@ -135,6 +143,6 @@ struct CheckIn: AsyncParsableCommand {
 
 /// `print` holds text back while output goes to a pipe, and a code that lasts
 /// 15 minutes must show up at once.
-private func say(_ text: String) {
+func say(_ text: String) {
     StandardStream.writeToStandardOutput(Data((text + "\n").utf8))
 }

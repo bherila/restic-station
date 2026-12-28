@@ -173,6 +173,8 @@ struct HelperMain: AsyncParsableCommand {
             Connect.self,
             Disconnect.self,
             CheckIn.self,
+            // #249: what the console may ask for here.
+            RemoteChanges.self,
             // T28 (issue #30): the `restic-station` PATH symlink itself —
             // install/uninstall/status. Available on every platform for the
             // same "identical CLI surface" reason as the four above it, even
