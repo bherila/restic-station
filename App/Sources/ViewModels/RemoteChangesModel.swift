@@ -72,6 +72,8 @@ final class RemoteChangesModel: ObservableObject {
     /// The helper has to check in: looking already applies what needs no yes,
     /// also when it fails later.
     private var outOfDate = false
+    /// The one that is being carried out.
+    private var decision: Task<Void, Never>?
 
     var canAllow: Bool {
         guard question != nil, !working else { return false }
@@ -148,8 +150,9 @@ final class RemoteChangesModel: ObservableObject {
         guard let question, let id = review, !working, !yes || canAllow else { return nil }
         working = true
         message = nil
-        return Task {
+        let task = Task {
             let result = await Result { try await question.decide(yes) }
+            decision = nil
             outOfDate = true
             guard review == id else {
                 // Closed meanwhile. It was still decided.
@@ -179,6 +182,8 @@ final class RemoteChangesModel: ObservableObject {
                 message = Self.text(error)
             }
         }
+        decision = task
+        return task
     }
 
     /// Everything stays as it is until someone decides.
@@ -201,6 +206,9 @@ final class RemoteChangesModel: ObservableObject {
         working = false
         end = nil
         message = nil
+        // A check-in now could take the lock that a decision still waits for.
+        // The decision tells the console itself then.
+        if let decision { return decision }
         return Task { await tell(actions) }
     }
 
