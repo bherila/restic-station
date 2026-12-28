@@ -2,7 +2,7 @@
 
 Scheduling and management for [restic](https://restic.net) backups: a native macOS menu bar app, plus a cross-platform CLI (`restic-station-helper`) that runs the exact same backup engine headless on Linux. Author backup sets in the Mac app, move the config to a Linux box (NAS, VPS, home server), and it keeps backing up unattended — see [`docs/linux.md`](docs/linux.md).
 
-**Status: feature-complete, pre-release.** All planned functionality is implemented and CI-tested (including an integration suite against real restic on both platforms); signed releases are not yet published — install from a CI build or build from source (below).
+Get a [published release](../../releases/latest) or [build and install from GitHub](#installing-macos).
 
 ## What it does
 
@@ -27,7 +27,7 @@ Restic Station wraps an off-the-shelf restic binary already installed on the sys
 **macOS app:**
 - macOS 14 (Sonoma) or later
 - restic ≥ 0.18 on the system (`brew install restic`)
-- Xcode 15+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen) to build from source
+- Full Xcode 16 or later (Swift 6) and [XcodeGen](https://github.com/yonaskolb/XcodeGen) to build from source
 
 **Linux (headless CLI):**
 - x86_64 or aarch64; no particular distro or glibc version required (statically linked, see [Linux (headless)](#linux-headless) below)
@@ -35,15 +35,26 @@ Restic Station wraps an off-the-shelf restic binary already installed on the sys
 
 ## Installing (macOS)
 
-Until signed releases exist, grab a CI build: open any green run on the [Actions page](../../actions), download the **Restic-Station-app** artifact, then:
+For a first installation from source, install and open Xcode once, then run the following in Terminal.
+You do not need an Apple Developer account. Run Make as your normal user, without sudo.
 
 ```sh
-unzip Restic-Station-app.zip
-xattr -dr com.apple.quarantine "Restic Station.app"   # CI builds are ad-hoc signed
-mv "Restic Station.app" /Applications/
+brew install xcodegen restic
+git clone https://github.com/bherila/restic-station.git
+cd restic-station
+make install
+open "/Applications/Restic Station.app"
 ```
 
-Running from `/Applications` matters: the calendar agent and Full Disk Access attribution bind to the app's path.
+`make install` builds the Release app and checks its ad hoc signature before installing it in
+`/Applications`. It does not start the app, change a schedule, install a CLI link or run a backup.
+If you cannot write to Applications, use `make build` and copy the app there in Finder.
+
+**Existing installations.** Make leaves an existing destination alone, including a symbolic link.
+If you use a [signed release](../../releases/latest), use the built-in updater to preserve the
+signing identity. For a local source build, run `git pull --ff-only && make build`, wait for jobs
+to finish, quit the app and replace the bundle in Finder. Keep the same path. A new ad hoc build
+can lose Full Disk Access. Check the app, helper and schedule again before relying on it.
 
 ### First-run setup
 
@@ -84,16 +95,19 @@ Run `restic-station --help` for the full subcommand list (`config`, `excludes`, 
 
 ## Building from source
 
-```sh
-brew install xcodegen restic
-./scripts/build-macos.sh -configuration Debug build  # generates the project and builds it
-open ResticStation.xcodeproj  # optional, for editing
-swift test --package-path Core
-```
+| Makefile command | What it does |
+|---|---|
+| `make` or `make build` | Build a Release app on macOS or a native helper on Linux. |
+| `make install DRY_RUN=1` | Build and show the proposed destination without installing. |
+| `make install` | Build and install to an unoccupied path. Use `INSTALL_DIR="/absolute/path"` for a staging directory. |
+| `make test` | Run the helper and Core suites, plus the app tests on macOS. |
 
-The build script places Debug and Release products under `build.noindex/Build/Products/` to keep development copies out of Spotlight. Copy the app bundle itself to Applications for normal discovery.
-
-> **Note:** calendar agent and Full Disk Access behavior can only be tested with the app copied to `/Applications` — see [`docs/keychain-and-fda.md`](docs/keychain-and-fda.md).
+The macOS build generates the Xcode project and writes the app to
+`build.noindex/Build/Products/Release/Restic Station.app`. Use
+`./scripts/build-macos.sh -configuration Debug build` for a debug build.
+For background scheduling and Full Disk Access use the copy in `/Applications`
+(see [permissions](docs/keychain-and-fda.md)). To remove it, disable the background
+agent and remove any CLI link in the app first, then quit and move the app to the Trash.
 
 For a repeatable clean-machine release check, manually run **macOS Release
 Verification** on the [Actions page](../../actions). It builds and installs the
@@ -103,6 +117,10 @@ The exact coverage and persistent-Mac boundaries are documented in
 [`docs/macos-release-verification.md`](docs/macos-release-verification.md).
 
 ## Linux (headless)
+
+With Swift 6, GNU Make and restic installed, run `make install` from the checkout to build
+a native helper in `.build/release` and install it at `~/.local/bin/restic-station-helper`.
+This leaves timer setup to you. For a portable static binary, use the archive below.
 
 There is no GUI on Linux — `restic-station-helper` is the whole product: scheduling (`timer install`, a `systemd --user` timer), the `config`/`status`/`sets`/`runs`/`secret` CLI, and the same backup engine as the Mac app underneath. A statically-linked binary (no Swift runtime, no libc, no ICU — verified to run unmodified in a `scratch` container) is published for `x86_64` and `aarch64` on every green CI run: open any run on the [Actions page](../../actions), download the **restic-station-linux** artifact, then:
 

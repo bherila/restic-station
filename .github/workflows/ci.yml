@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v7
       # Root package = the headless side (helper executable + Core by path).
       # A Linux-only compile error in Helper/ or Core/ fails here.
+      - name: Exercise native Linux Makefile installation
+        run: scripts/make-install-test.sh
       - name: Build helper (root SwiftPM package)
         run: swift build
       - name: Run root package tests
@@ -332,6 +334,8 @@ jobs:
         run: brew install xcodegen restic jq shellcheck
       - name: ShellCheck and Bash 3.2 syntax
         run: scripts/shell-lint.sh
+      - name: Exercise macOS Makefile installation
+        run: scripts/make-install-test.sh
       - name: Generate Xcode project
         run: xcodegen generate
       - name: Build and run app unit tests
