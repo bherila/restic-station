@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v7
       # Root package = the headless side (helper executable + Core by path).
       # A Linux-only compile error in Helper/ or Core/ fails here.
+      - name: Install Make in the Swift container
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends make
       - name: Exercise native Linux Makefile installation
         run: scripts/make-install-test.sh
       - name: Build helper (root SwiftPM package)
