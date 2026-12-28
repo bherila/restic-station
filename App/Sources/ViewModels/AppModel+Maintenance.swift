@@ -850,7 +850,7 @@ final class MaintenanceModel: ObservableObject {
     /// One `forget --json --dry-run` per destination, tolerating per-
     /// destination failure: an unplugged mirror is the expected case, and it
     /// must not hide the primary's result.
-    private nonisolated static func dryRun(
+    nonisolated static func dryRun(
         set: BackupSet,
         policy: RetentionPolicy,
         runner: ResticRunner

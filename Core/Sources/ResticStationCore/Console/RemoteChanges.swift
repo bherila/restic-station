@@ -16,6 +16,7 @@ extension ConsoleService {
             throw ConsoleError.notConnectedHere
         }
         current.permission = allowed ? current.permission ?? UUID() : nil
+        current.waitingChanges = nil
         try store.save(current)
     }
 
@@ -100,7 +101,6 @@ extension ConsoleService {
     }
 
     /// - Returns: the ones that wait for a yes.
-    @discardableResult
     func handleChanges(_ connection: ConsoleConnection, key: String, until deadline: Date) async throws -> [WaitingChange] {
         let changes = try await fetchChanges(connection, key: key)
         guard !changes.isEmpty else { return [] }

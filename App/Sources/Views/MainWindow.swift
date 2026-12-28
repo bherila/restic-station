@@ -97,6 +97,7 @@ struct AppAlertBanners: View {
             if let failure = model.scheduleStateFailure {
                 ScheduleStateIntegrityBanner(failure: failure)
             }
+            RemoteChangeBanner(console: model.console)
         }
     }
 }

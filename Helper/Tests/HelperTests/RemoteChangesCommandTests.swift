@@ -27,13 +27,23 @@ import Testing
         #expect(RemoteChangesLog.describe(entries[0]) == """
         2026-03-01T09:00:00Z  "Docu[2Jments": changed, allowed here. Alex Rivera asked.
           - Name: "Documents" becomes "Papers"
-          - Also backs up /c (not found here now)
+          - Also backs up /c
           - No longer backs up /a
           - Schedule: every day at 21:05 becomes every Monday at 03:00
           - Keeps: every backup becomes 7 daily, 12 monthly
         """)
         #expect(RemoteChangesLog.describe(entries[1]).hasSuffix("refused, because someone here said no. Alex Rivera asked."))
         #expect(RemoteChangesLog.describe(entries[2]).contains("it isn't known whether it was finished"))
+    }
+
+    /// Before a yes, and not in the log: what is there now says nothing about then.
+    @Test func aFolderThatIsNotHereIsSaidBeforeAYes() {
+        let before = RemoteSettings(name: "x", folders: ["/"], schedule: .hourly(minute: 1), keep: nil, changeable: [])
+        var after = before
+        after.folders += [NSTemporaryDirectory(), "/no-such-folder"]
+        let lines = RemoteChangeText.differences(from: before, to: after)
+        #expect(lines.count == 2 && lines[0].contains("not found") == false)
+        #expect(lines.last == "Also backs up /no-such-folder (not found here now)")
     }
 
     @Test func anotherOrderIsSaidToo() throws {
