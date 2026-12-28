@@ -191,6 +191,9 @@ struct RemoteChangesModelTests {
         model.decide(true, actions(world))
         #expect(!model.canAllow && model.decide(false, actions(world)) == nil && model.later() == nil)
         let closed = model.close(actions(world))
+        // Time for a check-in that shouldn't start yet.
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(world.events == [])
         await gate.open()
         await closed.value
         #expect(world.events == ["decided", "finish"]) // a check-in before could get in its way
