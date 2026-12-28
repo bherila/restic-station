@@ -22,7 +22,7 @@ public struct ConsoleService: Sendable {
     let now: @Sendable () -> Date
     let pause: @Sendable (TimeInterval) async throws -> Void
 
-    private var store: ConsoleStore { ConsoleStore(paths: paths) }
+    var store: ConsoleStore { ConsoleStore(paths: paths) }
 
     public init(paths: AppPaths, secrets: any SecretStore, computer: ConsoleComputer, hourly: @escaping Hourly = { _ in }) {
         self.init(
@@ -239,6 +239,8 @@ public struct ConsoleService: Sendable {
     static let retryAfter: TimeInterval = 900
     /// After this, the rest waits for the next check-in.
     static let mostTime: TimeInterval = 60
+    /// After this, no other change is begun in the same check-in.
+    static let timeForChanges: TimeInterval = 30
 
     /// Sends the status and every run the console doesn't have yet, oldest
     /// first. A run is recorded as sent only after the console has stored it,
@@ -332,12 +334,24 @@ public struct ConsoleService: Sendable {
             }
         }
 
+        // First, so that the report has the settings as they are afterwards.
+        if connection.allowsChanges {
+            do {
+                try await handleChanges(connection, key: key, until: started.addingTimeInterval(Self.timeForChanges))
+            } catch ConsoleError.notConnected {
+                throw CheckInFailure(problem: nil)
+            } catch {
+                // The report still goes. What is left is fetched again next time.
+            }
+        }
+
         let status = await status()
         var sent = 0
         repeat {
             let batch = Array(runs[sent...].prefix(ConsoleReport.runsPerReport))
             let report = ConsoleReport(
-                status: status, runs: batch, moreRuns: sent + batch.count < runs.count, computer: computer, now: now()
+                status: status, runs: batch, moreRuns: sent + batch.count < runs.count, computer: computer, now: now(),
+                allowsChanges: connection.allowsChanges
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -376,7 +390,7 @@ public struct ConsoleService: Sendable {
         })
     }
 
-    private static func failure(_ answer: ConsoleClient.Answer) -> ConsoleError {
+    static func failure(_ answer: ConsoleClient.Answer) -> ConsoleError {
         [409, 413, 422, 429].contains(answer.status) || answer.status >= 500 ? .refused(answer.status) : .unexpectedAnswer
     }
 
@@ -390,7 +404,7 @@ public struct ConsoleService: Sendable {
         }
     }
 
-    private func acquire(_ lock: FileLock) throws {
+    func acquire(_ lock: FileLock) throws {
         switch lock.acquire() {
         case .acquired: return
         case .busy: throw ConsoleError.busy

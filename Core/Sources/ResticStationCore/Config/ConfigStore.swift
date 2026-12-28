@@ -93,6 +93,11 @@ public struct ConfigStore: Sendable {
         }
     }
 
+    /// ``snapshot()`` for a reader that must not upgrade an older file.
+    func snapshotWithoutMigrating() throws -> ConfigSnapshot {
+        try withConfigReadLock { _ in try snapshotLocked(migrationAllowed: false) }
+    }
+
     /// Main-actor clients use this form so lock contention waits on a worker
     /// rather than freezing the UI for the read lock's bounded retry period.
     public func snapshotAsync() async throws -> ConfigSnapshot {

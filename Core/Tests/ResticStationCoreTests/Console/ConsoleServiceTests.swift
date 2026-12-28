@@ -37,12 +37,14 @@ import Testing
 
     deinit { try? FileManager.default.removeItem(at: paths.root) }
 
-    func service(identity: String? = "this one", curl: String? = "/usr/bin/curl") -> ConsoleService {
+    func service(
+        identity: String? = "this one", curl: String? = "/usr/bin/curl", now: (@Sendable () -> Date)? = nil
+    ) -> ConsoleService {
         let clock = clock, heard = heard, paths = paths
         return ConsoleService(
             paths: paths, client: ConsoleClient(runner: console, curl: curl), secrets: secrets,
             computer: ConsoleComputer(name: "nas", version: "1.2.3"), identity: identity,
-            now: { clock.now }, pause: { clock.advance($0) },
+            now: now ?? { clock.now }, pause: { clock.advance($0) },
             hourly: {
                 heard.hourly.append($0)
                 if ConsoleStore(paths: paths).lock.acquire() != .busy { heard.hourlyWithoutLock += 1 }
@@ -250,8 +252,9 @@ import Testing
 
         let request = try #require(console.checkIns.first)
         #expect(Set(request.body.keys) == [
-            "sentAt", "nextContactInSeconds", "name", "platform", "version", "needsAttention", "sets", "runs", "moreRuns", "partialConfiguration",
+            "sentAt", "nextContactInSeconds", "name", "platform", "version", "needsAttention", "sets", "runs", "moreRuns", "partialConfiguration", "remoteChanges",
         ])
+        #expect(request.body["remoteChanges"] as? Bool == false)
         #expect(request.body["partialConfiguration"] as? Bool == false)
         let run = try #require((request.body["runs"] as? [[String: Any]])?.first)
         #expect(Set(run.keys) == [

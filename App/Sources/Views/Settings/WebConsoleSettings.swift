@@ -187,7 +187,8 @@ struct WebConsoleSettings: View {
     // MARK: - Small parts
 
     private static let whatIsSent = "It sees this Mac’s name, its backup sets, schedules and destination labels, and when each "
-        + "backup ran, how it ended and its size. It never sees file or folder names, repository addresses or passwords."
+        + "backup ran, how it ended and its size. It never sees file names, repository addresses or passwords. It can’t change anything here, or see the names of "
+        + "folders, unless you allow that later."
 
     private func connect() {
         console.connect(to: address, model.consoleActions)

@@ -15,6 +15,10 @@ restic-station-helper connect https://console.example.com
 restic-station-helper connect       # shows the current connection
 restic-station-helper check-in      # sends the status now
 restic-station-helper disconnect
+restic-station-helper remote-changes allow    # lets the console ask for other settings
+restic-station-helper remote-changes review   # decides about those that wait for a yes
+restic-station-helper remote-changes log
+restic-station-helper remote-changes stop
 ```
 
 `connect` shows a code. Someone who is signed in to the console types it in
@@ -54,8 +58,14 @@ Everything that leaves the computer is a field of `ConsoleReport` in
   such as `storage_full`
 - whether newer runs are still to come, so the console doesn't take the last
   ones of a part of the history for the current state
+- `remoteChanges`: whether the console may ask for changes. Only while it may,
+  each set also has `settings`: the folders it backs up, how many backups it
+  keeps, which of its settings can be changed from there, and a `version`, a
+  hash of the settings. They are left out for a set with more than 100 folders
+  or a path over 1,000 characters, and for all sets when the report would get
+  too large with them.
 
-Never sent: file and folder names, repository addresses, exclusions,
+Never sent: names of files, or of folders while changes aren't allowed, repository addresses, exclusions,
 passwords, other secrets, snapshot ids, logs and error text. The one word for
 a problem comes from comparing the error text with known messages
 (`ConsoleProblem`). A text that matches nothing becomes `other`. A check that
@@ -94,7 +104,8 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
    own with a time limit. `tick` ignores its result, and its own exit code
    stays what the backups made it. A check-in holds `locks/console.lock` and no
    lock that a run, retention or a purge needs, except `config.lock` for the
-   moment of reading the configuration, as every command does. It doesn't
+   moment of reading the configuration, as every command does, or of saving a
+   change that the console asked for. It doesn't
    inherit the set's lock from `tick` either. It reads the audit
    records without their locks, twice when something looks wrong, and reports
    only what both looks found. The last check-in starts after the tick lock is
@@ -117,7 +128,75 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
    until someone connects again.
 6. **Text from the console isn't trusted.** The address to open is built here,
    control characters are removed from the person's name, and problems are
-   stored as one of a fixed list.
+   stored as one of a fixed list. A change that it asks for is read strictly:
+   an unknown field or an odd value refuses all of it.
+
+## Changes from the console
+
+The console can ask for other settings of a backup set. That is off until
+someone here runs `remote-changes allow`, which shows who could ask and what
+the console then learns. The permission is part of the connection: a new
+connection needs its own.
+
+**What can be asked for:** the name, the folders, the schedule and the retention
+policy of a set that this computer backs up. Nothing else: no destination,
+repository address, exclusion, command or password, no other computer's
+settings, nothing that restores or deletes, and not the permission itself.
+
+**Who decides.** A check-in fetches the changes before it collects the status,
+so its report has the result.
+
+| Change | |
+|---|---|
+| Another name | by itself |
+| Backups less often, when the next one doesn't come sooner than planned now | by itself |
+| Backups more often | needs a yes: older backups go sooner. Also without a policy, because the one of any set, on any computer, covers the whole repository |
+| Any schedule with which the next backup would come sooner than planned now | needs a yes: "in two minutes", again and again, would do the same. That is usual for another time of day, because the new time has already passed since the last backup, so one is due at once. While a backup is due or `schedule-state.json` can't be read, the one after it counts too, or a yes is needed |
+| Keeping more, or every backup | by itself |
+| A lower number of any kind, or a first retention policy | needs a yes. One with only zeros or with a negative number counts as none, because restic then keeps everything |
+| Other folders, also fewer or in another order | needs a yes: a new folder can hold what nobody here wants to give away, and one that is gone is no longer backed up |
+
+`remote-changes review` shows each change that needs a yes. When it keeps fewer
+backups, it first asks every destination with the new policy and says how many
+would be deleted and how old the oldest is. If one of them can't be looked at,
+the change can't be allowed then. Enter, or input that ends, decides nothing.
+The numbers are what is there at that moment. The next scheduled backup looks
+again.
+
+**A yes counts for exactly what was shown.** After it, the changes are fetched
+again and `config.json` is read again. If the change isn't there word for word
+any more, or a single byte of that file or of `machine.json` is different,
+nothing is changed. So `review` fetches again after each answer.
+
+**When settings are shared.** While `config.json` mentions another computer, only
+folders and schedule can be changed, and only as an override for this one.
+With `RESTIC_STATION_MACHINE_ID` set, or in a file from an older schema,
+nothing can be. A change never raises the file's schema version. A
+`config.json` that several computers use without naming any of them doesn't
+look shared: a change then counts for all of them. `remote-changes allow` says so.
+
+`remote-changes.json` records each change before it is made and what became of
+it, whoever asked. `remote-changes log` shows it. On a Mac the calendar job is
+updated after a check-in, because it holds the schedule's times. That goes on
+after `remote-changes stop`, because the changed schedule stays.
+
+### What can go wrong there
+
+| What happens | Result |
+|---|---|
+| Someone here changes the settings while a change is on its way | It names the version it was made from, and is refused as `changed_there`. |
+| Someone here saves while a change is being made | The change is saved only over the exact file it was checked against, and not while `config.json` is locked. The next check-in tries again. |
+| The answer gets lost | The console offers the change again. The log knows its number for this connection, and only the answer is repeated, even if someone here has undone the change since. |
+| A stop while a change is made | The log says "started". If the settings are what was asked for, it was done. Otherwise it is refused as interrupted and not tried again, because someone may have undone it. |
+| The change is taken back or replaced, or the asker's role ends, while someone here thinks about it | It isn't in the list that is fetched after the yes. Nothing changes. |
+| The console can't be reached after a yes | Nothing changes. A no counts anyway, and is told later. |
+| `remote-changes stop` or a new connection while someone decides | The yes counts for nothing, also when it is allowed again meanwhile. |
+| Two people here decide about the same change | The first decision stays. |
+| The log can't be read or written | Nothing is changed, because it holds what someone here said no to. Reports go on. |
+| The console is older, slow or sends nonsense | No change is made. The report goes out. |
+| The console is hostile, and changes are allowed | It can rename sets, put backups off, up to once a week, and keep more. A change that it makes without a yes never adds a backup, however many it asks for. To delete older backups sooner, or to have other folders read, it needs a yes here. That stays visible here, in the app and in `remote-changes log`. |
+| Names with control characters, or ones that change the direction of text | The change is refused. What is shown here has none. |
+| A copy of the data folder | It makes no changes, as it sends no reports. |
 
 ## What can go wrong
 
@@ -138,7 +217,7 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 | The configuration is so large that the console would refuse the report | Reports include up to 200 sets and 50 destinations per set. For sets over 800,000 bytes in total, shorten names first, then include only the first 10 destinations of each set. |
 | The history or configuration can't be read | The check-in says that the computer needs attention, and the console keeps the sets it had. |
 | The console is slow, down, or something else answers | Each request takes at most 20 seconds, a check-in about 60, and the process is stopped after 120. On Linux the next tick can start that much later, at most once in 15 minutes. |
-| The console is hostile | It learns what is listed above, can't redirect a request, and can end its own connection, which removes its hourly job. It cannot change backups. |
+| The console is hostile | It learns what is listed above, can't redirect a request, and can end its own connection, which removes its hourly job. It can't change settings unless that was allowed here, and then only as described above. |
 | `console.json` is damaged or from a newer version | It is an error, never "not connected". |
 
 ## Files
@@ -152,8 +231,16 @@ Manual runs (`run-set`, the app) are sent by the next check-in.
 | `secretId` | the key's id in the secret store |
 | `computer` | hash of this computer's own id |
 | `connectedAt`, `confirmed`, `ended` | |
+| `permission` | an id while the console may ask for changes, a new one each time it is allowed. Missing means no |
 | `sentRuns`, `lastSentRunId` | how far the history was sent |
 | `lastAttempt`, `lastSuccess`, `problem`, `problemBefore` | the last check-in; `problem` is `unfinished` while it runs, and for its first two minutes `problemBefore`, the one from before it, is shown instead; otherwise it is one of `unreachable`, `refused`, `unexpectedAnswer`, `keyUnreadable`, `curlMissing`, `copied`, `noIdentity` |
+
+`remote-changes.json` (host-local, mode `0600`, never in `config export`) has
+`version` `1` and up to 500 `entries`: the connection and number of the change,
+its set, who asked, when it was done, whether someone here said yes, `outcome`
+(`started`, `applied` or `refused`) and why, and the settings before and after.
+When it is full, the oldest refused ones go first. It stays when the computer
+is disconnected.
 
 `secret list` doesn't show the console's key, because it lists destinations.
 
