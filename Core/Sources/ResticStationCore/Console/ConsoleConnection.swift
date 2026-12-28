@@ -57,6 +57,9 @@ public struct ConsoleConnection: Codable, Equatable, Sendable {
     public let connectedAt: Date
     /// The console may not have heard this computer's yes yet.
     public var confirmed = false
+    /// Someone here allowed the console to ask for other settings. Kept with
+    /// the connection, so it ends with it. Files from before this have none.
+    public var allowsChanges: Bool?
     /// The console said that this key no longer works. Nothing is sent again.
     public var ended = false
     /// How many entries of `runs/index.jsonl` it has, and the last of them.
@@ -137,6 +140,7 @@ public struct ConsoleStore: Sendable {
 public enum ConsoleError: Error, Equatable, LocalizedError {
     case badAddress(String), newerFile, damagedFile(String), alreadyConnected(String), busy, lock(LockFailure)
     case codeExpired, answeredTooLate, refused(Int), unexpectedAnswer, unreachable(String), curlMissing, noIdentity, notConnected
+    case notConnectedHere, changesOff, copied, keyUnreadable, damagedLog(String)
 
     public var errorDescription: String? {
         switch self {
@@ -162,6 +166,13 @@ public enum ConsoleError: Error, Equatable, LocalizedError {
                 + "`systemd-machine-id-setup` makes one."
             #endif
         case .notConnected: return "The console doesn't know this computer any more."
+        case .notConnectedHere: return "This computer isn't connected to a web console."
+        case .changesOff:
+            return "The console can't ask for changes here. `remote-changes allow` lets it."
+        case .copied: return ConsoleConnection.Problem.copied.explanation
+        case .keyUnreadable: return "This computer's key couldn't be read from where secrets are kept."
+        case .damagedLog(let path):
+            return "\(path) can't be read, so nothing is changed from the console. Move it away to begin a new one."
         }
     }
 }

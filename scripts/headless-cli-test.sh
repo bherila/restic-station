@@ -1667,6 +1667,25 @@ RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split tick
 [[ "$RC" -eq 1 ]] || fail "tick with a broken config exited $RC"
 [[ "$(jq -r '.problem' "$CONSOLE_DATA/console.json")" != "null" ]] || fail "a failing tick didn't start a check-in"
 
+# Changes from the console: off, then allowed only by a yes.
+rm -f "$CONSOLE_DATA/config.json"
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split remote-changes review
+[[ "$RC" -eq 1 ]] || fail "remote-changes review works without permission (exit $RC)"
+for answer in "" "n"; do
+    RC=0
+    RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" "$HELPER" remote-changes allow <<<"$answer" >/dev/null 2>&1 || RC=$?
+    [[ "$RC" -eq 1 && "$(jq -r '.allowsChanges' "$CONSOLE_DATA/console.json")" == "null" ]] \
+        || fail "remote-changes allow took '$answer' as a yes"
+done
+RC=0
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" "$HELPER" remote-changes allow <<<"y" > "$WORK/allow-out" 2>&1 || RC=$?
+[[ "$RC" -eq 0 && "$(jq -r '.allowsChanges' "$CONSOLE_DATA/console.json")" == "true" ]] || fail "remote-changes allow failed: $(cat "$WORK/allow-out")"
+grep -q "alex@example.com" "$WORK/allow-out" || fail "remote-changes allow doesn't say whom it allows"
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split remote-changes log
+[[ "$RC" -eq 0 ]] || fail "remote-changes log failed without a log (exit $RC)"
+RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split remote-changes stop
+[[ "$RC" -eq 0 && "$(jq -r '.allowsChanges' "$CONSOLE_DATA/console.json")" == "false" ]] || fail "remote-changes stop needs the console (exit $RC)"
+
 RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split disconnect
 [[ "$RC" -eq 0 && ! -e "$CONSOLE_DATA/console.json" ]] || fail "disconnect needs the console (exit $RC)"
 RESTIC_STATION_DATA_DIR="$CONSOLE_DATA" run_helper_split connect "http://console.example.com"

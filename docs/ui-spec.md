@@ -110,6 +110,7 @@ Per set (picker or sections):
   - Background agent card: offer Enable Background Agent, Use Calendar Schedule (legacy registration), Repair Schedule or Remove, plus Login Items guidance. Show the loaded calendar separately from helper access. Removal must not interrupt scheduled work.
 - **Web console** (`docs/web-console.md`):
   - Not connected: an address field and "Connect…", with what is sent and what never is.
+  - Changes from the console are allowed, decided and listed only with `restic-station-helper remote-changes` for now.
   - Connecting: a link to the console, the code in large type, and "Cancel", which makes the code useless. When someone has typed it in: their name and email address, with "Connect" and "Don't Connect". Neither is the default button.
   - Connected: whose account it is (name and email address) with a "Connected" or "Check reporting" badge, the console's address as a link, this Mac's name there, connected since, last check-in, and the last problem in one sentence. "Log Out…" asks first, and says that backups go on.
   - Messages about the last action go when the pane is left, or when the connection they were about does.

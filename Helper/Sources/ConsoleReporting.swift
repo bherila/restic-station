@@ -82,16 +82,35 @@ struct ConsoleReporting {
     /// itself something to look at.
     static func status(paths: AppPaths) async -> ConsoleStatus {
         guard let (report, config, needsAttention) = try? await Status.collect(paths: paths, takingLocks: false) else { return .unreadable }
+        let settings = (try? RemoteSettings.current(paths: paths)) ?? [:]
         return ConsoleStatus(needsAttention: needsAttention, sets: report.sets.compactMap { set in
             guard let schedule = config.sets.first(where: { $0.id == set.id })?.schedule else { return nil }
+            // Read separately, so perhaps a moment later. Two that differ
+            // must not go into one report.
+            let settings = settings[set.id].flatMap { $0.name == set.name && $0.schedule == schedule ? $0 : nil }
             return ConsoleStatus.Set(
                 id: set.id, name: set.name, schedule: schedule, needsAttention: set.needsAttention,
                 running: set.isRunning, nextDue: set.nextDue,
                 destinations: set.destinations.map {
                     ConsoleStatus.Destination(id: $0.id, label: $0.label, primary: $0.isPrimary, reachable: $0.reachable)
-                }, firstBackupOverdue: set.firstBackupOverdue
+                }, firstBackupOverdue: set.firstBackupOverdue, settings: settings
             )
         })
+    }
+
+    /// A Mac wakes up for the times in a calendar job, which has to follow a
+    /// schedule that the console changed. Does nothing when it already does.
+    ///
+    /// Never from the calendar job itself or what it started: replacing it
+    /// would stop this process half way. The hourly check-in does it then.
+    static func updateCalendar(_ paths: AppPaths) async {
+        #if os(macOS)
+        guard ProcessInfo.processInfo.environment["RESTIC_STATION_CALENDAR"] == nil,
+              (try? ConsoleStore(paths: paths).load())?.allowsChanges == true, ConsoleAgent.isForThisData(paths) else { return }
+        // Busy, or switched off by hand: `status` says so, and the next
+        // check-in tries again.
+        _ = try? await CalendarAgentStore().apply(.update)
+        #endif
     }
 
     // MARK: - The hourly check-in on a Mac

@@ -2,8 +2,9 @@ import Foundation
 
 /// One check-in, as `docs/computer-api.yaml` in bherila/restic-station-web
 /// describes it. This type is the whole list of what leaves the computer:
-/// no file or folder name, repository address, password, or log or error
-/// text has a place in it.
+/// no file name, repository address, password, or log or error text has a
+/// place in it. The folders that are backed up are only in ``Settings``, and
+/// that only goes along while the console may ask for changes here.
 struct ConsoleReport: Encodable, Equatable {
     struct Set: Encodable, Equatable {
         let id: UUID
@@ -14,6 +15,30 @@ struct ConsoleReport: Encodable, Equatable {
         let firstBackupOverdue: Bool
         let nextDue: String?
         let destinations: [Destination]
+        var settings: Settings?
+    }
+
+    struct Settings: Encodable, Equatable {
+        struct Keep: Encodable, Equatable {
+            let last: Int?, hourly: Int?, daily: Int?, weekly: Int?, monthly: Int?, yearly: Int?
+
+            private enum CodingKeys: String, CodingKey { case last, hourly, daily, weekly, monthly, yearly }
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self) // null, not left out
+                try container.encode(last, forKey: .last)
+                try container.encode(hourly, forKey: .hourly)
+                try container.encode(daily, forKey: .daily)
+                try container.encode(weekly, forKey: .weekly)
+                try container.encode(monthly, forKey: .monthly)
+                try container.encode(yearly, forKey: .yearly)
+            }
+        }
+
+        let version: String
+        let folders: [String]
+        let keep: Keep
+        let changeable: [String]
     }
 
     struct Destination: Encodable, Equatable {
@@ -61,9 +86,10 @@ struct ConsoleReport: Encodable, Equatable {
     /// ones here say nothing about now.
     let moreRuns: Bool
     let partialConfiguration: Bool?
+    let remoteChanges: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case sentAt, nextContactInSeconds, name, platform, version, needsAttention, sets, runs, moreRuns, partialConfiguration
+        case remoteChanges, sentAt, nextContactInSeconds, name, platform, version, needsAttention, sets, runs, moreRuns, partialConfiguration
     }
 
     func encode(to encoder: Encoder) throws {
@@ -78,6 +104,7 @@ struct ConsoleReport: Encodable, Equatable {
         try container.encode(runs, forKey: .runs)
         try container.encode(moreRuns, forKey: .moreRuns)
         try container.encodeIfPresent(partialConfiguration, forKey: .partialConfiguration)
+        try container.encode(remoteChanges, forKey: .remoteChanges)
     }
 }
 
@@ -88,10 +115,12 @@ public struct ConsoleStatus: Sendable {
         let id: UUID, name: String, schedule: Schedule, needsAttention: Bool, running: Bool, nextDue: Date?
         let destinations: [Destination]
         let firstBackupOverdue: Bool
+        /// Only sent while the console may ask for changes.
+        let settings: RemoteSettings?
 
         public init(
             id: UUID, name: String, schedule: Schedule, needsAttention: Bool, running: Bool, nextDue: Date?,
-            destinations: [Destination], firstBackupOverdue: Bool = false
+            destinations: [Destination], firstBackupOverdue: Bool = false, settings: RemoteSettings? = nil
         ) {
             self.id = id
             self.name = name
@@ -101,6 +130,7 @@ public struct ConsoleStatus: Sendable {
             self.nextDue = nextDue
             self.destinations = destinations
             self.firstBackupOverdue = firstBackupOverdue
+            self.settings = settings
         }
     }
 
@@ -148,16 +178,24 @@ public struct ConsoleComputer: Sendable {
 }
 
 extension ConsoleReport {
-    init(status: ConsoleStatus, runs: [RunIndexEntry], moreRuns: Bool, computer: ConsoleComputer, now: Date) {
+    init(
+        status: ConsoleStatus, runs: [RunIndexEntry], moreRuns: Bool, computer: ConsoleComputer, now: Date,
+        allowsChanges: Bool = false
+    ) {
         sentAt = ConsoleText.time(now)
         name = computer.name
         platform = computer.platform
         version = computer.version
         needsAttention = status.needsAttention
-        // Only a very large configuration is too much. Then names are cut
-        // shorter, and at last some destinations are left out.
-        let sizes = [(200, Self.mostDestinations), (40, Self.mostDestinations), (40, 10)]
-        let candidates = sizes.lazy.map { Self.sets(status.sets, nameLength: $0, destinations: $1) }
+        remoteChanges = allowsChanges
+        // Only a very large configuration is too much. Then the settings are
+        // left out, names are cut shorter, and at last some destinations are
+        // left out.
+        let sizes = [
+            (200, Self.mostDestinations, allowsChanges), (200, Self.mostDestinations, false),
+            (40, Self.mostDestinations, false), (40, 10, false),
+        ]
+        let candidates = sizes.lazy.map { Self.sets(status.sets, nameLength: $0, destinations: $1, settings: $2) }
         sets = candidates.first { ((try? JSONEncoder().encode($0))?.count ?? 0) <= Self.mostBytesOfSets } ?? candidates.last ?? nil
         // Shortening a name never drops a destination. Compare the final
         // selection, which also accounts for the byte limit on a report.
@@ -174,7 +212,7 @@ extension ConsoleReport {
         self.runs = runs.enumerated().filter { last[$1.runId] == $0 }.compactMap { Run($1) }
     }
 
-    private static func sets(_ sets: [ConsoleStatus.Set]?, nameLength: Int, destinations: Int) -> [Set]? {
+    private static func sets(_ sets: [ConsoleStatus.Set]?, nameLength: Int, destinations: Int, settings: Bool) -> [Set]? {
         sets?.prefix(mostSets).map { set in
             Set(
                 id: set.id, name: ConsoleText.name(set.name, most: nameLength), schedule: set.schedule,
@@ -184,9 +222,27 @@ extension ConsoleReport {
                 nextDue: set.nextDue.flatMap { ConsoleText.sendable($0) ? ConsoleText.time($0) : nil },
                 destinations: set.destinations.prefix(destinations).map {
                     Destination(id: $0.id, label: ConsoleText.name($0.label, most: nameLength), primary: $0.primary, reachable: $0.reachable)
-                }
+                },
+                settings: settings ? set.settings.flatMap(Settings.init) : nil
             )
         }
+    }
+}
+
+extension ConsoleReport.Settings {
+    /// nil when the console would refuse it, and the whole report with it.
+    init?(_ settings: RemoteSettings) {
+        guard (1...100).contains(settings.folders.count),
+              settings.folders.allSatisfy({ (1...1000).contains($0.unicodeScalars.count) }) else { return nil }
+        version = settings.version
+        folders = settings.folders
+        let keep = settings.keep
+        self.keep = Keep(
+            last: keep?.keepLast, hourly: keep?.keepHourly, daily: keep?.keepDaily,
+            weekly: keep?.keepWeekly, monthly: keep?.keepMonthly, yearly: keep?.keepYearly
+        )
+        guard keep.map({ policy in RetentionPolicy.kinds.allSatisfy { policy[keyPath: $0] ?? 0 >= 0 } }) != false else { return nil }
+        changeable = settings.changeable.map(\.rawValue)
     }
 }
 
@@ -263,7 +319,7 @@ enum ConsoleProblem: String, CaseIterable {
     }()
 }
 
-enum ConsoleText {
+public enum ConsoleText {
     /// The console refuses blank and very long names. Counted in Unicode
     /// scalars, as it does.
     static func name(_ text: String, most: Int = 200) -> String {
@@ -289,7 +345,7 @@ enum ConsoleText {
     }
 
     /// Text from a console, before it reaches a terminal.
-    static func printable(_ text: String, most: Int = 100) -> String {
+    public static func printable(_ text: String, most: Int = 100) -> String {
         var scalars = String.UnicodeScalarView()
         scalars.append(contentsOf: text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(most))
         return String(scalars)

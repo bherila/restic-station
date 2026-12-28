@@ -170,6 +170,12 @@ public struct AppPaths: Equatable, Sendable {
         root.appendingPathComponent("console.json", isDirectory: false)
     }
 
+    /// `remote-changes.json` — what a web console had changed here, and what
+    /// was refused (`docs/web-console.md`). **Host-local.**
+    public var remoteChangesFile: URL {
+        root.appendingPathComponent("remote-changes.json", isDirectory: false)
+    }
+
     /// `global-excludes.json` — this host's adjustments to the built-in
     /// exclusion catalogue (`docs/data-model.md` §global-excludes.json).
     ///
